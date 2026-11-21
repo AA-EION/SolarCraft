@@ -369,3 +369,99 @@ fn parallel_integrated_units_scale_converter_power() {
     assert_eq!(r.flows.soc_pct, [40.0]);
     assert!(r.balance.max_abs_residual_wh < 1e-6);
 }
+
+fn mixed_battery_fixture() -> (Project, solarcraft_model::equipment::InverterSpec) {
+    use solarcraft_model::equipment::InverterSpec;
+    use solarcraft_model::plant::Coupling;
+    let mut p = multiple_battery_fixture();
+    p.additional_storage[0].coupling = Coupling::DcHybrid { unit_id: "pv".into() };
+    let mut inverter = InverterSpec::generic_hybrid(5.0);
+    inverter.night_w = 0.0;
+    inverter.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+    let port = inverter.battery_port.as_mut().unwrap();
+    port.p_charge_max_w = 1000.0;
+    port.p_discharge_max_w = 1200.0;
+    port.dc_dc_efficiency = 1.0;
+    (p, inverter)
+}
+
+#[test]
+fn mixed_battery_fleet_uses_the_dc_port_before_the_ac_bus() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    let (p, inverter) = mixed_battery_fixture();
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] };
+    let r = dispatch(&p, &[unit], &[1000.0, 2200.0], &[12, 23], 1.0).unwrap();
+    let [ac, dc] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
+    assert_eq!(&ac.battery_id, &p.storage.as_ref().unwrap().battery_id);
+    assert_eq!(&dc.battery_id, &p.additional_storage[0].battery_id);
+    assert_eq!(ac.charge_wh, [1000.0, 0.0]);
+    assert_eq!(dc.charge_wh, [1000.0, 0.0]);
+    assert_eq!(ac.discharge_wh, [0.0, 1000.0]);
+    assert_eq!(dc.discharge_wh, [0.0, 1200.0]);
+    assert_eq!(dc.soc_pct[0], 59.0);
+    assert!((r.flows.soc_pct[0] - (55.0 * 2.0 + 59.0) / 3.0).abs() < 1e-5);
+    assert_eq!(r.flows.inverter_ac_gross, [2000.0, 1200.0]);
+    assert_eq!(r.flows.import, [0.0, 0.0]);
+    assert_eq!(r.flows.export, [0.0, 0.0]);
+    assert_eq!(r.balance.pv_to_battery_dc_kwh, 1.0);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn mixed_battery_fleet_shares_export_headroom_and_blocks_opposing_transfers() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::plant::TimedBatteryOperation;
+    let (mut p, inverter) = mixed_battery_fixture();
+    let mut dc = p.additional_storage.remove(0);
+    dc.timed_charge = Some(TimedBatteryOperation {
+        target_soc_pct: 75.0, power_kw: 1.0, periods: vec![[22 * 3600, 24 * 3600]],
+    });
+    dc.timed_discharge = Some(TimedBatteryOperation {
+        target_soc_pct: 20.0, power_kw: 1.0, periods: vec![[12 * 3600, 14 * 3600]],
+    });
+    let mut ac = p.storage.replace(dc).unwrap();
+    ac.timed_charge = Some(TimedBatteryOperation {
+        target_soc_pct: 75.0, power_kw: 0.8, periods: vec![[13 * 3600, 14 * 3600], [22 * 3600, 23 * 3600]],
+    });
+    ac.timed_discharge = Some(TimedBatteryOperation {
+        target_soc_pct: 20.0, power_kw: 1.0, periods: vec![[12 * 3600, 13 * 3600], [23 * 3600, 24 * 3600]],
+    });
+    p.additional_storage.push(ac);
+    p.grid.export_limit_kw = Some(1.4);
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 4], v_dc: vec![0.0; 4] };
+    let r = dispatch(&p, &[unit], &[0.0; 4], &[12, 13, 22, 23], 1.0).unwrap();
+    let [dc, ac] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
+    assert_eq!(dc.discharge_wh, [1000.0, 1000.0, 0.0, 0.0]);
+    assert_eq!(ac.discharge_wh, [400.0, 0.0, 0.0, 0.0]);
+    assert_eq!(dc.charge_grid_wh, [0.0, 0.0, 1000.0, 1000.0]);
+    assert_eq!(ac.charge_grid_wh, [0.0, 0.0, 800.0, 0.0]);
+    assert_eq!(r.flows.import, [0.0, 0.0, 1800.0, 1000.0]);
+    assert_eq!(r.flows.export, [1400.0, 1000.0, 0.0, 0.0]);
+    assert_eq!(r.flows.inverter_ac_net, [1000.0, 1000.0, -1000.0, -1000.0]);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn mixed_hybrid_reverse_draw_separates_local_ac_from_grid_energy() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::equipment::InverterSpec;
+    use solarcraft_model::plant::TimedBatteryOperation;
+    let (mut p, hybrid) = mixed_battery_fixture();
+    p.additional_storage[0].timed_charge = Some(TimedBatteryOperation {
+        target_soc_pct: 75.0, power_kw: 1.0, periods: vec![[12 * 3600, 13 * 3600]],
+    });
+    let mut pv = InverterSpec::generic(5.0);
+    pv.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+    let units = [
+        UnitInput { id: "pv", spec: &hybrid, dc_w: vec![0.0], v_dc: vec![0.0] },
+        UnitInput { id: "other", spec: &pv, dc_w: vec![800.0], v_dc: vec![350.0] },
+    ];
+    let r = dispatch(&p, &units, &[100.0], &[12], 1.0).unwrap();
+    let [ac, dc] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
+    assert_eq!(dc.charge_wh, [1000.0]);
+    assert_eq!(dc.charge_grid_wh, [300.0]);
+    assert_eq!(ac.discharge_wh, [0.0]);
+    assert_eq!(r.flows.import, [300.0]);
+    assert_eq!(r.flows.inverter_ac_net, [-200.0]);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}

@@ -298,6 +298,8 @@ pub struct Project {
     pub grid: plant::Grid,
     #[serde(default)]
     pub loads: plant::Loads,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumer_loads: Vec<plant::ConsumerLoad>,
     #[serde(default)]
     pub storage: Option<plant::Storage>,
     /// Additional stationary battery groups on the shared grid-connected AC bus.
@@ -379,7 +381,7 @@ impl Project {
             weather: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
-            additional_storage: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
+            additional_storage: vec![], consumer_loads: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
             use_archived_scene_shading: false, roof_photos: vec![],
         };
         derive::derive(&mut p);
@@ -444,6 +446,9 @@ impl Project {
         let mut doc = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         if pointer == "/additional_storage" && self.additional_storage.is_empty() {
             doc["additional_storage"] = serde_json::json!([]);
+        }
+        if pointer == "/consumer_loads" && self.consumer_loads.is_empty() {
+            doc["consumer_loads"] = serde_json::json!([]);
         }
         let target = doc.pointer_mut(pointer).ok_or_else(|| format!("no such field: {pointer}"))?;
         let is_field = target.as_object().is_some_and(|o| o.contains_key("value") && o.contains_key("origin"));

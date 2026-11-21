@@ -150,6 +150,7 @@ struct StorageLoadsPage: View {
                     }
                 }
             }
+                if !m.isIslanded { ConsumerProfilesControls() }
             } else { GroupBox(m.t("use_battery")) {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(m.t("use_battery"), isOn: $enabled).disabled(requiresStorage || !additionalBanks.isEmpty)
@@ -159,7 +160,9 @@ struct StorageLoadsPage: View {
                             Picker(m.t("battery"), selection: $batteryId) { ForEach(batteries.indices, id: \.self) { i in Text("\(str(batteries[i], "manufacturer")) \(str(batteries[i], "model"))").tag(str(batteries[i], "id")) } }
                             Stepper("\(m.t("units")): \(units)", value: $units, in: 1...20)
                             Picker(m.t("coupling"), selection: $coupling) {
-                                if additionalBanks.isEmpty { Text(m.t("dc_hybrid")).tag("dc_hybrid") }
+                                if !additionalBanks.contains(where: { str($0["coupling"] as? JSONDict ?? [:], "kind") == "dc_hybrid" }) {
+                                    Text(m.t("dc_hybrid")).tag("dc_hybrid")
+                                }
                                 Text(m.t("ac_coupled")).tag("ac_coupled")
                                 Text(m.t("integrated")).tag("integrated")
                             }
@@ -207,8 +210,7 @@ struct StorageLoadsPage: View {
                         }
                     }
                     Button(m.t("apply")) { applyStorage() }.keyboardShortcut(.defaultAction)
-                    if !m.isIslanded, !m.section("storage").isEmpty,
-                       ["integrated", "ac_coupled"].contains(str(m.section("storage")["coupling"] as? JSONDict ?? [:], "kind")) {
+                    if !m.isIslanded, !m.section("storage").isEmpty {
                         bankList
                     }
                     IssueList(issues: m.issues.filter { $0.pointer.hasPrefix("/storage") || $0.pointer.hasPrefix("/additional_storage") || $0.pointer.hasPrefix("/loads") }.map { ["severity": $0.severity, "message": $0.message] })
@@ -219,7 +221,12 @@ struct StorageLoadsPage: View {
         .onAppear(perform: load)
         .sheet(isPresented: $generatorEditor) { GeneratorEditor().environmentObject(m) }
         .sheet(item: $bankDraft) { draft in
-            AcBankEditor(draft: draft, batteries: batteries, inverters: batInverters) { value in
+            let primaryHybrid = str(m.section("storage")["coupling"] as? JSONDict ?? [:], "kind") == "dc_hybrid"
+            let otherHybrid = additionalBanks.enumerated().contains { index, bank in
+                index != draft.index && str(bank["coupling"] as? JSONDict ?? [:], "kind") == "dc_hybrid"
+            }
+            AcBankEditor(draft: draft, batteries: batteries, inverters: batInverters,
+                         hybrids: hybridUnits, allowHybrid: !primaryHybrid && !otherHybrid) { value in
                 var banks = additionalBanks
                 if let index = draft.index { banks[index] = value } else { banks.append(value) }
                 m.setSection("additional_storage", banks)
@@ -322,10 +329,13 @@ private struct AcBankEditor: View {
     let draft: AcBankDraft
     let batteries: [JSONDict]
     let inverters: [JSONDict]
+    let hybrids: [JSONDict]
+    let allowHybrid: Bool
     let save: (JSONDict) -> Void
     @State private var battery = ""
     @State private var coupling = "integrated"
     @State private var inverter = ""
+    @State private var unit = ""
     @State private var units = 1
     @State private var minimum = 10.0
     @State private var maximum = 100.0
@@ -339,10 +349,16 @@ private struct AcBankEditor: View {
             Picker(m.t("coupling"), selection: $coupling) {
                 Text(m.t("integrated")).tag("integrated")
                 Text(m.t("ac_coupled")).tag("ac_coupled")
+                if allowHybrid { Text(m.t("dc_hybrid")).tag("dc_hybrid") }
             }
             if coupling == "ac_coupled" {
                 Picker(m.t("inverter"), selection: $inverter) {
                     ForEach(inverters.indices, id: \.self) { i in Text(str(inverters[i], "model")).tag(str(inverters[i], "id")) }
+                }
+            }
+            if coupling == "dc_hybrid" {
+                Picker(m.t("inverter"), selection: $unit) {
+                    ForEach(hybrids.indices, id: \.self) { i in Text(str(hybrids[i], "name")).tag(str(hybrids[i], "id")) }
                 }
             }
             Stepper("\(m.t("units")) · \(units)", value: $units, in: 1...128)
@@ -354,7 +370,11 @@ private struct AcBankEditor: View {
                 Button(m.t("apply")) {
                     var bank = draft.source
                     bank["battery_id"] = battery
-                    bank["coupling"] = coupling == "integrated" ? ["kind":coupling] : ["kind":coupling, "battery_inverter_id":inverter]
+                    switch coupling {
+                    case "integrated": bank["coupling"] = ["kind": coupling]
+                    case "dc_hybrid": bank["coupling"] = ["kind": coupling, "unit_id": unit]
+                    default: bank["coupling"] = ["kind": coupling, "battery_inverter_id": inverter]
+                    }
                     bank["units"] = units
                     bank["soc_min_pct"] = minimum
                     bank["soc_max_pct"] = maximum
@@ -368,15 +388,17 @@ private struct AcBankEditor: View {
                     }
                     save(bank)
                     dismiss()
-                }.disabled(battery.isEmpty || (coupling == "ac_coupled" && inverter.isEmpty))
+                }.disabled(battery.isEmpty || (coupling == "ac_coupled" && inverter.isEmpty) || (coupling == "dc_hybrid" && unit.isEmpty))
             }
         }.padding(18).frame(width: 490)
         .onAppear {
             let source = draft.source
             let connection = source["coupling"] as? JSONDict ?? [:]
             battery = str(source, "battery_id")
-            coupling = str(connection, "kind")
+            let kind = str(connection, "kind")
+            coupling = kind == "dc_hybrid" && !allowHybrid ? "ac_coupled" : kind
             inverter = str(connection, "battery_inverter_id")
+            unit = str(connection, "unit_id")
             units = int(source, "units")
             minimum = num(source, "soc_min_pct")
             maximum = num(source, "soc_max_pct")
@@ -705,18 +727,30 @@ private struct ConsumerRateEdit: Identifiable {
     var price: Double
     var monthly: Double
     var demand: Double
+    var net: Bool
+    var exportShare: Double
+    var surplusPrice: Double
+    var terms: MeteringTermsEdit
 
     var payload: JSONDict {
         var rate = saved
-        if price != num(saved, "import_price") {
+        let changed = price != num(saved, "import_price")
+        if changed {
             rate.removeValue(forKey: "zones")
             rate.removeValue(forKey: "catalog_ref")
         }
-        rate["consumer"] = id
+        if id.hasPrefix("custom:") { rate["consumer"] = ["custom": String(id.dropFirst(7))] }
+        else { rate["consumer"] = id }
         rate["name"] = name.trimmingCharacters(in: .whitespacesAndNewlines)
         rate["import_price"] = price
         rate["fixed_per_month"] = monthly
         rate["demand_charge_per_kw_month"] = demand
+        if net {
+            rate["net_metering"] = [
+                "export_share_pct": exportShare, "surplus_price": surplusPrice,
+                "terms": terms.payload(changedPrice: changed, required: true) ?? [:],
+            ] as JSONDict
+        } else { rate.removeValue(forKey: "net_metering") }
         return rate
     }
 }
@@ -735,8 +769,7 @@ struct EconomicsPage: View {
     @State private var escE = 0.0
     @State private var tou: [TouEdit] = []
     @State private var meters: [ConsumerRateEdit] = []
-    @State private var settlement = "monthly"
-    @State private var rollover = false
+    @State private var settlement = MeteringTermsEdit()
     @State private var econ: [String: Double] = [:]
     @State private var loanOn = false
     @State private var variantName = ""
@@ -751,15 +784,8 @@ struct EconomicsPage: View {
                     NumField(label: m.t("import_price"), value: $importPrice)
                     Picker(m.t("grid_export"), selection: $exportKind) { Text(m.t("export_price")).tag("fixed"); Text(m.t("net_metering")).tag("net_metering"); Text(m.t("gs_none")).tag("none") }
                     if exportKind != "none" { NumField(label: m.t("export_price"), value: $exportPrice) }
-                    if exportKind == "net_metering" {
-                        Picker(m.t("metering_period"), selection: $settlement) {
-                            Text(m.t("metering_monthly")).tag("monthly")
-                            Text(m.t("metering_annual")).tag("annual")
-                        }
-                        Toggle(m.t("metering_rollover"), isOn: $rollover)
-                    } else {
-                        consumerRates
-                    }
+                    if exportKind == "net_metering" { MeteringTermsFields(terms: $settlement) }
+                    consumerRates
                     NumField(label: m.t("fixed_monthly"), value: $fixedMonthly)
                     NumField(label: m.t("demand_charge"), value: $demand)
                     HStack { NumField(label: m.t("escalation"), value: $escI); TextField("", value: $escE, format: .number).frame(width: 60) }
@@ -831,16 +857,23 @@ struct EconomicsPage: View {
         let ex = t["export"] as? JSONDict ?? [:]
         exportKind = str(ex, "kind").isEmpty ? "fixed" : str(ex, "kind")
         exportPrice = num(ex, exportKind == "net_metering" ? "surplus_price" : "price")
-        let terms = t["net_metering"] as? JSONDict ?? [:]
-        settlement = str(terms, "period") == "annual" ? "annual" : "monthly"
-        rollover = terms["rollover"] as? Bool ?? false
+        settlement = MeteringTermsEdit(t["net_metering"] as? JSONDict ?? [:])
         let rates = dicts(t["consumer_rates"])
-        meters = [("electric_vehicles", "ev_page"), ("heating", "heat_page")].map { key, label in
-            let saved = rates.first(where: { str($0, "consumer") == key }) ?? [:]
+        let groups = [("electric_vehicles", m.t("ev_page")), ("heating", m.t("heat_page"))]
+            + dicts(m.raw["consumer_loads"]).map { ("custom:" + str($0, "id"), str($0, "name")) }
+        meters = groups.map { key, label in
+            let saved = rates.first { rate in
+                if let custom = rate["consumer"] as? JSONDict { return "custom:" + str(custom, "custom") == key }
+                return str(rate, "consumer") == key
+            } ?? [:]
+            let net = saved["net_metering"] as? JSONDict ?? [:]
             return ConsumerRateEdit(id: key, label: label, saved: saved, enabled: !saved.isEmpty,
-                                    name: saved.isEmpty ? m.t(label) : str(saved, "name"),
+                                    name: saved.isEmpty ? label : str(saved, "name"),
                                     price: num(saved, "import_price", importPrice),
-                                    monthly: num(saved, "fixed_per_month"), demand: num(saved, "demand_charge_per_kw_month"))
+                                    monthly: num(saved, "fixed_per_month"), demand: num(saved, "demand_charge_per_kw_month"),
+                                    net: !net.isEmpty, exportShare: num(net, "export_share_pct"),
+                                    surplusPrice: num(net, "surplus_price"),
+                                    terms: MeteringTermsEdit(net["terms"] as? JSONDict ?? [:]))
         }
         tou = dicts(t["tou"]).map { TouEdit(name: str($0, "name"), price: num($0, "price"), start: num($0, "start_hour"), end: num($0, "end_hour"), weekdays: ($0["weekdays"] as? Bool) ?? true, weekends: ($0["weekends"] as? Bool) ?? true) }
         for (k, _) in econFields { econ[k] = num(e, k) }
@@ -866,19 +899,9 @@ struct EconomicsPage: View {
         default: ex = ["kind": "fixed", "price": exportPrice]
         }
         nt["export"] = ex
-        if exportKind == "net_metering" {
-            if t["net_metering"] is JSONDict || settlement == "annual" || rollover {
-                var terms = t["net_metering"] as? JSONDict ?? [:]
-                terms["period"] = settlement
-                terms["rollover"] = rollover
-                if changedPrice { terms.removeValue(forKey: "zone_rates") }
-                nt["net_metering"] = terms
-            }
-            nt["consumer_rates"] = [JSONDict]()
-        } else {
-            nt.removeValue(forKey: "net_metering")
-            nt["consumer_rates"] = meters.filter(\.enabled).map(\.payload)
-        }
+        if exportKind == "net_metering" { nt["net_metering"] = settlement.payload(changedPrice: changedPrice) }
+        else { nt.removeValue(forKey: "net_metering") }
+        nt["consumer_rates"] = meters.filter(\.enabled).map(\.payload)
         nt["tou"] = tou.map { p -> JSONDict in ["name": p.name, "price": p.price, "start_hour": Int(p.start), "end_hour": Int(p.end), "weekdays": p.weekdays, "weekends": p.weekends, "months": [Int]()] }
         if str(nt, "name").isEmpty { nt["name"] = "Tariff" }
         m.setSection("tariff", nt)
@@ -887,13 +910,20 @@ struct EconomicsPage: View {
     private var consumerRates: some View {
         DisclosureGroup(m.t("consumer_tariffs")) {
             Text(m.t("consumer_tariff_hint")).foregroundStyle(.secondary)
+            Text(m.t("consumer_export_hint")).foregroundStyle(.secondary)
             ForEach($meters) { $meter in
-                Toggle(m.t(meter.label), isOn: $meter.enabled)
+                Toggle(meter.label, isOn: $meter.enabled)
                 if meter.enabled {
                     TextField(m.t("tariff"), text: $meter.name)
                     NumField(label: m.t("import_price"), value: $meter.price)
                     NumField(label: m.t("fixed_monthly"), value: $meter.monthly)
                     NumField(label: m.t("demand_charge"), value: $meter.demand)
+                    Toggle(m.t("net_metering"), isOn: $meter.net)
+                    if meter.net {
+                        NumField(label: m.t("consumer_export_share"), value: $meter.exportShare)
+                        NumField(label: m.t("export_price"), value: $meter.surplusPrice)
+                        MeteringTermsFields(terms: $meter.terms)
+                    }
                 }
             }
         }

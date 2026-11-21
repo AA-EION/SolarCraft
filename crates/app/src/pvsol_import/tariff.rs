@@ -63,6 +63,11 @@ fn consumer_demand(p: &mut Project, root: Node<'_, '_>, list: &[Value], db: &Val
             definition.children().any(|n| n.is_element() && !n.has_tag_name("Ueberschussverbrauch"))))
         .filter_map(|group| super::value(group, &["ID"]))
         .collect();
+    let profiles = super::consumer_profiles::profiles(root);
+    let single_profile = match profiles.as_slice() {
+        [node] => super::consumer_profiles::id(*node),
+        _ => None,
+    };
     let mut sites = Vec::new();
     let mut secondary = Vec::new();
     for model in list {
@@ -71,8 +76,16 @@ fn consumer_demand(p: &mut Project, root: Node<'_, '_>, list: &[Value], db: &Val
             HEATING => secondary.push((Consumer::Heating, &model["Data"])),
             EV => secondary.push((Consumer::ElectricVehicles, &model["Data"])),
             SITE => sites.push(&model["Data"]),
-            _ if matches!(base_ids.as_slice(), [base] if base.eq_ignore_ascii_case(&id)) => sites.push(&model["Data"]),
-            _ => warnings.push("An archived demand tariff belongs to a consumer without a separate native load profile.".into()),
+            _ => {
+                if let Some(load) = p.consumer_loads.iter().find(|load| load.id.eq_ignore_ascii_case(&id)) {
+                    secondary.push((Consumer::Custom(load.id.clone()), &model["Data"]));
+                } else if p.consumer_loads.is_empty() && (matches!(base_ids.as_slice(), [base] if base.eq_ignore_ascii_case(&id))
+                    || single_profile.is_some_and(|profile| profile.eq_ignore_ascii_case(&id))) {
+                    sites.push(&model["Data"]);
+                } else {
+                    warnings.push("An archived demand tariff belongs to a consumer without a separate native load profile.".into());
+                }
+            }
         }
     }
     if let [site] = sites.as_slice() {
@@ -80,15 +93,17 @@ fn consumer_demand(p: &mut Project, root: Node<'_, '_>, list: &[Value], db: &Val
     } else {
         warnings.push("The archive has no unique rate for shared site imports; review the default site tariff.".into());
     }
-    for consumer in [Consumer::ElectricVehicles, Consumer::Heating] {
-        let entries: Vec<_> = secondary.iter().filter_map(|&(kind, data)| (kind == consumer).then_some(data)).collect();
+    let consumers = [Consumer::ElectricVehicles, Consumer::Heating].into_iter()
+        .chain(p.consumer_loads.iter().map(|load| Consumer::Custom(load.id.clone())));
+    for consumer in consumers {
+        let entries: Vec<_> = secondary.iter().filter_map(|(kind, data)| (kind == &consumer).then_some(*data)).collect();
         if let [data] = entries.as_slice() {
             let mut meter = Tariff::default();
             if read_demand(&mut meter, data, db, sha, warnings) {
                 p.tariff.consumer_rates.push(ConsumerTariff {
                     consumer, name: meter.name, import_price: meter.import_price,
                     fixed_per_month: meter.fixed_per_month, demand_charge_per_kw_month: meter.demand_charge_per_kw_month,
-                    zones: meter.zones, catalog_ref: meter.catalog_ref,
+                    zones: meter.zones, catalog_ref: meter.catalog_ref, net_metering: None,
                 });
             }
         } else if !entries.is_empty() {
@@ -199,7 +214,7 @@ mod tests {
         let mut warnings = vec![];
         apply(&mut p, xml.root_element(), Some(&economy), &json!({}), "hash", 1.0, &mut warnings);
         assert_eq!(p.tariff.import_price, 0.27);
-        assert_eq!(p.tariff.consumer_rates.iter().map(|r| (r.consumer, r.import_price)).collect::<Vec<_>>(),
+        assert_eq!(p.tariff.consumer_rates.iter().map(|r| (r.consumer.clone(), r.import_price)).collect::<Vec<_>>(),
             vec![(Consumer::ElectricVehicles, 0.12), (Consumer::Heating, 0.15)]);
         assert!(warnings.iter().any(|s| s.contains("without a separate native load profile")));
     }

@@ -55,6 +55,7 @@ pub struct Hourly {
     pub unix_mid: Vec<i64>, pub poa_w_m2: Vec<f32>, pub t_cell_c: Vec<f32>, pub dc_w: Vec<f32>, pub ac_w: Vec<f32>,
     #[serde(default)] pub ev_wh: Vec<f32>,
     #[serde(default)] pub heating_wh: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub consumer_loads: Vec<ConsumerLoadHours>,
     #[serde(default)] pub dc_cable_wh: Vec<f32>,
     #[serde(default)] pub ev_discharge_wh: Vec<f32>,
     #[serde(default)] pub fleet_soc_pct: Vec<Vec<f32>>,
@@ -65,6 +66,13 @@ pub struct Hourly {
     #[serde(default)] pub cluster_load_wh: Vec<Vec<f32>>,
     #[serde(default)] pub cluster_soc_pct: Vec<Vec<f32>>,
     #[serde(default)] pub routed_cable_wh: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsumerLoadHours {
+    pub id: String,
+    pub name: String,
+    pub wh: Vec<f32>,
 }
 
 /// A result note with a stable code (translated by reports/UI) and English text.
@@ -190,6 +198,12 @@ pub fn simulate(p: &Project, w: &Weather, weather_hash: &str, load_series: Optio
 }
 
 pub fn simulate_with_island_profiles(p: &Project, w: &Weather, weather_hash: &str, load_series: Option<&[f64]>, island_series: &[Option<Vec<f64>>],
+    progress: impl FnMut(f64) -> bool) -> Result<SimResult, SimError> {
+    simulate_with_load_profiles(p, w, weather_hash, load_series, island_series, &[], progress)
+}
+
+pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str, load_series: Option<&[f64]>,
+    island_series: &[Option<Vec<f64>>], consumer_series: &[Option<Vec<f64>>],
     mut progress: impl FnMut(f64) -> bool) -> Result<SimResult, SimError> {
     let inputs_hash = inputs_hash(p, weather_hash);
     let active = solarcraft_model::workflow::Workflow::active(p);
@@ -229,7 +243,7 @@ pub fn simulate_with_island_profiles(p: &Project, w: &Weather, weather_hash: &st
     let mut monthly = vec![Month::default(); 12];
     for (i, m) in monthly.iter_mut().enumerate() { m.month = i as u32 + 1; }
     let month_of: Vec<usize> = local_hour.iter().map(|&hour| calendar::local_time(hour).month as usize - 1).collect();
-    let mut hourly = Hourly { unix_mid: w.hours.iter().map(|h| h.unix_mid).collect(), poa_w_m2: vec![0.0; n], t_cell_c: vec![0.0; n], dc_w: vec![0.0; n], ac_w: vec![0.0; n], ev_wh: vec![], heating_wh: vec![], dc_cable_wh: vec![0.0; n], ev_discharge_wh: vec![], fleet_soc_pct: vec![], heat_store_kwh: vec![], tank_top_c: vec![], tank_bottom_c: vec![], cluster_unserved_wh: vec![], cluster_load_wh: vec![], cluster_soc_pct: vec![], routed_cable_wh: vec![] };
+    let mut hourly = Hourly { unix_mid: w.hours.iter().map(|h| h.unix_mid).collect(), poa_w_m2: vec![0.0; n], t_cell_c: vec![0.0; n], dc_w: vec![0.0; n], ac_w: vec![0.0; n], ev_wh: vec![], heating_wh: vec![], consumer_loads: vec![], dc_cable_wh: vec![0.0; n], ev_discharge_wh: vec![], fleet_soc_pct: vec![], heat_store_kwh: vec![], tank_top_c: vec![], tank_bottom_c: vec![], cluster_unserved_wh: vec![], cluster_load_wh: vec![], cluster_soc_pct: vec![], routed_cable_wh: vec![] };
     let mut warnings: Vec<Note> = vec![];
     let mut module_shading: Vec<FieldShade> = vec![];
     let mut array_irradiation = vec![];
@@ -755,6 +769,23 @@ pub fn simulate_with_island_profiles(p: &Project, w: &Weather, weather_hash: &st
         (solarcraft_model::plant::LoadProfile::Series { name, .. }, None) => return Err(SimError(format!("load series '{name}' is missing from the project file"))),
     };
     let mut load_w: Vec<f64> = local_hour.iter().map(|&h| profile[h as usize % profile.len()]).collect();
+    for (i, consumer) in p.consumer_loads.iter().enumerate() {
+        use solarcraft_model::plant::LoadProfile;
+        let profile = match &consumer.profile {
+            LoadProfile::None => vec![0.0; 8760],
+            LoadProfile::Synthetic { profile } => loads::synthetic(*profile, consumer.annual_kwh, p.site.latitude.value),
+            LoadProfile::Series { values, name, .. } => {
+                let data = consumer_series.get(i).and_then(Option::as_deref).filter(|rows| rows.len() == *values)
+                    .ok_or_else(|| SimError(format!("Consumer '{}' has a missing or incomplete load series '{name}'.", consumer.name)))?;
+                loads::hourly_from_series(data).map_err(SimError)?
+            }
+        };
+        let wh = local_hour.iter().map(|&h| profile[h as usize]).zip(&mut load_w).map(|(extra, total)| {
+            *total += extra;
+            extra as f32
+        }).collect();
+        hourly.consumer_loads.push(ConsumerLoadHours { id: consumer.id.clone(), name: consumer.name.clone(), wh });
+    }
     let mut reference_load = load_w.clone();
     let mut reference_heating = vec![];
     let mut reference_ev = vec![];
@@ -852,19 +883,24 @@ pub fn simulate_with_island_profiles(p: &Project, w: &Weather, weather_hash: &st
         };
         let annual_load_kwh = base_load_kwh + ev.as_ref().map_or(0.0, |r| r.electrical_kwh)
             + heating.as_ref().map_or(0.0, |r| r.pump_electric_kwh + r.backup_kwh)
-            + fleet.as_ref().map_or(0.0, |r| r.charge_kwh);
+            + fleet.as_ref().map_or(0.0, |r| r.charge_kwh)
+            + hourly.consumer_loads.iter().flat_map(|c| &c.wh).map(|&wh| f64::from(wh) / 1000.0).sum::<f64>();
         let tariff = p.tariff.for_run(annual_load_kwh, dc_kwp);
         let (without, with, consumers) = if tariff.consumer_rates.is_empty() {
             let zero = vec![0.0; n];
             (finance::bill(&tariff, &load_f32, &zero, &local_hour),
-             finance::bill(&tariff, &en.flows.import, &en.flows.export, &local_hour), vec![])
+             finance::bill_with_production(&tariff, &en.flows.import, &en.flows.export, &local_hour,
+                 finance::consumers::production(&tariff, &en.flows)), vec![])
         } else {
             use finance::consumers::Demand;
             use solarcraft_model::plant::Consumer;
-            finance::consumers::bills(&tariff, &[
+            let demands: Vec<_> = [
                 Demand { consumer: Consumer::Heating, actual: &hourly.heating_wh, reference: &reference_heating },
                 Demand { consumer: Consumer::ElectricVehicles, actual: &hourly.ev_wh, reference: &reference_ev },
-            ], &en.flows, &load_f32, &local_hour)
+            ].into_iter().chain(hourly.consumer_loads.iter().map(|load| Demand {
+                consumer: Consumer::Custom(load.id.clone()), actual: &load.wh, reference: &load.wh,
+            })).collect();
+            finance::consumers::bills(&tariff, &demands, &en.flows, &load_f32, &local_hour)
         };
         let mut result = finance::cash_flow(&tariff, &p.economics, &finance::Plant {
             dc_kwp, ac_kw, battery_kwh, pv_ac_kwh: en.balance.pv_generation_kwh,

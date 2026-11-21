@@ -5,6 +5,7 @@ mod archived_photo;
 mod diffuse;
 mod ev;
 mod grid_storage;
+mod consumer_profiles;
 mod horizon;
 mod archived_routes;
 mod archived_scene;
@@ -97,6 +98,7 @@ struct Imported {
     project: Project,
     weather: Vec<u8>,
     load: Option<Vec<u8>>,
+    consumer_blobs: Vec<Vec<u8>>,
     photo_blobs: Vec<archived_photo::PhotoBlob>,
     reference: Reference,
 }
@@ -115,6 +117,9 @@ pub fn import(source: &Path, destination: Option<&Path>) -> Result<Value> {
         if let Some(load) = &imported.load {
             blobs.push(InitialBlob { kind: "load_series", media_type: "application/json", data: load });
         }
+        blobs.extend(imported.consumer_blobs.iter().map(|data| InitialBlob {
+            kind: "load_series", media_type: "application/json", data,
+        }));
         blobs.extend(imported.photo_blobs.iter().map(|photo| InitialBlob {
             kind: photo.kind, media_type: photo.media_type, data: &photo.bytes,
         }));
@@ -141,7 +146,7 @@ pub fn compare(path: &Path) -> Result<Value> {
         seen_hours.get_mut(hour as usize).is_some_and(|seen| !std::mem::replace(seen, true))
     });
     let hybrid_output = saved.dc_hybrid
-        && project.storage.as_ref().is_some_and(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }));
+        && project.storage_banks().any(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }));
     let has_hybrid_meter = hybrid_output && f.inverter_ac_net.len() == HOURS && run.local_hour.len() == HOURS;
     let legacy_hybrid = hybrid_output && !has_hybrid_meter && run.local_hour.len() == HOURS
         && [&f.pv_to_load, &f.battery_to_load, &f.export, &f.curtailed, &f.ev_to_grid].iter().all(|v| v.len() == HOURS);
@@ -395,15 +400,20 @@ fn read(source: &Path) -> Result<Imported> {
         island::apply(&mut project, &bytes, &db, &sha, system == "OffGridPVWithBackUp", &mut warnings)?;
     }
     let mut load = None;
-    let profile = read_project_load(root)?.map(|(values, minutes)| (values, minutes, "PV*SOL project base load"))
+    let consumer_blobs = if island { vec![] } else { consumer_profiles::split(&mut project, root, &mut warnings)? };
+    let profile = if consumer_blobs.is_empty() { read_project_load(root)?.map(|(values, minutes)| (values, minutes, "PV*SOL project base load"))
         .or_else(|| hourly("PowerConsumptionHourly").filter(|rows| rows.iter().all(|v| *v >= 0.0) && rows.iter().any(|v| *v > 0.0))
-            .map(|values| (values, 60, "PV*SOL saved base-load ledger")));
+            .map(|values| (values, 60, "PV*SOL saved base-load ledger"))) } else { None };
     let profile = match profile {
         None if island => island::load(root, &mut warnings)?.map(|values| (values, 60, "PV*SOL island demand reconstruction")),
         other => other,
     };
     let mut load_source = profile.as_ref().map(|(_, _, label)| (*label).to_owned());
     let mut load_annual_kwh = profile.as_ref().map(|(values, _, _)| values.iter().sum());
+    if !consumer_blobs.is_empty() {
+        load_source = Some("PV*SOL independent consumer profiles".into());
+        load_annual_kwh = Some(project.consumer_loads.iter().map(|load| load.annual_kwh).sum());
+    }
     if let Some((values, minutes, label)) = profile {
         let data = encode(&values)?;
         project.loads.profile = LoadProfile::Series { blob: sha256_hex(&data), name: label.into(),
@@ -465,7 +475,7 @@ fn read(source: &Path) -> Result<Imported> {
     if has_ev {
         ev::apply(&mut project, root, &db, &mut warnings);
         if project.fleet.is_some() && project.grid.feed_in == FeedIn::Surplus
-            && !matches!(project.loads.profile, LoadProfile::None) {
+            && (!matches!(project.loads.profile, LoadProfile::None) || !project.consumer_loads.is_empty()) {
             use solarcraft_model::workflow::SystemType;
             project.workflow.system = if project.storage.is_some() { SystemType::GridEvBattery } else { SystemType::GridEv };
         }
@@ -478,11 +488,11 @@ fn read(source: &Path) -> Result<Imported> {
             .filter(|a| a.archived_shading.as_ref().is_some_and(|s| s.strings.is_some())).count(),
         archived_scene_fields,
         archived_shade_arrays, photoplan_arrays: project.roof_photos.len(),
-        dc_hybrid: project.storage.as_ref().is_some_and(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }))
+        dc_hybrid: project.storage_banks().any(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }))
             && !island,
         initial_inputs_hash: solarcraft_engine::inputs_hash(&project, &weather_hash),
         warnings, channels: saved, heat_pump_switching };
-    Ok(Imported { project, weather: bytes, load, photo_blobs, reference })
+    Ok(Imported { project, weather: bytes, load, consumer_blobs, photo_blobs, reference })
 }
 
 fn import_photos(project: &mut Project, root: Node<'_, '_>, archive: &mut ZipArchive<Cursor<Vec<u8>>>,

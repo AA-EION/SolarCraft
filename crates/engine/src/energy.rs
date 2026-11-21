@@ -24,7 +24,7 @@ use solarcraft_model::plant::{BatteryModel, Coupling, EnergyUse, FeedIn, GridSer
 use solarcraft_model::Project;
 
 mod battery_fleet;
-use battery_fleet::AcFleet;
+use battery_fleet::{AcFleet, HybridTransfers};
 
 /// One inverter's hourly DC input after DC losses.
 #[derive(Clone)]
@@ -65,7 +65,7 @@ pub struct Flows {
     /// PV inverter AC delivery before the export limiter, including shared hybrid battery output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inverter_ac_gross: Vec<f32>,
-    /// Inverter AC delivery net of its standby and hybrid AC grid-charging draw.
+    /// Inverter AC delivery net of its standby and hybrid reverse AC draw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inverter_ac_net: Vec<f32>,
     pub clipped: Vec<f32>,
@@ -113,10 +113,29 @@ pub struct Flows {
 pub struct BatteryBankFlow {
     pub battery_id: String,
     pub units: u32,
+    /// Energy entering the bank's conversion path, including local and grid energy.
     pub charge_wh: Vec<f32>,
     pub charge_grid_wh: Vec<f32>,
+    /// Energy leaving the bank before site wiring, measured at its AC bus or hybrid DC port.
     pub discharge_wh: Vec<f32>,
     pub soc_pct: Vec<f32>,
+}
+
+impl BatteryBankFlow {
+    fn new(storage: &Storage, hours: usize) -> Self {
+        Self {
+            battery_id: storage.battery_id.clone(), units: storage.units,
+            charge_wh: Vec::with_capacity(hours), charge_grid_wh: Vec::with_capacity(hours),
+            discharge_wh: Vec::with_capacity(hours), soc_pct: Vec::with_capacity(hours),
+        }
+    }
+
+    fn record(&mut self, charge: f64, grid_charge: f64, discharge: f64, soc: f64) {
+        self.charge_wh.push(charge as f32);
+        self.charge_grid_wh.push(grid_charge as f32);
+        self.discharge_wh.push(discharge as f32);
+        self.soc_pct.push(soc as f32);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -328,7 +347,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
     let mut port: Option<&solarcraft_model::equipment::BatteryPort> = None;
     let (mut port_ch, mut port_dis) = (f64::INFINITY, f64::INFINITY);
     let mut ac_fleet = AcFleet::new(p, n)?;
-    let single = p.storage.as_ref().filter(|_| ac_fleet.is_none());
+    let dc_bank = p.storage_banks().enumerate().find(|(_, bank)| matches!(bank.coupling, Coupling::DcHybrid { .. }));
+    let single = if ac_fleet.is_some() { dc_bank.map(|(_, bank)| bank) } else { p.storage.as_ref() };
+    let mut hybrid_meter = dc_bank.filter(|_| ac_fleet.is_some()).map(|(index, bank)| (index, BatteryBankFlow::new(bank, n)));
     let integrated_converter = single
         .filter(|s| matches!(s.coupling, Coupling::Integrated))
         .and_then(|s| p.library.battery(&s.battery_id))
@@ -365,7 +386,8 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             Some(Batt::new(st, spec))
         }
     };
-    let outage_set: std::collections::HashSet<u32> = p.storage_banks().flat_map(|s| s.outages.iter()).flat_map(|o| (o.start_hour..o.start_hour + o.hours).map(|h| h % 8760)).collect();
+    let outage_set: std::collections::HashSet<u32> = p.storage_banks().flat_map(|s| &s.outages)
+        .flat_map(|outage| (0..outage.hours.min(8760)).map(|h| (outage.start_hour % 8760 + h) % 8760)).collect();
     // DC/DC stage of a hybrid inverter's battery port: part-load curve in the detailed model.
     let port_eta = |w: f64, model: BatteryModel| -> f64 { port.map_or(1.0, |p| if model == BatteryModel::Detailed { p.efficiency(w).max(0.5) } else { p.dc_dc_efficiency }) };
     let bi_eta = |w: f64, model: BatteryModel| -> f64 { batinv.map_or(1.0, |b| if model == BatteryModel::Detailed { b.efficiency(w).max(0.5) } else { b.efficiency(b.p_ac_max_w * 0.5) }) };
@@ -377,7 +399,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
     let push = |v: &mut Vec<f32>, x: f64| v.push(x as f32);
     let mut b = Balance::default();
     let generator = p.storage.as_ref().and_then(|s| s.generator_id.as_ref()).and_then(|id| p.library.generator(id));
-    let self_dis_per_h = p.storage.as_ref().and_then(|s| p.library.battery(&s.battery_id)).map_or(0.0, |s| s.self_discharge_pct_per_month / 100.0 / 730.0);
+    let self_dis_per_h = batt.as_ref().map_or(0.0, |bt| bt.spec.self_discharge_pct_per_month / 100.0 / 730.0);
 
     let control = p.island_plan.as_ref().filter(|_| islanded && generator.is_some());
     let mut on = false;
@@ -403,7 +425,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         let mut standby = other_inverter_idle + ac_fleet.as_ref().map_or(0.0, AcFleet::standby);
         if let Some(bi) = batinv { standby += bi.standby_w; }
         let pv_dc: f64 = units.iter().map(|u| u.dc_w[k].max(0.0)).sum();
-        let e_before = batt.as_ref().map_or_else(|| ac_fleet.as_ref().map_or(0.0, AcFleet::stored), |x| x.acc.total());
+        let e_before = batt.as_ref().map_or(0.0, |x| x.acc.total()) + ac_fleet.as_ref().map_or(0.0, AcFleet::stored);
         let (mut inv_loss, mut clipped, mut ac_bus_loss, mut ac_cable_loss, mut hy_ac) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut ch_in, mut ch_grid, mut dis_out, mut to_grid, mut conv_loss) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let mut pv_dc_to_batt = 0.0;
@@ -552,18 +574,6 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
                 dis_out += out.0; balance += out.1; to_grid += balance.max(0.0) - before;
             }
         }
-        let mut sd = 0.0;
-        if let Some(fleet) = &mut ac_fleet {
-            let step = fleet.step(balance, lh, outage, full_feed_in, export_limit);
-            supply += step.pv_charge_wh.mul_add(-1.0, step.discharge_wh);
-            balance = step.balance_wh;
-            ch_in = step.pv_charge_wh;
-            ch_grid = step.grid_charge_wh;
-            dis_out = step.discharge_wh;
-            to_grid = step.export_wh;
-            conv_loss = step.loss_wh;
-            sd = step.self_discharge_wh;
-        }
         // Grid services (never during outages).
         if let (Some(bt), false) = (batt.as_mut(), outage || timed_ch.is_some() || timed_dis.is_some()) {
             match bt.st.grid_service {
@@ -593,7 +603,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             if bt.st.grid_charge_backup {
                 let (cap, e) = (bt.acc.cap[0], bt.acc.e[0]);
                 if cap > 0.0 && e < 0.9 * cap { bt.backup_recharging = true; }
-                if bt.backup_recharging && dis_out == 0.0 && charge.terminal > 0.0 {
+                if bt.backup_recharging && dis_out == 0.0 && charge.terminal > 0.0
+                    && (hybrid_meter.is_none() || hy_ac <= 1e-9)
+                {
                     let lim_ac = charge.terminal.min(
                         hybrid_unit.map_or(f64::INFINITY, |i| units[i].spec.pac_max_w),
                     );
@@ -621,6 +633,31 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         });
         standby += hybrid_idle;
         balance -= hybrid_idle;
+        // Bank exchanges are measured where each converter connects. The DC bank's
+        // reverse draw belongs to the hybrid AC meter, even when another PV inverter
+        // supplies part of it. The AC banks only respond to the residual bus balance.
+        let hybrid_reverse = if hybrid_unit.is_some() { ch_grid } else { 0.0 };
+        if hybrid_meter.is_some() {
+            let local_charge = hybrid_reverse.min((balance + hybrid_reverse).max(0.0));
+            ch_in += local_charge;
+            ch_grid -= local_charge;
+        }
+        let single_charge = ch_in + ch_grid;
+        let single_grid_charge = ch_grid;
+        let single_discharge = dis_out;
+        let mut sd = 0.0;
+        if let Some(fleet) = &mut ac_fleet {
+            let step = fleet.step(balance, lh, outage, full_feed_in, export_limit,
+                HybridTransfers { charged_wh: single_charge, discharged_wh: single_discharge });
+            supply += step.pv_charge_wh.mul_add(-1.0, step.discharge_wh);
+            balance = step.balance_wh;
+            ch_in += step.pv_charge_wh;
+            ch_grid += step.grid_charge_wh;
+            dis_out += step.discharge_wh;
+            to_grid += step.export_wh;
+            conv_loss += step.loss_wh;
+            sd += step.self_discharge_wh;
+        }
         let (mut gen_out, mut gen_charge) = (0.0, 0.0);
         if outage {
             if let Some(g) = generator {
@@ -679,17 +716,21 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             if charge_latched && control.is_some_and(|plan| bt.soc() * 100.0 >= plan.stop_soc_pct - SOC_MARGIN) {
                 charge_latched = false;
             }
-            sd = bt.dissipate(self_dis_per_h);
-            bt.throughput += dis_out;
+            sd += bt.dissipate(self_dis_per_h);
+            bt.throughput += single_discharge;
+            if let Some((_, meter)) = &mut hybrid_meter {
+                meter.record(single_charge, single_grid_charge, single_discharge, 100.0 * bt.soc());
+            }
         }
-        let e_after = batt.as_ref().map_or_else(|| ac_fleet.as_ref().map_or(0.0, AcFleet::stored), |x| x.acc.total());
+        let e_after = batt.as_ref().map_or(0.0, |x| x.acc.total()) + ac_fleet.as_ref().map_or(0.0, AcFleet::stored);
         let ac_wiring = ac_bus_loss;
         // Stored energy change counts cell energy; conversion losses are booked separately.
         let resid = (pv_dc + import + gen_out + vehicle_ac + vehicle_export) - (served + standby + export + curtailed + clipped + inv_loss + ac_wiring + conv_loss + (e_after - e_before) + sd);
         // Supply available from PV and storage reaches the island load before
         // the generator. Generator charging and surplus stay off the load ledger.
         let grid_to_load = if full_feed_in && !outage { served } else {
-            (import - ch_grid - hybrid_idle).clamp(0.0, served)
+            let overhead = if hybrid_meter.is_some() { standby } else { hybrid_idle };
+            (import - ch_grid - overhead).clamp(0.0, served)
         };
         let generator_to_load = (served - grid_to_load - supply.max(0.0)).max(0.0)
             .min((gen_out - gen_charge).max(0.0));
@@ -699,7 +740,6 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         let battery_to_load = on_site_to_load - pv_to_load - ev_to_load;
         let gross_inverter_ac = ac_other + hybrid_delivery;
         let inverter_idle = (other_inverter_idle + hybrid_idle - unserved_standby).max(0.0);
-        let hybrid_reverse = if hybrid_unit.is_some() { ch_grid } else { 0.0 };
         push(&mut f.inverter_ac_gross, gross_inverter_ac);
         push(&mut f.inverter_ac_net, gross_inverter_ac - inverter_idle - hybrid_reverse);
         for (v, x) in [(&mut f.pv_dc, pv_dc), (&mut f.pv_ac, pv_ac_h), (&mut f.clipped, clipped), (&mut f.load, load), (&mut f.load_served, served), (&mut f.pv_to_load, pv_to_load),
@@ -707,8 +747,12 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
                        (&mut f.batt_charge, ch_in + ch_grid), (&mut f.batt_charge_grid, ch_grid), (&mut f.batt_discharge, dis_out), (&mut f.batt_to_grid, to_grid), (&mut f.import, import), (&mut f.export, export),
                        (&mut f.curtailed, curtailed), (&mut f.unserved, unserved), (&mut f.generator, gen_out), (&mut f.generator_charge, gen_charge), (&mut f.ac_cable_loss, ac_cable_loss), (&mut f.residual, resid)] { push(v, x); }
         let (soc, allocations) = match (batt.as_ref(), ac_fleet.as_ref()) {
-            (Some(bt), _) => (100.0 * bt.soc(), bt.acc.e),
-            (None, Some(fleet)) => (fleet.soc_pct(), fleet.allocations()),
+            (hybrid, Some(fleet)) => {
+                let ac = fleet.allocations();
+                let allocations = hybrid.map_or(ac, |bt| std::array::from_fn(|i| ac[i] + bt.acc.e[i]));
+                (fleet.soc_pct(hybrid), allocations)
+            }
+            (Some(bt), None) => (100.0 * bt.soc(), bt.acc.e),
             (None, None) => (0.0, [0.0; 3]),
         };
         push(&mut f.soc_pct, soc);
@@ -737,8 +781,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         b.battery_capacity_after_pct = bt.remaining_capacity_pct();
     }
     if let Some(fleet) = ac_fleet {
-        (b.battery_full_cycles, b.battery_capacity_after_pct) = fleet.capacity_metrics();
+        (b.battery_full_cycles, b.battery_capacity_after_pct) = fleet.capacity_metrics(batt.as_ref());
         f.battery_banks = fleet.into_flows();
+        if let Some((index, meter)) = hybrid_meter { f.battery_banks.insert(index, meter); }
     }
     Ok(EnergyResult { flows: f, balance: b })
 }

@@ -193,6 +193,15 @@ pub struct Loads {
 }
 impl Default for Loads { fn default() -> Self { Loads { profile: LoadProfile::None, annual_kwh: 4000.0, critical_fraction: 0.3 } } }
 
+/// An independently profiled load on the grid-connected site's common AC bus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsumerLoad {
+    pub id: String,
+    pub name: String,
+    pub profile: LoadProfile,
+    pub annual_kwh: f64,
+}
+
 // ---------------------------------------------------------------- storage
 
 /// How the battery is electrically connected.
@@ -317,6 +326,24 @@ pub enum NetMeteringPeriod {
     Annual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NetMeteringCreditCap {
+    /// Maximum accumulated credit in each settlement zone, in kWh.
+    BankKwh { kwh: f64 },
+    /// Limit credits by withholding the remaining percentage of PV production.
+    ProductionPercent { percent: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NetMeteringMinimum {
+    /// Minimum annual energy charge before fixed fees or surplus payouts.
+    AnnualCharge { amount: f64 },
+    /// Minimum billed kWh in each month of a single-zone monthly contract.
+    MonthlyKwh { kwh: f64 },
+}
+
 /// Terms with independent energy settlement in each tariff zone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetMeteringTerms {
@@ -324,10 +351,20 @@ pub struct NetMeteringTerms {
     /// Carry positive balances to subsequent months of the billing year.
     pub rollover: bool,
     /// Ordered by tariff zone, with one rate table per zone.
+    #[serde(default)]
     pub zone_rates: Vec<CatalogTierRate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub savings_degradation: Option<MeteringDegradation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_cap: Option<NetMeteringCreditCap>,
+    /// Use signed inverter AC production for the archived percentage threshold.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_inverter_net: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<NetMeteringMinimum>,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeteringDegradation {
@@ -366,11 +403,20 @@ impl MeteringDegradation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Consumer {
     ElectricVehicles,
     Heating,
+    Custom(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConsumerNetMetering {
+    /// Share of metered site exports assigned to this consumer before settlement.
+    pub export_share_pct: f64,
+    pub surplus_price: f64,
+    pub terms: NetMeteringTerms,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +432,8 @@ pub struct ConsumerTariff {
     pub zones: Option<ZoneSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_ref: Option<CatalogRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_metering: Option<ConsumerNetMetering>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +510,18 @@ impl NetMeteringTerms {
     }
 
     pub fn valid(&self, zones: Option<&ZoneSchedule>) -> bool {
+        let nonnegative = |value: f64| value.is_finite() && value >= 0.0;
+        if self.credit_cap.is_some_and(|cap| match cap {
+            NetMeteringCreditCap::BankKwh { kwh } => !nonnegative(kwh),
+            NetMeteringCreditCap::ProductionPercent { percent } => !(0.0..=100.0).contains(&percent),
+        }) || self.minimum.is_some_and(|minimum| match minimum {
+            NetMeteringMinimum::AnnualCharge { amount } => !nonnegative(amount),
+            NetMeteringMinimum::MonthlyKwh { kwh } => !nonnegative(kwh)
+                || self.period != NetMeteringPeriod::Monthly
+                || zones.is_some_and(|z| z.zone_prices.len() != 1 || z.rows.iter().flatten().any(|&code| code != 1)),
+        }) {
+            return false;
+        }
         if self.zone_rates.is_empty() { return true; }
         let Some(zones) = zones else { return false; };
         zones.zone_prices.len() == self.zone_rates.len()

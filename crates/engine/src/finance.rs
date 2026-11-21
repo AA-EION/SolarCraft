@@ -25,6 +25,8 @@ pub struct Bill {
     pub energy: f64,
     pub demand: f64,
     pub fixed: f64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub minimum_charge: f64,
     pub export_credit: f64,
     pub total: f64,
     pub import_kwh: f64,
@@ -32,6 +34,8 @@ pub struct Bill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metering: Option<MeteringBill>,
 }
+
+fn zero(value: &f64) -> bool { *value == 0.0 }
 
 pub fn import_price(t: &Tariff, hoy: u32) -> f64 {
     let lt = local_time(hoy);
@@ -49,8 +53,14 @@ pub fn import_price(t: &Tariff, hoy: u32) -> f64 {
 
 /// Annual bill from hourly import/export (Wh) indexed with their local hours.
 pub fn bill(t: &Tariff, import_wh: &[f32], export_wh: &[f32], local_hour: &[u32]) -> Bill {
+    bill_with_production(t, import_wh, export_wh, local_hour, export_wh)
+}
+
+/// Bill a meter with production as well as grid flows. Generation whose only
+/// measured channel is export can use the export series for both.
+pub fn bill_with_production(t: &Tariff, import_wh: &[f32], export_wh: &[f32], local_hour: &[u32], production_wh: &[f32]) -> Bill {
     if let (Some(terms), ExportCompensation::NetMetering { surplus_price }) = (&t.net_metering, &t.export) {
-        return metering::bill(t, terms, *surplus_price, import_wh, export_wh, local_hour);
+        return metering::bill(t, terms, *surplus_price, import_wh, export_wh, local_hour, production_wh);
     }
     let mut b = Bill { fixed: t.fixed_per_month * 12.0, ..Default::default() };
     let (mut imp_m, mut exp_m, mut cost_m, mut peak_m) = ([0.0f64; 12], [0.0f64; 12], [0.0f64; 12], [0.0f64; 12]);
@@ -130,9 +140,11 @@ pub fn cash_flow(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with:
     let r = ec.discount_rate_pct / 100.0;
     let n = ec.horizon_years;
     let annuity = ec.loan.as_ref().map(|l| { let i = l.rate_pct / 100.0; if i.abs() < 1e-12 { l.amount / l.years.max(1) as f64 } else { l.amount * i / (1.0 - (1.0 + i).powi(-(l.years.max(1) as i32))) } });
-    let base_import = without.energy + without.demand + without.fixed - (with.energy + with.demand + with.fixed);
-    let archived = t.net_metering.as_ref()
-        .filter(|terms| terms.period == NetMeteringPeriod::Annual && with.energy <= 1e-9 && with.export_credit == 0.0)
+    let base_import = without.energy + without.demand + without.fixed + without.minimum_charge
+        - (with.energy + with.demand + with.fixed + with.minimum_charge);
+    let archived = t.net_metering.as_ref().filter(|_| t.consumer_rates.is_empty())
+        .filter(|terms| terms.period == NetMeteringPeriod::Annual && terms.minimum.is_none()
+            && terms.credit_cap.is_none() && with.energy <= 1e-9 && with.export_credit == 0.0)
         .and_then(|terms| terms.savings_degradation.as_ref())
         .filter(|curve| curve.reference_annual_pct == ec.degradation_pct_per_year)
         .zip(without.metering.as_ref().and_then(|meter| meter.monthly_flat_cost))

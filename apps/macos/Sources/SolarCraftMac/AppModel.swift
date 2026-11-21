@@ -145,11 +145,12 @@ final class AppModel: ObservableObject {
 
     func pin(_ kind: String, _ id: String) { run { _ = try Core.invokeRaw("library_pin", ["file": file, "kind": kind, "id": id]) }; reload() }
 
-    func importLoad(island: String? = nil) {
+    func importLoad(island: String? = nil, consumer: String? = nil) {
         let panel = NSOpenPanel()
         guard panel.runModal() == .OK, let u = panel.url else { return }
         var request: JSONDict = ["file": file, "source": u.path]
         if let island { request["island"] = island }
+        if let consumer { request["consumer"] = consumer }
         run { _ = try Core.invokeRaw("import_load", request) }
         reload()
     }

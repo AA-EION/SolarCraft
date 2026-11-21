@@ -181,6 +181,7 @@ pub(crate) fn results(view: &mut View, input: &ReportInput) {
             [tr(l, "Imported energy", "Energía importada", "Bezugsenergie", "Energia importada"), cost(before.energy), cost(after.energy)],
             [tr(l, "Demand charges", "Cargos por demanda", "Leistungspreis", "Encargos de demanda"), cost(before.demand), cost(after.demand)],
             [tr(l, "Fixed charges", "Cargos fijos", "Grundpreis", "Encargos fixos"), cost(before.fixed), cost(after.fixed)],
+            [tr(l, "Minimum charge adjustment", "Ajuste por cargo mínimo", "Mindestentgeltzuschlag", "Ajuste por cobrança mínima"), cost(before.minimum_charge), cost(after.minimum_charge)],
             [tr(l, "Export credit", "Crédito de exportación", "Einspeisegutschrift", "Crédito de exportação"), cost(before.export_credit), cost(after.export_credit)],
             [view.s["total"].into(), cost(before.total), cost(after.total)],
         ]);
@@ -189,6 +190,8 @@ pub(crate) fn results(view: &mut View, input: &ReportInput) {
                 [tr(l, "Imports offset", "Importación compensada", "Verrechneter Netzbezug", "Importação compensada"), n(meter.offset_kwh, 2)],
                 [tr(l, "Billed imports", "Importación facturada", "Abgerechneter Bezug", "Importação faturada"), n(meter.billed_kwh, 2)],
                 [tr(l, "Unused exports", "Excedentes sin usar", "Ungenutzte Einspeisung", "Excedente não utilizado"), n(meter.unused_export_kwh, 2)],
+                [tr(l, "Exports excluded by cap", "Excedentes excluidos por límite", "Einspeisung oberhalb der Grenze", "Excedente excluído pelo limite"), n(meter.excluded_export_kwh, 2)],
+                [tr(l, "Additional energy billed at minimum", "Energía adicional por mínimo", "Zusätzliche Abrechnungsenergie", "Energia adicional pelo mínimo"), n(meter.minimum_added_kwh, 2)],
             ]);
         }
         if !f.consumers.is_empty() {

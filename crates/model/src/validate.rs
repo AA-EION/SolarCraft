@@ -340,7 +340,9 @@ fn plant_issues(p: &Project, push: &mut Push) {
     use crate::{plant::{Coupling, LoadProfile}, workflow::SystemType};
     let system = p.workflow.system;
     let all_islands_have_loads = system.islanded() && !p.island_clusters.is_empty() && p.island_clusters.iter().all(|c| c.load.is_some());
-    if !matches!(system, SystemType::Custom | SystemType::GridExport) && !all_islands_have_loads && matches!(p.loads.profile, LoadProfile::None) {
+    let has_consumer_load = p.consumer_loads.iter().any(|c| !matches!(c.profile, LoadProfile::None));
+    if !matches!(system, SystemType::Custom | SystemType::GridExport) && !all_islands_have_loads
+        && !has_consumer_load && matches!(p.loads.profile, LoadProfile::None) {
         push("WORKFLOW_LOAD_REQUIRED", Severity::Error, "/loads/profile".into(), "Select a consumption profile on the Consumption page.".into());
     }
     if (system.needs_ev() && p.ev.is_none() && p.fleet.is_none()) || p.ev.as_ref().is_some_and(|ev| !ev.valid()) {
@@ -395,9 +397,10 @@ fn plant_issues(p: &Project, push: &mut Push) {
     if !all_islands_have_loads && matches!(p.loads.profile, LoadProfile::Synthetic { .. }) && p.loads.annual_kwh <= 0.0 { push("LOAD_ANNUAL", Severity::Error, "/loads/annual_kwh".into(), "Annual consumption must be positive.".into()); }
     if !all_islands_have_loads && !(0.0..=1.0).contains(&p.loads.critical_fraction) { push("LOAD_CRITICAL", Severity::Error, "/loads/critical_fraction".into(), "Critical load share must be between 0 and 1.".into()); }
     if !p.additional_storage.is_empty() && (p.storage.is_none() || p.additional_storage.len() > 31 || system.islanded()
-        || p.storage_banks().any(|s| matches!(s.coupling, Coupling::DcHybrid { .. }) || s.generator_id.is_some())) {
+        || p.storage_banks().filter(|s| matches!(s.coupling, Coupling::DcHybrid { .. })).count() > 1
+        || p.storage_banks().any(|s| s.generator_id.is_some())) {
         push("STORAGE_TOPOLOGY", Severity::Error, "/additional_storage".into(),
-            "A shared bus supports up to 32 AC battery groups with a primary battery and a grid connection.".into());
+            "A shared bus supports up to 32 battery groups with a primary battery and a grid connection. Up to one group can use a DC hybrid inverter. A generator requires a separate setup.".into());
     }
     let paths = p.storage.iter().map(|s| ("/storage".to_owned(), s))
         .chain(p.additional_storage.iter().enumerate().map(|(i, s)| (format!("/additional_storage/{i}"), s)));
@@ -466,25 +469,54 @@ fn plant_issues(p: &Project, push: &mut Push) {
         if !surplus_price.is_finite() || surplus_price < 0.0
             || p.tariff.net_metering.as_ref().is_some_and(|terms| !terms.valid(p.tariff.zones.as_ref())) {
             push("NET_METERING_TERMS", Severity::Error, "/tariff/net_metering".into(),
-                "Use nonnegative surplus and energy rates and one ordered rate table for each tariff zone.".into());
+                "Check settlement periods, zone rates, surplus price, credit limits, and minimum charges.".into());
         }
     }
     for (i, t) in p.tariff.tou.iter().enumerate() {
         if t.start_hour > 23 || t.end_hour > 24 || t.months.iter().any(|m| !(1..=12).contains(m)) { push("TARIFF_PERIOD", Severity::Error, format!("/tariff/tou/{i}"), format!("Tariff period '{}' has invalid hours or months.", t.name)); }
     }
+    let mut load_ids = std::collections::HashSet::new();
+    if p.consumer_loads.len() > 32 {
+        push("CONSUMER_LOAD_LIMIT", Severity::Error, "/consumer_loads".into(), "Configure at most 32 consumer load profiles.".into());
+    }
+    for (i, load) in p.consumer_loads.iter().enumerate() {
+        let valid_profile = match &load.profile {
+            LoadProfile::Series { blob, step_minutes, values, .. } => {
+                blob.len() == 64 && blob.bytes().all(|c| c.is_ascii_hexdigit()) && matches!(step_minutes, 1 | 5 | 15 | 30 | 60)
+                    && *values == 8760 * 60 / *step_minutes as usize
+            }
+            _ => true,
+        };
+        if load.id.is_empty() || load.id.len() > 80 || !load.id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || !load_ids.insert(load.id.as_str()) || load.name.trim().is_empty() || load.name.len() > 200
+            || !(0.0..=1e12).contains(&load.annual_kwh) || !valid_profile {
+            push("CONSUMER_LOAD", Severity::Error, format!("/consumer_loads/{i}"),
+                "Use a unique consumer ID, name, and valid annual load or complete interval series.".into());
+        }
+    }
     let mut seen = std::collections::HashSet::new();
+    let mut assigned_export = 0.0;
     for (i, rate) in p.tariff.consumer_rates.iter().enumerate() {
-        let valid = seen.insert(rate.consumer) && !rate.name.trim().is_empty() && rate.name.len() <= 200
+        let valid = seen.insert(&rate.consumer) && !rate.name.trim().is_empty() && rate.name.len() <= 200
             && [rate.import_price, rate.fixed_per_month, rate.demand_charge_per_kw_month]
                 .iter().all(|v| v.is_finite() && *v >= 0.0);
         if !valid {
             push("CONSUMER_TARIFF", Severity::Error, format!("/tariff/consumer_rates/{i}"),
                 "Use one named rate per consumer with nonnegative prices and charges.".into());
         }
+        if let Some(terms) = &rate.net_metering {
+            if !(0.0..=100.0).contains(&terms.export_share_pct) || !terms.surplus_price.is_finite() || terms.surplus_price < 0.0
+                || !terms.terms.valid(rate.zones.as_ref()) {
+                push("CONSUMER_NET_METERING", Severity::Error, format!("/tariff/consumer_rates/{i}/net_metering"),
+                    "Check the export share, surplus price and net-metering terms.".into());
+            } else {
+                assigned_export += terms.export_share_pct;
+            }
+        }
     }
-    if !seen.is_empty() && matches!(p.tariff.export, crate::plant::ExportCompensation::NetMetering { .. }) {
-        push("CONSUMER_NET_METERING", Severity::Error, "/tariff/consumer_rates".into(),
-            "Use the shared site tariff for net metering.".into());
+    if assigned_export > 100.0 + 1e-9 {
+        push("CONSUMER_EXPORT_SHARES", Severity::Error, "/tariff/consumer_rates".into(),
+            "Consumer export shares must add up to at most 100%.".into());
     }
     if p.economics.horizon_years == 0 || p.economics.horizon_years > 50 { push("ECON_HORIZON", Severity::Error, "/economics/horizon_years".into(), "Analysis period must be 1–50 years.".into()); }
 }

@@ -121,35 +121,58 @@ pub fn import_load_series(path: &Path, file: &Path, unit: &str) -> Result<Value>
 }
 
 pub fn import_load_for(path: &Path, file: &Path, unit: &str, island: Option<&str>) -> Result<Value> {
+    import_profile(path, file, unit, island, None)
+}
+
+pub fn import_consumer_load(path: &Path, file: &Path, unit: &str, consumer: &str) -> Result<Value> {
+    import_profile(path, file, unit, None, Some(consumer))
+}
+
+fn import_profile(path: &Path, file: &Path, unit: &str, island: Option<&str>, consumer: Option<&str>) -> Result<Value> {
     let text = std::fs::read_to_string(file).map_err(|x| e("FILE_READ", format!("{}: {x}", file.display())))?;
     let (mut s, mut p) = open(path)?;
     let id = island.map(|name| p.island_clusters.iter().position(|c| c.name == name)
         .ok_or_else(|| e("NOT_FOUND", format!("Unknown island '{name}'.")))).transpose()?;
+    let consumer_id = consumer.map(|id| p.consumer_loads.iter().position(|c| c.id == id)
+        .ok_or_else(|| e("NOT_FOUND", format!("Unknown consumer '{id}'.")))).transpose()?;
     let series = crate::load_import::parse(&text, unit, p.site.utc_offset())?;
     let total: f64 = series.values.iter().sum();
     if !total.is_finite() { return Err(e("LOAD_PARSE", "Annual consumption exceeds the supported numeric range.")); }
     let bytes = serde_json::to_vec(&series.values).map_err(|x| e("ENCODE", x))?;
     let hash = s.put_blob("load", "application/vnd.solarcraft.load+json", &bytes).map_err(|x| e("PROJECT_SAVE", x))?;
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let loads = match id {
-        Some(i) => p.island_clusters[i].load.get_or_insert_with(Default::default),
-        None => &mut p.loads,
+    let profile = LoadProfile::Series { blob: hash, name: name.clone(), step_minutes: series.step_minutes, values: series.values.len(), local_year: series.local_year };
+    let operation = if let Some(i) = consumer_id {
+        let load = &mut p.consumer_loads[i];
+        load.profile = profile;
+        load.annual_kwh = total;
+        format!("consumer '{}' load series {name}", load.name)
+    } else {
+        let loads = match id {
+            Some(i) => p.island_clusters[i].load.get_or_insert_with(Default::default),
+            None => &mut p.loads,
+        };
+        loads.profile = profile;
+        loads.annual_kwh = total;
+        island.map_or_else(|| format!("load series {name}"), |c| format!("island '{c}' load series {name}"))
     };
-    loads.profile = LoadProfile::Series { blob: hash, name: name.clone(), step_minutes: series.step_minutes, values: series.values.len(), local_year: series.local_year };
-    loads.annual_kwh = total;
-    let operation = island.map_or_else(|| format!("load series {name}"), |c| format!("island '{c}' load series {name}"));
     save(&mut s, &p, &operation)?;
     Ok(serde_json::json!({"name": name, "values": series.values.len(), "step_minutes": series.step_minutes, "annual_kwh": total, "local_year": series.local_year}))
 }
 
 /// The project's consumption series and one optional series per island cluster.
-pub(crate) type LoadSeries = (Option<Vec<f64>>, Vec<Option<Vec<f64>>>);
+pub(crate) struct LoadSeries {
+    pub base: Option<Vec<f64>>,
+    pub islands: Vec<Option<Vec<f64>>>,
+    pub consumers: Vec<Option<Vec<f64>>>,
+}
 
 pub(crate) fn load_series(s: &Store, p: &Project) -> Result<LoadSeries> {
     let islands = if p.workflow.system.islanded() { p.island_clusters.as_slice() } else { &[] };
     let base = if islands.is_empty() || islands.iter().any(|c| c.load.is_none()) { read_load(s, &p.loads.profile)? } else { None };
     let profiles = islands.iter().map(|c| c.load.as_ref().map_or(Ok(None), |load| read_load(s, &load.profile))).collect::<Result<_>>()?;
-    Ok((base, profiles))
+    let consumers = p.consumer_loads.iter().map(|c| read_load(s, &c.profile)).collect::<Result<_>>()?;
+    Ok(LoadSeries { base, islands: profiles, consumers })
 }
 
 fn read_load(s: &Store, profile: &LoadProfile) -> Result<Option<Vec<f64>>> {
@@ -166,6 +189,8 @@ pub struct HourRow {
     pub poa_w_m2: f32, pub t_cell_c: f32, pub pv_dc_wh: f32, pub pv_ac_wh: f32, pub clipped_wh: f32, pub load_wh: f32, pub pv_to_load_wh: f32,
     pub batt_charge_wh: f32, pub batt_discharge_wh: f32, pub soc_pct: f32, pub backup_wh: f32, pub self_wh: f32, pub grid_services_wh: f32,
     pub ev_wh: f32, pub heating_wh: f32, pub dc_cable_wh: f32, pub ac_cable_wh: f32, pub generator_charge_wh: f32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consumer_load_wh: Vec<f32>,
     pub ev_discharge_wh: f32, pub fleet_soc_pct: Vec<f32>, pub heat_store_kwh: Option<f32>,
     pub cluster_soc_pct: Vec<f32>, pub cluster_unserved_wh: Vec<f32>, pub routed_cable_wh: Vec<f32>,
     pub ev_export_wh: f32, pub ev_to_load_wh: f32, pub cluster_load_wh: Vec<f32>,
@@ -182,6 +207,7 @@ pub fn hour_row(r: &SimResult, k: usize) -> HourRow {
         poa_w_m2: g(&r.hourly.poa_w_m2), t_cell_c: g(&r.hourly.t_cell_c), pv_dc_wh: g(&fl.pv_dc), pv_ac_wh: g(&fl.pv_ac), clipped_wh: g(&fl.clipped), load_wh: g(&fl.load), pv_to_load_wh: g(&fl.pv_to_load),
         batt_charge_wh: g(&fl.batt_charge), batt_discharge_wh: g(&fl.batt_discharge), soc_pct: g(&fl.soc_pct), backup_wh: g(&fl.backup_wh), self_wh: g(&fl.self_wh), grid_services_wh: g(&fl.grid_services_wh),
         ev_wh: g(&r.hourly.ev_wh), heating_wh: g(&r.hourly.heating_wh), dc_cable_wh: g(&r.hourly.dc_cable_wh),
+        consumer_load_wh: r.hourly.consumer_loads.iter().map(|load| g(&load.wh)).collect(),
         ac_cable_wh: g(&fl.ac_cable_loss), generator_charge_wh: g(&fl.generator_charge),
         ev_discharge_wh: g(&r.hourly.ev_discharge_wh), fleet_soc_pct: r.hourly.fleet_soc_pct.iter().map(g).collect(),
         heat_store_kwh: r.hourly.heat_store_kwh.get(k).copied(),
@@ -273,8 +299,9 @@ pub fn compare_variants(path: &Path) -> Result<Vec<VariantMetrics>> {
     for (id, name, q) in designs {
         let res = (|| -> Result<SimResult> {
             let (w, hash) = crate::load_weather(&s, &q)?;
-            let (series, islands) = load_series(&s, &solarcraft_model::workflow::Workflow::active(&q))?;
-            solarcraft_engine::simulate_with_island_profiles(&q, &w, &hash, series.as_deref(), &islands, |_| true).map_err(|x| e("SIMULATION", x))
+            let series = load_series(&s, &solarcraft_model::workflow::Workflow::active(&q))?;
+            solarcraft_engine::simulate_with_load_profiles(&q, &w, &hash, series.base.as_deref(),
+                &series.islands, &series.consumers, |_| true).map_err(|x| e("SIMULATION", x))
         })();
         let active = solarcraft_model::workflow::Workflow::active(&q);
         let bkwh = active.storage_banks().filter_map(|st| q.library.battery(&st.battery_id)

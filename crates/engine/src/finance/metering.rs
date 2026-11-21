@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Tariff-zone energy credits and billed demand after settlement.
-use super::{import_price, Bill};
+use super::{import_price, zero, Bill};
 use crate::calendar::local_time;
 use serde::{Deserialize, Serialize};
-use solarcraft_model::plant::{NetMeteringPeriod, NetMeteringTerms, Tariff};
+use solarcraft_model::plant::{NetMeteringCreditCap, NetMeteringMinimum, NetMeteringPeriod, NetMeteringTerms, Tariff};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MeteringBill {
@@ -11,6 +11,12 @@ pub struct MeteringBill {
     pub billed_kwh: f64,
     /// Export remaining after offsetting imports, including balances that expired.
     pub unused_export_kwh: f64,
+    /// Physical export ineligible for either credit or surplus payout.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub excluded_export_kwh: f64,
+    /// Billable kWh added above actual imports by a monthly minimum.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub minimum_added_kwh: f64,
     /// Reduction in the energy charge due to kWh credits, excluding surplus payouts.
     pub energy_credit: f64,
     /// Energy costs in calendar order when the meter has one flat price and no exports.
@@ -22,6 +28,7 @@ pub struct MeteringBill {
 struct Energy {
     imported: f64,
     exported: f64,
+    produced: f64,
     gross_cost: f64,
 }
 
@@ -29,16 +36,46 @@ fn settle(
     result: &mut MeteringBill,
     period: Energy,
     previous_credit: f64,
+    minimum_billed_kwh: f64,
     rate: impl Fn(f64) -> f64,
 ) -> (f64, f64) {
     let available = period.exported + previous_credit;
-    let offset = period.imported.min(available);
-    let billed = period.imported - offset;
+    let offset = (period.imported - minimum_billed_kwh).max(0.0).min(available);
+    let billed = (period.imported - offset).max(minimum_billed_kwh);
     let cost = billed * rate(billed);
     result.offset_kwh += offset;
     result.billed_kwh += billed;
-    result.energy_credit += period.imported * rate(period.imported) - cost;
+    result.minimum_added_kwh += (minimum_billed_kwh - period.imported).max(0.0);
+    let gross = period.imported.max(minimum_billed_kwh);
+    result.energy_credit += gross * rate(gross) - cost;
     (cost, available - offset)
+}
+
+fn apply_cap(months: &mut [Energy; 12], terms: &NetMeteringTerms) -> f64 {
+    match terms.credit_cap {
+        Some(NetMeteringCreditCap::ProductionPercent { percent }) => {
+            let rejected = 1.0 - percent / 100.0;
+            months.iter_mut().map(|month| {
+                let excluded = (month.produced.max(0.0) * rejected).min(month.exported);
+                month.exported -= excluded;
+                excluded
+            }).sum()
+        }
+        Some(NetMeteringCreditCap::BankKwh { kwh }) if terms.period == NetMeteringPeriod::Annual => {
+            // The annual limit applies to cumulative monthly net energy. Imports
+            // in preceding months leave room for the next generation surplus.
+            let mut balance = 0.0;
+            months.iter_mut().map(|month| {
+                let net = month.exported - month.imported;
+                balance += net;
+                let overflow = (balance - kwh).max(0.0).min(net.max(0.0));
+                month.exported -= overflow;
+                balance -= overflow;
+                overflow
+            }).sum()
+        }
+        _ => 0.0,
+    }
 }
 
 pub(super) fn bill(
@@ -48,6 +85,7 @@ pub(super) fn bill(
     import_wh: &[f32],
     export_wh: &[f32],
     local_hour: &[u32],
+    production_wh: &[f32],
 ) -> Bill {
     let prices = tariff.zones.as_ref().map_or(&[][..], |zones| zones.zone_prices.as_slice());
     // The last bucket handles any slot using the ordinary tariff instead of a preset zone.
@@ -66,9 +104,11 @@ pub(super) fn bill(
             .unwrap_or(prices.len());
         let imported = f64::from(import_wh.get(k).copied().unwrap_or_default()) / 1000.0;
         let exported = f64::from(export_wh.get(k).copied().unwrap_or_default()) / 1000.0;
+        let produced = f64::from(production_wh.get(k).copied().unwrap_or_default()) / 1000.0;
         let slot = &mut by_zone[zone][month];
         slot.imported += imported;
         slot.exported += exported;
+        slot.produced += produced;
         let cost = imported * import_price(tariff, hoy);
         slot.gross_cost += cost;
         monthly_cost[month] += cost;
@@ -83,7 +123,8 @@ pub(super) fn bill(
     {
         metering.monthly_flat_cost = Some(monthly_cost);
     }
-    for (zone, months) in by_zone.into_iter().enumerate() {
+    for (zone, mut months) in by_zone.into_iter().enumerate() {
+        metering.excluded_export_kwh += apply_cap(&mut months, terms);
         let price = |period: Energy, quantity| {
             if let Some(&flat) = prices.get(zone) {
                 terms.rate(zone, flat, quantity)
@@ -98,19 +139,29 @@ pub(super) fn bill(
                 let year = months.into_iter().fold(Energy::default(), |a, b| Energy {
                     imported: a.imported + b.imported,
                     exported: a.exported + b.exported,
+                    produced: a.produced + b.produced,
                     gross_cost: a.gross_cost + b.gross_cost,
                 });
-                let (cost, unused) = settle(&mut metering, year, 0.0, |kwh| price(year, kwh));
+                let (cost, unused) = settle(&mut metering, year, 0.0, 0.0, |kwh| price(year, kwh));
                 bill.energy += cost;
                 metering.unused_export_kwh += unused;
             }
             NetMeteringPeriod::Monthly => {
+                let minimum = match terms.minimum {
+                    Some(NetMeteringMinimum::MonthlyKwh { kwh }) if zone == 0 => kwh,
+                    _ => 0.0,
+                };
+                let bank_limit = match terms.credit_cap {
+                    Some(NetMeteringCreditCap::BankKwh { kwh }) => kwh,
+                    _ => f64::INFINITY,
+                };
                 let mut credit = 0.0;
                 for month in months {
-                    let (cost, remainder) = settle(&mut metering, month, credit, |kwh| price(month, kwh));
+                    let (cost, remainder) = settle(&mut metering, month, credit, minimum, |kwh| price(month, kwh));
                     bill.energy += cost;
                     if terms.rollover {
-                        credit = remainder;
+                        credit = remainder.min(bank_limit);
+                        metering.excluded_export_kwh += remainder - credit;
                     } else {
                         metering.unused_export_kwh += remainder;
                     }
@@ -120,7 +171,11 @@ pub(super) fn bill(
         }
     }
     bill.export_credit = metering.unused_export_kwh * surplus_price;
-    bill.total = bill.energy + bill.demand + bill.fixed - bill.export_credit;
+    metering.unused_export_kwh += metering.excluded_export_kwh;
+    if let Some(NetMeteringMinimum::AnnualCharge { amount }) = terms.minimum {
+        bill.minimum_charge = (amount - bill.energy).max(0.0);
+    }
+    bill.total = bill.energy + bill.demand + bill.fixed + bill.minimum_charge - bill.export_credit;
     bill.metering = Some(metering);
     bill
 }
@@ -146,6 +201,9 @@ mod tests {
                     unit_scale: 1.0,
                 }],
                 savings_degradation: None,
+                credit_cap: None,
+                use_inverter_net: false,
+                minimum: None,
             }),
             zones: Some(ZoneSchedule {
                 weekday_rows: [0; 7],
@@ -178,6 +236,9 @@ mod tests {
                 rollover: true,
                 zone_rates: vec![],
                 savings_degradation: None,
+                credit_cap: None,
+                use_inverter_net: false,
+                minimum: None,
             }),
             ..Tariff::default()
         };
@@ -191,5 +252,60 @@ mod tests {
         let monthly = super::super::bill(&tariff, &imported, &exported, &hours);
         assert!((monthly.energy - 2.0).abs() < 1e-9);
         assert_eq!(monthly.metering.unwrap().unused_export_kwh, 8.0);
+    }
+
+    fn capped_tariff(period: NetMeteringPeriod, credit_cap: NetMeteringCreditCap, minimum: Option<NetMeteringMinimum>) -> Tariff {
+        Tariff {
+            import_price: 0.2,
+            export: ExportCompensation::NetMetering { surplus_price: 0.05 },
+            net_metering: Some(NetMeteringTerms {
+                period, rollover: true, zone_rates: vec![], savings_degradation: None,
+                credit_cap: Some(credit_cap), use_inverter_net: false, minimum,
+            }),
+            ..Tariff::default()
+        }
+    }
+
+    #[test]
+    fn production_cap_uses_pv_generation_and_currency_minimum_tops_up_energy() {
+        let tariff = capped_tariff(NetMeteringPeriod::Annual,
+            NetMeteringCreditCap::ProductionPercent { percent: 80.0 },
+            Some(NetMeteringMinimum::AnnualCharge { amount: 1.2 }));
+        let result = super::super::bill_with_production(
+            &tariff, &[0.0, 0.0, 3000.0], &[4000.0, 0.0, 0.0], &[0, 1, 744], &[11_000.0, -1000.0, 0.0],
+        );
+        let meter = result.metering.unwrap();
+        assert!((meter.offset_kwh - 2.0).abs() < 1e-9);
+        assert!((meter.billed_kwh - 1.0).abs() < 1e-9);
+        assert!((meter.excluded_export_kwh - 2.0).abs() < 1e-9);
+        assert!((meter.unused_export_kwh - 2.0).abs() < 1e-9);
+        assert!((result.energy - 0.2).abs() < 1e-9);
+        assert!((result.minimum_charge - 1.0).abs() < 1e-9);
+        assert!((result.total - 1.2).abs() < 1e-9);
+        assert_eq!(result.export_kwh, 4.0);
+        assert_eq!(result.export_credit, 0.0);
+    }
+
+    #[test]
+    fn annual_bank_caps_cumulative_overflow_before_the_later_deficit() {
+        let tariff = capped_tariff(NetMeteringPeriod::Annual,
+            NetMeteringCreditCap::BankKwh { kwh: 3.0 }, None);
+        let result = super::super::bill(&tariff, &[2000.0, 0.0, 4000.0], &[0.0, 8000.0, 0.0], &[0, 744, 1416]);
+        let meter = result.metering.unwrap();
+        assert_eq!((meter.offset_kwh, meter.billed_kwh, meter.excluded_export_kwh), (5.0, 1.0, 3.0));
+        assert_eq!(meter.unused_export_kwh, 3.0);
+        assert_eq!(result.export_credit, 0.0);
+    }
+
+    #[test]
+    fn monthly_minimum_preserves_credit_for_later_months_and_bills_idle_months() {
+        let tariff = capped_tariff(NetMeteringPeriod::Monthly,
+            NetMeteringCreditCap::BankKwh { kwh: 1.0 }, Some(NetMeteringMinimum::MonthlyKwh { kwh: 2.0 }));
+        let result = super::super::bill(&tariff, &[10_000.0, 3000.0], &[10_000.0, 0.0], &[0, 744]);
+        let meter = result.metering.unwrap();
+        assert_eq!(result.import_kwh, 13.0);
+        assert_eq!((meter.offset_kwh, meter.billed_kwh, meter.minimum_added_kwh), (9.0, 24.0, 20.0));
+        assert_eq!((meter.excluded_export_kwh, meter.unused_export_kwh), (1.0, 1.0));
+        assert!((result.total - 4.8).abs() < 1e-9);
     }
 }

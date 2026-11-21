@@ -54,7 +54,10 @@ impl Workflow {
         if system == Custom { return Cow::Borrowed(project); }
         let mut p = project.clone();
         p.grid.feed_in = if system == GridExport { FeedIn::Full } else { FeedIn::Surplus };
-        if system == GridExport { p.loads.profile = LoadProfile::None; }
+        if system == GridExport {
+            p.loads.profile = LoadProfile::None;
+            p.consumer_loads.clear();
+        }
         if !system.needs_storage() {
             p.storage = None;
             p.additional_storage.clear();
@@ -62,6 +65,7 @@ impl Workflow {
         if !system.needs_ev() { p.ev = None; p.fleet = None; }
         if !system.needs_heating() { p.heating = None; p.heat_store = None; }
         if system.islanded() {
+            p.consumer_loads.clear();
             p.additional_storage.clear();
             p.grid.export_limit_kw = None;
             if !p.island_clusters.is_empty() { p.storage = None; }

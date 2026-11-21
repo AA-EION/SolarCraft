@@ -450,6 +450,7 @@ public sealed partial class MainWindow
             if (f is not null && Try(() => Api.Invoke("import_load", new { file = _file, source = f.Path }))) Reload();
         })));
 
+        if (!Islanded) AddConsumerLoads(p);
     }
 
     private void BuildStorage()
@@ -467,7 +468,8 @@ public sealed partial class MainWindow
         var units = Num(T("units"), N(s, "units", 1));
         var c = s?["coupling"];
         var couplingChoices = new List<(string, string)> { ("ac_coupled", T("ac_coupled")), ("integrated", T("integrated")) };
-        if (otherBanks.Count == 0) couplingChoices.Insert(0, ("dc_hybrid", T("dc_hybrid")));
+        if (!otherBanks.Any(b => S(b?["coupling"], "kind") == "dc_hybrid"))
+            couplingChoices.Insert(0, ("dc_hybrid", T("dc_hybrid")));
         var coupling = Combo(T("coupling"), couplingChoices, S(c, "kind") is "" ? "dc_hybrid" : S(c, "kind"));
         var hybrids = Arr(_stringing?["inverters"]).Where(i => i?["has_battery_port"]?.GetValue<bool>() == true).Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).ToList();
         var unit = Combo(T("dc_hybrid"), hybrids, S(c, "unit_id"));
@@ -543,7 +545,7 @@ public sealed partial class MainWindow
                 ["timed_charge"] = s?["timed_charge"]?.DeepClone(), ["timed_discharge"] = s?["timed_discharge"]?.DeepClone(),
             });
         }, true));
-        if (!Islanded && s is JsonObject && S(c, "kind") is "ac_coupled" or "integrated")
+        if (!Islanded && s is JsonObject)
         {
             var banks = new StackPanel { Spacing = 8 };
             banks.Children.Add(Note(T("battery_banks_hint")));
@@ -566,11 +568,28 @@ public sealed partial class MainWindow
         var batteries = Arr(lib?["batteries"]).Where(b => S(b?["converter"], "kind") != "dc_dc").ToArray();
         var battery = Combo(T("battery"), batteries.Select(b => (S(b, "id"), S(b, "model"))).ToList(), S(source, "battery_id"));
         panel.Children.Add(battery);
-        var coupling = Combo(T("coupling"), [("integrated", T("integrated")), ("ac_coupled", T("ac_coupled"))], S(source["coupling"], "kind"));
+        var currentKind = S(source["coupling"], "kind");
+        var configs = new List<(string, string)> { ("integrated", T("integrated")), ("ac_coupled", T("ac_coupled")) };
+        var usedHybrid = S(primary["coupling"], "kind") == "dc_hybrid" ||
+            Arr(_project?["additional_storage"]).Any(other => !ReferenceEquals(other, current) && S(other?["coupling"], "kind") == "dc_hybrid");
+        if (!usedHybrid) configs.Add(("dc_hybrid", T("dc_hybrid")));
+        var coupling = Combo(T("coupling"), configs,
+            current is null && currentKind == "dc_hybrid" ? "ac_coupled" : currentKind);
+        var unit = Combo(T("dc_hybrid"), Arr(_stringing?["inverters"])
+            .Where(i => i?["has_battery_port"]?.GetValue<bool>() == true)
+            .Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).ToList(), S(source["coupling"], "unit_id"));
         var inverter = Combo(T("inverter"), Arr(lib?["battery_inverters"]).Select(b => (S(b, "id"), S(b, "model"))).ToList(),
             S(source["coupling"], "battery_inverter_id"));
         panel.Children.Add(coupling);
         panel.Children.Add(inverter);
+        panel.Children.Add(unit);
+        void ShowConverter()
+        {
+            inverter.Visibility = Sel(coupling) == "ac_coupled" ? Visibility.Visible : Visibility.Collapsed;
+            unit.Visibility = Sel(coupling) == "dc_hybrid" ? Visibility.Visible : Visibility.Collapsed;
+        }
+        coupling.SelectionChanged += (_, _) => ShowConverter();
+        ShowConverter();
         var fields = MakeFields(panel, source, [
             ("units", "units", 1, true), ("soc_min_pct", "soc_window", 10, false),
             ("soc_max_pct", "soc_maximum", 100, false), ("initial_soc_pct", "initial_soc", 50, false),
@@ -580,9 +599,11 @@ public sealed partial class MainWindow
             var bank = (JsonObject)source.DeepClone();
             foreach (var (key, value) in ReadFields(fields)) bank[key] = value?.DeepClone();
             bank["battery_id"] = Sel(battery);
-            bank["coupling"] = Sel(coupling) == "integrated"
-                ? new JsonObject { ["kind"] = "integrated" }
-                : new JsonObject { ["kind"] = "ac_coupled", ["battery_inverter_id"] = Sel(inverter) };
+            bank["coupling"] = Sel(coupling) switch {
+                "integrated" => new JsonObject { ["kind"] = "integrated" },
+                "dc_hybrid" => new JsonObject { ["kind"] = "dc_hybrid", ["unit_id"] = Sel(unit) },
+                _ => new JsonObject { ["kind"] = "ac_coupled", ["battery_inverter_id"] = Sel(inverter) },
+            };
             if (current is null)
             {
                 bank["outages"] = new JsonArray();
@@ -725,38 +746,11 @@ public sealed partial class MainWindow
         var tou = new TextBox { Header = T("tou_periods") + " (name,price,start,end; …)", Width = 520, HorizontalAlignment = HorizontalAlignment.Left,
             Text = string.Join("; ", Arr(t?["tou"]).Select(x => string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3}", S(x, "name"), N(x, "price"), N(x, "start_hour"), N(x, "end_hour")))) };
         foreach (var el in new UIElement[] { currency, imp, Row(exKind, exPrice), Row(fixedM, demand), Row(escI, escE), tou }) p.Children.Add(el);
-        var meters = new StackPanel { Spacing = 8 };
-        meters.Children.Add(Note(T("consumer_tariff_hint")));
-        var editMeters = new List<(string key, JsonNode? source, ToggleSwitch enabled, TextBox name, NumberBox price, NumberBox fixedCharge, NumberBox demandCharge)>();
-        foreach (var (key, label) in new[] { ("electric_vehicles", "ev_page"), ("heating", "heat_page") })
-        {
-            var saved = Arr(t?["consumer_rates"]).FirstOrDefault(rate => S(rate, "consumer") == key);
-            var enabled = new ToggleSwitch { Header = T(label), IsOn = saved is not null };
-            var name = new TextBox { Header = T("tariff"), Text = saved is null ? T(label) : S(saved, "name"), Width = 220 };
-            var price = Num(T("import_price"), N(saved, "import_price", imp.Value));
-            var monthly = Num(T("fixed_monthly"), N(saved, "fixed_per_month"));
-            var demandCharge = Num(T("demand_charge"), N(saved, "demand_charge_per_kw_month"));
-            var rateFields = new StackPanel { Spacing = 6, Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed };
-            rateFields.Children.Add(Row(name, price));
-            rateFields.Children.Add(Row(monthly, demandCharge));
-            enabled.Toggled += (_, _) => rateFields.Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
-            meters.Children.Add(enabled);
-            meters.Children.Add(rateFields);
-            editMeters.Add((key, saved, enabled, name, price, monthly, demandCharge));
-        }
-        var consumerEditor = new Expander { Header = T("consumer_tariffs"), Content = meters,
-            IsExpanded = Arr(t?["consumer_rates"]).Count > 0,
-            Visibility = Sel(exKind) == "net_metering" ? Visibility.Collapsed : Visibility.Visible };
-        exKind.SelectionChanged += (_, _) => consumerEditor.Visibility = Sel(exKind) == "net_metering" ? Visibility.Collapsed : Visibility.Visible;
-        p.Children.Add(consumerEditor);
-        var net = t?["net_metering"];
-        var settlement = Combo(T("metering_period"), [("monthly", T("metering_monthly")), ("annual", T("metering_annual"))],
-            S(net, "period") == "annual" ? "annual" : "monthly");
-        var rollover = new CheckBox { Content = T("metering_rollover"), IsChecked = net?["rollover"]?.GetValue<bool>() == true };
-        var settlementRow = Row(settlement, rollover);
-        settlementRow.Visibility = Sel(exKind) == "net_metering" ? Visibility.Visible : Visibility.Collapsed;
-        exKind.SelectionChanged += (_, _) => settlementRow.Visibility = Sel(exKind) == "net_metering" ? Visibility.Visible : Visibility.Collapsed;
-        p.Children.Add(settlementRow);
+        var metering = MeteringTermsEditor(t?["net_metering"]);
+        void ShowMetering() => metering.Panel.Visibility = Sel(exKind) == "net_metering" ? Visibility.Visible : Visibility.Collapsed;
+        exKind.SelectionChanged += (_, _) => ShowMetering();
+        ShowMetering();
+        p.Children.Add(metering.Panel);
         p.Children.Add(Btn(T("apply"), () =>
         {
             var nt = t?.DeepClone() as JsonObject ?? new JsonObject { ["name"] = "Tariff" };
@@ -770,38 +764,8 @@ public sealed partial class MainWindow
                 nt.Remove("catalog_import_rate");
             }
             nt["export"] = Sel(exKind) switch { "none" => new JsonObject { ["kind"] = "none" }, "net_metering" => new JsonObject { ["kind"] = "net_metering", ["surplus_price"] = exPrice.Value }, _ => new JsonObject { ["kind"] = "fixed", ["price"] = exPrice.Value } };
-            var consumerRates = new JsonArray();
-            if (Sel(exKind) == "net_metering")
-            {
-                if (net is not null || Sel(settlement) == "annual" || rollover.IsChecked == true)
-                {
-                    var contract = net?.DeepClone() as JsonObject ?? new JsonObject();
-                    if (changedImportPrice) contract.Remove("zone_rates");
-                    contract["period"] = Sel(settlement);
-                    contract["rollover"] = rollover.IsChecked == true;
-                    nt["net_metering"] = contract;
-                }
-            }
-            else
-            {
-                nt.Remove("net_metering");
-                foreach (var m in editMeters.Where(m => m.enabled.IsOn))
-                {
-                    var rate = m.source?.DeepClone() as JsonObject ?? new JsonObject();
-                    if (m.source is not null && m.price.Value != N(m.source, "import_price"))
-                    {
-                        rate.Remove("zones");
-                        rate.Remove("catalog_ref");
-                    }
-                    rate["consumer"] = m.key;
-                    rate["name"] = m.name.Text.Trim();
-                    rate["import_price"] = m.price.Value;
-                    rate["fixed_per_month"] = m.fixedCharge.Value;
-                    rate["demand_charge_per_kw_month"] = m.demandCharge.Value;
-                    consumerRates.Add(rate);
-                }
-            }
-            nt["consumer_rates"] = consumerRates;
+            if (Sel(exKind) == "net_metering") nt["net_metering"] = metering.Read(changedImportPrice, false);
+            else nt.Remove("net_metering");
             var periods = new JsonArray();
             foreach (var part in tou.Text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
@@ -813,6 +777,7 @@ public sealed partial class MainWindow
             SetSection("tariff", nt);
         }, true));
 
+        AddConsumerRates(p, t);
         p.Children.Add(H(T("costs")));
         var fields = new[] { ("horizon_years", "horizon"), ("discount_rate_pct", "discount_rate"), ("cost_fixed", "cost_fixed"), ("cost_per_kwp", "cost_per_kwp"), ("cost_per_battery_kwh", "cost_per_kwh"), ("om_pct_of_investment", "om"), ("degradation_pct_per_year", "degradation") };
         var boxes = fields.Select(f => (f.Item1, box: Num(T(f.Item2), N(e, f.Item1)))).ToList();

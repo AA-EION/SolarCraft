@@ -12,7 +12,7 @@ use roxmltree::Node;
 use serde_json::{json, Value};
 use solarcraft_model::{
     equipment::{BatteryCells, BatteryPort, BatterySpec, Chemistry, Converter, Provenance},
-    plant::{BatteryModel, CatalogRef, Coupling, EnergyUse, GridService, Storage, TimedBatteryOperation},
+    plant::{BatteryModel, CatalogRef, Coupling, EnergyUse, GridService, InverterUnit, Storage, TimedBatteryOperation},
     Project,
 };
 
@@ -60,10 +60,11 @@ pub(super) fn apply(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: 
         return Err(e("PVSOL_IMPORT", "The archive must contain between 1 and 32 battery configurations."));
     }
     let mut staged_warnings = Vec::new();
-    let prepared = systems.into_iter().map(|node| prepare(project, node, db, sha, &mut staged_warnings))
+    let prepared = systems.into_iter().map(|node| prepare(project, root, node, db, sha, &mut staged_warnings))
         .collect::<Result<Vec<_>>>()?;
-    if prepared.len() > 1 && prepared.iter().any(|bank| bank.hybrid_port.is_some()) {
-        return Err(e("PVSOL_IMPORT", "Multiple battery configurations require a shared AC bus. An archive with a hybrid battery and another group needs separate migration."));
+    let hybrids = prepared.iter().filter(|bank| bank.hybrid_port.is_some()).count();
+    if hybrids > 1 {
+        return Err(e("PVSOL_IMPORT", "A shared fleet supports one DC hybrid inverter. The archive binds multiple DC battery configurations."));
     }
     project.storage = None;
     project.additional_storage.clear();
@@ -78,7 +79,9 @@ pub(super) fn apply(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: 
         else { project.additional_storage.push(bank.storage); }
     }
     warnings.extend(staged_warnings);
-    if !project.additional_storage.is_empty() {
+    if !project.additional_storage.is_empty() && hybrids == 1 {
+        warnings.push("The DC bank uses its bound hybrid inverter. It charges from that inverter's PV surplus and serves demand before the AC battery groups respond to the remaining bus balance. SolarCraft prevents opposing bank transfers within the same hour.".into());
+    } else if !project.additional_storage.is_empty() {
         warnings.push("The shared AC bus allocates PV surplus and demand in proportion to each battery group's nominal converter rating. Each group keeps its own limits, SOC, and timed controls.".into());
     }
     warnings.push("The detailed batteries use embedded cell ratings and converter curves, start fully charged, and otherwise use self-consumption dispatch. Boost, float and equalisation charging stages require separate migration.".into());
@@ -91,7 +94,34 @@ struct PreparedBank {
     hybrid_port: Option<(String, BatteryPort)>,
 }
 
-fn prepare(project: &Project, node: Node<'_, '_>, db: &Value, sha: &str, warnings: &mut Vec<String>) -> Result<PreparedBank> {
+/// Connection indices count saved inverter configurations or occupied trackers, depending on topology.
+/// The imported design expands quantity into individual units in the same configuration order.
+fn bound_hybrid<'a>(project: &'a Project, root: Node<'_, '_>, mut index: usize, generator_side: bool) -> Result<&'a InverterUnit> {
+    let missing = || e("PVSOL_IMPORT", "The battery points to an inverter configuration or tracker that was not imported.");
+    let mut first = 0;
+    let rows = children(root, "Wechselrichter").flat_map(|node| children(node, "Verschaltung"))
+        .flat_map(|node| children(node, "WRObj"));
+    for row in rows {
+        let units = number::<usize>(row, &["Haeufigkeit"]).filter(|n| (1..=128).contains(n)).ok_or_else(missing)?;
+        let unit = project.electrical.inverters.get(first).ok_or_else(missing)?;
+        let trackers = unit.mppts.iter().filter(|tracker| !tracker.is_empty()).count();
+        let connections = if generator_side { trackers } else { 1 };
+        if index < connections {
+            if units != 1 {
+                return Err(e("PVSOL_IMPORT", "The DC battery targets a repeated inverter configuration. Its individual physical inverter assignment requires separate migration."));
+            }
+            if generator_side && trackers > 1 {
+                return Err(e("PVSOL_IMPORT", "The DC battery targets one occupied tracker on a multi-tracker inverter. SolarCraft's hybrid definition covers the whole inverter."));
+            }
+            return Ok(unit);
+        }
+        index -= connections;
+        first += units;
+    }
+    Err(missing())
+}
+
+fn prepare(project: &Project, root: Node<'_, '_>, node: Node<'_, '_>, db: &Value, sha: &str, warnings: &mut Vec<String>) -> Result<PreparedBank> {
     let count = number::<u32>(node, &["AnzahlBatterieSysteme"]).filter(|count| (1..=128).contains(count))
         .ok_or_else(|| e("PVSOL_IMPORT", "The saved battery quantity must be between 1 and 128."))?;
     let id = value(node, &["BatteryDBId"]).filter(|v| !v.is_empty() && v.len() <= 80)
@@ -178,8 +208,11 @@ fn prepare(project: &Project, node: Node<'_, '_>, db: &Value, sha: &str, warning
         if count != 1 {
             return Err(e("PVSOL_IMPORT", "Multiple DC units on a single hybrid inverter port need separate migration."));
         }
-        let unit = number::<usize>(node, &["ConnectedWrOrMppIndex"]).and_then(|index| project.electrical.inverters.get(index))
-            .ok_or_else(|| e("PVSOL_IMPORT", "The battery system points to an inverter that was not imported."))?;
+        let index = number::<usize>(node, &["ConnectedWrOrMppIndex"])
+            .ok_or_else(|| e("PVSOL_IMPORT", "The archive is missing the DC battery's inverter or tracker index."))?;
+        // The serializer may leave the generator flag set on a catalog DC-link system.
+        let generator_side = system["Coupling"].as_i64() != Some(3) && xml_dc;
+        let unit = bound_hybrid(project, root, index, generator_side)?;
         let inverter = project.library.inverter(&unit.inverter_id)
             .ok_or_else(|| e("PVSOL_IMPORT", "The battery inverter record is missing from the project library."))?;
         spec.unverified.insert("pack_voltage_window".into(), json!("±20 % of nominal (the archive stores no converter voltage window)"));
@@ -234,5 +267,36 @@ mod tests {
         let doc = roxmltree::Document::parse(&bad).unwrap();
         assert!(timed(doc.root_element(), "Charge", 5.0, &mut warnings).is_none());
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn dc_binding_counts_saved_configurations_and_uses_the_selected_inverter() {
+        use solarcraft_model::plant::StringGroup;
+
+        let source = r#"<Project><Wechselrichter><Verschaltung>
+            <WRObj><Haeufigkeit>2</Haeufigkeit></WRObj>
+            <WRObj><Haeufigkeit>1</Haeufigkeit></WRObj>
+            </Verschaltung></Wechselrichter></Project>"#;
+        let doc = roxmltree::Document::parse(source).unwrap();
+        let mut p = Project::new("test", "Connection", 0.0, 0.0);
+        let array = p.arrays[0].id.clone();
+        let strings = vec![StringGroup {
+            array_id: array, modules_per_string: 8, strings: 1, series_chain: None, optimizer: None,
+        }];
+        for id in ["first-1", "first-2", "second"] {
+            let mut mppts = vec![strings.clone(), vec![]];
+            if id != "second" { mppts[1] = strings.clone(); }
+            p.electrical.inverters.push(InverterUnit {
+                id: id.into(), name: id.into(), inverter_id: "model".into(),
+                mppts, interconnected: vec![],
+            });
+        }
+        let root = doc.root_element();
+        assert_eq!(bound_hybrid(&p, root, 1, false).unwrap().id, "second");
+        assert_eq!(bound_hybrid(&p, root, 2, true).unwrap().id, "second");
+        assert!(bound_hybrid(&p, root, 0, false).is_err());
+        assert!(bound_hybrid(&p, root, 1, true).is_err());
+        p.electrical.inverters[2].mppts[1] = strings;
+        assert!(bound_hybrid(&p, root, 2, true).is_err());
     }
 }

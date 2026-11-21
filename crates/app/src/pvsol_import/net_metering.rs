@@ -5,12 +5,48 @@ use roxmltree::Node;
 use serde_json::Value;
 use solarcraft_catalog::tariff::{encode_htnt, zone_schedule};
 use solarcraft_model::{
-    plant::{CatalogTierRate, DegradationArray, ExportCompensation, MeteringDegradation, NetMeteringPeriod, NetMeteringTerms, ZoneSchedule},
+    plant::{CatalogTierRate, DegradationArray, ExportCompensation, MeteringDegradation,
+        NetMeteringCreditCap, NetMeteringMinimum, NetMeteringPeriod, NetMeteringTerms, ZoneSchedule},
     Project,
 };
 
 fn nonnegative(value: &Value) -> Option<f64> {
     value.as_f64().filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+fn saved_limit(value: &Value) -> Option<f64> {
+    if value.is_null() { Some(0.0) } else { nonnegative(value) }
+}
+
+fn credit_cap(demand: &Value, period: NetMeteringPeriod, zone_count: usize) -> Result<Option<NetMeteringCreditCap>, &'static str> {
+    match demand["ThresholdType_1"].as_str().unwrap_or_default() {
+        "" | "none" => Ok(None),
+        "KwhKumuliert" if period == NetMeteringPeriod::Annual && zone_count == 1 => {
+            let kwh = nonnegative(&demand["ThresholdValue_1"]).ok_or("invalid cumulative credit limit")?;
+            Ok(Some(NetMeteringCreditCap::BankKwh { kwh }))
+        }
+        "KwhKumuliert" => Err("cumulative credit limits outside a single-zone annual account"),
+        "ProzentDerErzeugtenEnergie" => {
+            let percent = nonnegative(&demand["ThresholdValue_1"]).filter(|p| *p <= 100.0)
+                .ok_or("production percentage outside 0–100")?;
+            Ok(Some(NetMeteringCreditCap::ProductionPercent { percent }))
+        }
+        "ProzentDerLast" => Err("the archived load-percentage credit limit"),
+        _ => Err("an unknown credit limit"),
+    }
+}
+
+fn minimum(demand: &Value, period: NetMeteringPeriod, zone_count: usize) -> Result<Option<NetMeteringMinimum>, &'static str> {
+    let value = saved_limit(&demand["MinimumPrice"]).ok_or("invalid minimum charge")?;
+    if value == 0.0 { return Ok(None); }
+    match demand["MinimumPriceUnit"].as_str() {
+        Some("Euro_Jahr") => Ok(Some(NetMeteringMinimum::AnnualCharge { amount: value })),
+        Some("kWh_Monat") if period == NetMeteringPeriod::Monthly && zone_count == 1 => {
+            Ok(Some(NetMeteringMinimum::MonthlyKwh { kwh: value }))
+        }
+        Some("kWh_Monat") => Err("a monthly kWh minimum outside a single-zone monthly account"),
+        _ => Err("an unknown minimum charge unit"),
+    }
 }
 
 fn prices(demand: &Value) -> Option<(ZoneSchedule, Vec<CatalogTierRate>)> {
@@ -82,15 +118,24 @@ pub(super) fn apply(p: &mut Project, economy: &Value, demand: &Value, root: Node
             return;
         }
     };
-    if ["MinimumPrice", "DemandTariff", "ThresholdValue_1"].iter().any(|&key| {
-        !demand[key].is_null() && nonnegative(&demand[key]) != Some(0.0)
-    }) || demand["ThresholdType_1"].as_str().is_some_and(|kind| kind != "none") {
-        warnings.push("The archived net-metering settlement requires a minimum, demand charge, or credit cap; review these billing terms.".into());
+    if saved_limit(&demand["DemandTariff"]) != Some(0.0) {
+        warnings.push("The archived net-metering settlement requires an unverified demand-charge period.".into());
         return;
     }
     let Some((zones, zone_rates)) = prices(demand) else {
         warnings.push("The archived net-metering settlement has missing or unsupported zone rates.".into());
         return;
+    };
+    let credit_cap = credit_cap(demand, period, zone_rates.len());
+    let minimum = minimum(demand, period, zone_rates.len());
+    let (credit_cap, minimum) = match (credit_cap, minimum) {
+        (Ok(cap), Ok(minimum)) => (cap, minimum),
+        (cap, minimum) => {
+            for problem in [cap.err(), minimum.err()].into_iter().flatten() {
+                warnings.push(format!("The archived net-metering settlement uses {problem}. Review the saved terms before using the bill."));
+            }
+            return;
+        }
     };
     p.tariff.import_price = zones.zone_prices[0];
     p.tariff.zones = Some(zones);
@@ -104,6 +149,9 @@ pub(super) fn apply(p: &mut Project, economy: &Value, demand: &Value, root: Node
         rollover: demand["SaldoRollover"].as_bool().unwrap_or_default(),
         zone_rates,
         savings_degradation: degradation(p, root),
+        credit_cap,
+        use_inverter_net: matches!(credit_cap, Some(NetMeteringCreditCap::ProductionPercent { .. })),
+        minimum,
     });
 }
 
@@ -113,12 +161,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn maps_units_and_rejects_ambiguous_thresholds() {
+        let annual = NetMeteringPeriod::Annual;
+        let monthly = NetMeteringPeriod::Monthly;
+        let mut d = json!({"ThresholdType_1":"KwhKumuliert", "ThresholdValue_1":50,
+            "MinimumPrice":80, "MinimumPriceUnit":"Euro_Jahr"});
+        assert_eq!(credit_cap(&d, annual, 1), Ok(Some(NetMeteringCreditCap::BankKwh { kwh: 50.0 })));
+        assert!(credit_cap(&d, annual, 2).is_err());
+        assert_eq!(minimum(&d, annual, 1), Ok(Some(NetMeteringMinimum::AnnualCharge { amount: 80.0 })));
+        d["ThresholdType_1"] = json!("ProzentDerErzeugtenEnergie");
+        d["MinimumPriceUnit"] = json!("kWh_Monat");
+        assert_eq!(credit_cap(&d, monthly, 2), Ok(Some(NetMeteringCreditCap::ProductionPercent { percent: 50.0 })));
+        assert_eq!(minimum(&d, monthly, 1), Ok(Some(NetMeteringMinimum::MonthlyKwh { kwh: 80.0 })));
+        assert!(minimum(&d, annual, 1).is_err());
+        assert!(minimum(&d, monthly, 2).is_err());
+        d["ThresholdType_1"] = json!("ProzentDerLast");
+        assert!(credit_cap(&d, monthly, 1).is_err());
+    }
+
+    #[test]
     fn contract_period_overrides_the_legacy_balance_display_period() {
         let e = json!({"BilanzierungsModel":{"Data":{"Bilanzzeitraum":1}},"StrompreisaenderungsFaktor":0.03});
         let d = json!({
             "PeriodicDuration": "Jaehrlich",
             "SaldoRollover": true,
-            "ThresholdType_1": "none",
+            "ThresholdType_1": "ProzentDerErzeugtenEnergie",
+            "ThresholdValue_1": 60.0,
             "HTNT": {
                 "WochenTage": ["a", "a", "a", "a", "a", "a", "a"],
                 "TarriffZoneDefList": [vec![1; 288]],
@@ -137,6 +205,9 @@ mod tests {
         assert_eq!(p.tariff.net_metering.as_ref().unwrap().period, NetMeteringPeriod::Annual);
         assert_eq!(p.tariff.import_price, 0.1637);
         assert_eq!(p.tariff.import_escalation_pct, 3.0);
-        assert_eq!(p.tariff.net_metering.unwrap().zone_rates[0].tiers.len(), 2);
+        let terms = p.tariff.net_metering.unwrap();
+        assert_eq!(terms.zone_rates[0].tiers.len(), 2);
+        assert_eq!(terms.credit_cap, Some(NetMeteringCreditCap::ProductionPercent { percent: 60.0 }));
+        assert!(terms.use_inverter_net);
     }
 }

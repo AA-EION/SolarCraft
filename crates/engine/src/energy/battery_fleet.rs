@@ -30,6 +30,13 @@ pub(super) struct AcFleet<'a> {
     capacity_wh: f64,
 }
 
+/// Transfers already made by the hybrid on this hour's shared bus.
+#[derive(Default)]
+pub(super) struct HybridTransfers {
+    pub charged_wh: f64,
+    pub discharged_wh: f64,
+}
+
 #[derive(Default)]
 pub(super) struct FleetHour {
     pub balance_wh: f64,
@@ -68,9 +75,7 @@ impl<'a> Bank<'a> {
         }
         Ok(Self {
             state: Batt::new(st, spec), converter, charge_w, discharge_w,
-            meter: BatteryBankFlow { battery_id: st.battery_id.clone(), units: st.units,
-                charge_wh: Vec::with_capacity(hours), charge_grid_wh: Vec::with_capacity(hours),
-                discharge_wh: Vec::with_capacity(hours), soc_pct: Vec::with_capacity(hours) },
+            meter: BatteryBankFlow::new(st, hours),
         })
     }
 
@@ -134,10 +139,7 @@ impl<'a> Bank<'a> {
     fn finish(&mut self, hour: BankHour<'_>) -> f64 {
         self.state.throughput += hour.discharge_wh;
         let loss = self.state.dissipate(self.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
-        self.meter.charge_wh.push(hour.charge_wh as f32);
-        self.meter.charge_grid_wh.push(hour.grid_charge_wh as f32);
-        self.meter.discharge_wh.push(hour.discharge_wh as f32);
-        self.meter.soc_pct.push((100.0 * self.state.soc()) as f32);
+        self.meter.record(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, 100.0 * self.state.soc());
         loss
     }
 }
@@ -147,12 +149,16 @@ impl<'a> AcFleet<'a> {
         if p.additional_storage.is_empty() { return Ok(None); }
         if p.storage.is_none() || p.additional_storage.len() > 31 || p.workflow.system.islanded()
             || p.storage_banks().any(|st| st.generator_id.is_some()) {
-            return Err("Multiple battery groups require a primary battery and a shared grid-connected AC bus.".into());
+            return Err("Multiple battery groups require a primary battery and one grid-connected bus without a generator.".into());
         }
-        let banks = p.storage_banks().map(|st| {
-            let spec = p.library.battery(&st.battery_id).ok_or("battery missing")?;
-            Bank::new(p, st, spec, hours)
-        }).collect::<Result<Vec<_>, String>>()?;
+        if p.storage_banks().filter(|st| matches!(st.coupling, Coupling::DcHybrid { .. })).count() > 1 {
+            return Err("A battery fleet can bind at most one DC hybrid inverter.".into());
+        }
+        let banks = p.storage_banks().filter(|st| !matches!(st.coupling, Coupling::DcHybrid { .. }))
+            .map(|st| {
+                let spec = p.library.battery(&st.battery_id).ok_or("battery missing")?;
+                Bank::new(p, st, spec, hours)
+            }).collect::<Result<Vec<_>, String>>()?;
         let nominal_power_w = banks.iter().map(|bank| bank.converter.p_ac_max_w).sum();
         let capacity_wh = banks.iter().map(|bank| bank.state.e_cap).sum();
         Ok(Some(Self { banks, nominal_power_w, capacity_wh }))
@@ -166,43 +172,50 @@ impl<'a> AcFleet<'a> {
         self.banks.iter().map(|bank| bank.state.acc.total()).sum()
     }
 
-    pub(super) fn soc_pct(&self) -> f64 {
+    pub(super) fn soc_pct(&self, hybrid: Option<&Batt<'_>>) -> f64 {
         let total: f64 = self.banks.iter().map(|bank| bank.state.floor + bank.state.acc.total()).sum();
-        100.0 * total / self.capacity_wh
+        let hybrid_stored = hybrid.map_or(0.0, |bank| bank.floor + bank.acc.total());
+        100.0 * (total + hybrid_stored) / (self.capacity_wh + hybrid.map_or(0.0, |bank| bank.e_cap))
     }
 
     pub(super) fn allocations(&self) -> [f64; 3] {
         self.banks.iter().fold([0.0; 3], |sum, bank| std::array::from_fn(|i| sum[i] + bank.state.acc.e[i]))
     }
 
-    pub(super) fn capacity_metrics(&self) -> (f64, f64) {
-        let usable: f64 = self.banks.iter().flat_map(|bank| bank.state.acc.cap).sum();
-        let throughput: f64 = self.banks.iter().map(|bank| bank.state.throughput).sum();
-        let available: f64 = self.banks.iter().map(|bank| bank.state.e_cap * bank.state.remaining_capacity_pct()).sum();
-        (if usable > 0.0 { throughput / usable } else { 0.0 }, available / self.capacity_wh)
+    pub(super) fn capacity_metrics(&self, hybrid: Option<&Batt<'_>>) -> (f64, f64) {
+        let states = || self.banks.iter().map(|bank| &bank.state).chain(hybrid);
+        let usable: f64 = states().flat_map(|bank| bank.acc.cap).sum();
+        let throughput: f64 = states().map(|bank| bank.throughput).sum();
+        let available: f64 = states().map(|bank| bank.e_cap * bank.remaining_capacity_pct()).sum();
+        let capacity = self.capacity_wh + hybrid.map_or(0.0, |bank| bank.e_cap);
+        (if usable > 0.0 { throughput / usable } else { 0.0 }, available / capacity)
     }
 
     pub(super) fn into_flows(self) -> Vec<BatteryBankFlow> {
         self.banks.into_iter().map(|bank| bank.meter).collect()
     }
 
-    pub(super) fn step(&mut self, net: f64, local_hour: u32, outage: bool, full_feed_in: bool, export_limit: Option<f64>) -> FleetHour {
+    pub(super) fn step(&mut self, net: f64, local_hour: u32, outage: bool, full_feed_in: bool, export_limit: Option<f64>,
+        hybrid: HybridTransfers,
+    ) -> FleetHour {
         let mut result = FleetHour { balance_wh: net, ..Default::default() };
         let mut hours: Vec<_> = self.banks.iter().map(|bank| bank.limits(local_hour, outage)).collect();
         for (bank, hour) in self.banks.iter_mut().zip(&mut hours) {
             // Each controller receives a share of the same pre-storage bus measurement.
             let share = net * (bank.converter.p_ac_max_w / self.nominal_power_w);
-            if share > 0.0 && hour.timed_discharge.is_none() {
+            if share > 0.0 && hour.timed_discharge.is_none() && hybrid.discharged_wh <= 1e-9 {
                 let charged = bank.charge(hour, share, false);
                 result.balance_wh -= charged;
                 result.pv_charge_wh += charged;
-            } else if share < 0.0 && (!full_feed_in || outage) && hour.timed_charge.is_none() && hour.timed_discharge.is_none() {
+            } else if share < 0.0 && (!full_feed_in || outage) && hour.timed_charge.is_none()
+                && hour.timed_discharge.is_none() && hybrid.charged_wh <= 1e-9
+            {
                 let discharged = bank.discharge(hour, -share, if outage { &OUTAGE } else { &NORMAL });
                 result.balance_wh += discharged;
                 result.discharge_wh += discharged;
             }
         }
-        if !outage && result.pv_charge_wh <= 1e-9 {
+        if !outage && result.pv_charge_wh <= 1e-9 && hybrid.charged_wh <= 1e-9 {
             for (bank, hour) in self.banks.iter_mut().zip(&mut hours) {
                 let before = result.balance_wh;
                 let headroom = export_limit.map_or(f64::INFINITY, |limit| (limit - before).max(0.0));
@@ -227,7 +240,7 @@ impl<'a> AcFleet<'a> {
         }
         // A charge request may use residual PV before importing. Suppress opposing
         // directions on the shared bus to avoid circulation between battery groups.
-        if !outage && result.discharge_wh <= 1e-9 {
+        if !outage && result.discharge_wh <= 1e-9 && hybrid.discharged_wh <= 1e-9 {
             for (bank, hour) in self.banks.iter_mut().zip(&mut hours) {
                 let timed = hour.timed_charge.is_some();
                 if !timed && (!bank.state.st.grid_charge_backup || hour.timed_discharge.is_some()) { continue; }

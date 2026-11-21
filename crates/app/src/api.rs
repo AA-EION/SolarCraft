@@ -43,7 +43,7 @@ pub const METHODS: &[&str] = &[
 ];
 
 /// Project sections that `set_section` replaces as a whole (validated on save).
-pub const SECTIONS: &[&str] = &["ev", "fleet", "imported_ev_groups", "heating", "heat_store", "island_plan", "island_clusters", "hourly_cables", "grid", "loads", "storage", "additional_storage", "tariff", "economics", "electrical", "losses", "simulation", "customer", "site"];
+pub const SECTIONS: &[&str] = &["ev", "fleet", "imported_ev_groups", "heating", "heat_store", "island_plan", "island_clusters", "hourly_cables", "grid", "loads", "consumer_loads", "storage", "additional_storage", "tariff", "economics", "electrical", "losses", "simulation", "customer", "site"];
 
 fn lib_path(p: &Value) -> PathBuf { p.get("library").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::userlib::default_path) }
 fn cat_path(p: &Value) -> PathBuf { p.get("catalog").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::catalog_ops::default_catalog) }
@@ -171,7 +171,18 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         }
         "add_equipment" => app::plant_ops::add_equipment(&path(params, "file")?, &s(params, "kind")?, arg(params, "record")?),
         "add_generic_storage_equipment" => Ok(json!({"ids": app::plant_ops::add_generic_storage_equipment(&path(params, "file")?)?})),
-        "import_load" => app::plant_ops::import_load_for(&path(params, "file")?, &path(params, "source")?, params.get("unit").and_then(Value::as_str).unwrap_or("kwh"), params.get("island").and_then(Value::as_str)),
+        "import_load" => {
+            let file = path(params, "file")?;
+            let source = path(params, "source")?;
+            let unit = params.get("unit").and_then(Value::as_str).unwrap_or("kwh");
+            let island = params.get("island").and_then(Value::as_str);
+            if let Some(consumer) = params.get("consumer").and_then(Value::as_str) {
+                if island.is_some() { return Err(bad("Specify either an island or a consumer.")); }
+                app::plant_ops::import_consumer_load(&file, &source, unit, consumer)
+            } else {
+                app::plant_ops::import_load_for(&file, &source, unit, island)
+            }
+        },
         "stringing" => app::plant_ops::stringing(&path(params, "file")?),
         "set_stringing" => {
             // {file, manual: bool, inverters?: [...]} — manual=false returns to derived stringing.
@@ -263,6 +274,9 @@ pub fn summary(r: &solarcraft_engine::SimResult) -> Value {
                "ac_kwh": r.flows.ac_cable_loss.iter().map(|&w| f64::from(w)).sum::<f64>() / 1000.0},
            "ev": r.ev, "heating": r.heating, "island_finance": r.island_finance,
            "fleet": r.fleet, "heat_store": r.heat_store, "clusters": r.clusters, "routed_cables": r.routed_cables,
+           "consumer_loads": r.hourly.consumer_loads.iter().map(|load| json!({
+               "id":load.id, "name":load.name, "annual_kwh":load.wh.iter().map(|&wh| f64::from(wh)).sum::<f64>() / 1000.0,
+           })).collect::<Vec<_>>(),
            "battery_banks": r.flows.battery_banks.iter().map(|bank| json!({
                "battery_id":bank.battery_id, "units":bank.units,
                "charge_kwh":bank.charge_wh.iter().map(|&v| f64::from(v)).sum::<f64>() / 1000.0,
