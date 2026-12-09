@@ -465,3 +465,293 @@ fn mixed_hybrid_reverse_draw_separates_local_ac_from_grid_energy() {
     assert_eq!(r.flows.inverter_ac_net, [-200.0]);
     assert!(r.balance.max_abs_residual_wh < 1e-6);
 }
+
+#[test]
+fn multiple_hybrids_meter_own_pv_and_supply_one_ac_bus() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::plant::Coupling;
+    let (mut p, inverter) = mixed_battery_fixture();
+    let mut east = p.additional_storage[0].clone();
+    east.coupling = Coupling::DcHybrid { unit_id: "east".into() };
+    p.additional_storage.push(east);
+    let units = [
+        UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] },
+        UnitInput { id: "east", spec: &inverter, dc_w: vec![1800.0, 0.0], v_dc: vec![350.0, 0.0] },
+    ];
+    let r = dispatch(&p, &units, &[900.0, 2700.0], &[12, 23], 1.0).unwrap();
+    let [ac, west, east] = r.flows.battery_banks.as_slice() else { panic!("expected three battery meters") };
+    assert_eq!(ac.hybrid_unit_id, None);
+    assert_eq!(west.hybrid_unit_id.as_deref(), Some("pv"));
+    assert_eq!(east.hybrid_unit_id.as_deref(), Some("east"));
+    assert_eq!(west.charge_wh, [1000.0, 0.0]);
+    assert_eq!(east.charge_wh, [1000.0, 0.0]);
+    assert_eq!(west.discharge_wh, [0.0, 1200.0]);
+    assert_eq!(east.discharge_wh, [0.0, 1200.0]);
+    assert_eq!(ac.charge_wh, [1900.0, 0.0]);
+    assert_eq!(ac.discharge_wh, [0.0, 300.0]);
+    assert_eq!(r.flows.inverter_ac_gross, [2800.0, 2400.0]);
+    assert_eq!(r.flows.import, [0.0, 0.0]);
+    assert_eq!(r.flows.export, [0.0, 0.0]);
+    assert_eq!(r.balance.pv_to_battery_dc_kwh, 2.0);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn multiple_hybrids_share_export_headroom_and_do_not_charge_each_other() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::{equipment::InverterSpec, plant::{Coupling, TimedBatteryOperation}};
+    let (mut p, inverter) = mixed_battery_fixture();
+    let mut west = p.additional_storage.remove(0);
+    let mut east = west.clone();
+    east.coupling = Coupling::DcHybrid { unit_id: "east".into() };
+    let timer = |target_soc_pct, periods| TimedBatteryOperation { target_soc_pct, power_kw: 1.0, periods };
+    west.timed_discharge = Some(timer(20.0, vec![[12 * 3600, 13 * 3600]]));
+    east.timed_discharge = Some(timer(20.0, vec![[12 * 3600, 14 * 3600]]));
+    west.timed_charge = Some(timer(75.0, vec![[13 * 3600, 14 * 3600], [22 * 3600, 23 * 3600]]));
+    east.timed_charge = Some(timer(75.0, vec![[22 * 3600, 23 * 3600]]));
+    let mut ac = p.storage.replace(west).unwrap();
+    ac.timed_discharge = Some(timer(20.0, vec![[12 * 3600, 13 * 3600]]));
+    p.additional_storage = vec![ac, east];
+    p.grid.export_limit_kw = Some(1.4);
+    let mut pv = InverterSpec::generic(5.0);
+    pv.night_w = 0.0;
+    pv.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+    let units = [
+        UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] },
+        UnitInput { id: "east", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] },
+        UnitInput { id: "plain", spec: &pv, dc_w: vec![0.0, 0.0, 800.0], v_dc: vec![0.0, 0.0, 350.0] },
+    ];
+    let r = dispatch(&p, &units, &[0.0, 0.0, 100.0], &[12, 13, 22], 1.0).unwrap();
+    let [west, ac, east] = r.flows.battery_banks.as_slice() else { panic!("expected three battery meters") };
+    assert_eq!(west.discharge_wh, [1000.0, 0.0, 0.0]);
+    assert_eq!(east.discharge_wh, [400.0, 1000.0, 0.0]);
+    assert_eq!(ac.discharge_wh, [0.0; 3]);
+    assert_eq!(west.charge_grid_wh, [0.0, 0.0, 300.0]);
+    assert_eq!(east.charge_grid_wh, [0.0, 0.0, 1000.0]);
+    assert_eq!(r.flows.import, [0.0, 0.0, 1300.0]);
+    assert_eq!(r.flows.export, [1400.0, 1000.0, 0.0]);
+    assert_eq!(r.flows.inverter_ac_net, [1400.0, 1000.0, -1200.0]);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn multiple_dc_banks_cannot_claim_one_physical_port() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    let (mut p, inverter) = mixed_battery_fixture();
+    let duplicate = p.additional_storage[0].clone();
+    p.additional_storage.push(duplicate);
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0], v_dc: vec![0.0] };
+    assert!(dispatch(&p, &[unit], &[0.0], &[0], 1.0).err().unwrap().contains("already has a DC battery"));
+}
+
+/// Two DC hybrids only (no AC group): the primary bank and one additional bank each own a
+/// physical inverter port with its own limits and state of charge.
+fn two_dc_banks_fixture() -> (Project, solarcraft_model::equipment::InverterSpec, solarcraft_model::equipment::InverterSpec) {
+    use solarcraft_model::equipment::InverterSpec;
+    use solarcraft_model::plant::{Coupling, GridService};
+    let mut p = dispatch_fixture(Coupling::DcHybrid { unit_id: "west".into() });
+    let west = p.storage.as_mut().unwrap();
+    west.initial_soc_pct = 50.0;
+    west.grid_services_pct = 0.0;
+    west.grid_service = GridService::None;
+    let mut east = west.clone();
+    east.coupling = Coupling::DcHybrid { unit_id: "east".into() };
+    east.initial_soc_pct = 80.0;
+    let mut spec = p.library.battery(&east.battery_id).unwrap().clone();
+    spec.id = "east-bank".into();
+    spec.capacity_kwh = 10.0;
+    east.battery_id = spec.id.clone();
+    p.library.batteries.push(spec);
+    p.additional_storage.push(east);
+    let hybrid = |charge: f64, discharge: f64| {
+        let mut inverter = InverterSpec::generic_hybrid(5.0);
+        inverter.night_w = 0.0;
+        inverter.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+        let port = inverter.battery_port.as_mut().unwrap();
+        port.p_charge_max_w = charge;
+        port.p_discharge_max_w = discharge;
+        port.dc_dc_efficiency = 1.0;
+        inverter
+    };
+    (p, hybrid(1000.0, 1200.0), hybrid(600.0, 700.0))
+}
+
+#[test]
+fn two_dc_hybrids_without_ac_group_keep_distinct_limits_soc_and_signed_flow() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::plant::TimedBatteryOperation;
+    let (mut p, west_spec, east_spec) = two_dc_banks_fixture();
+    // Hour 3: the east bank draws a timed grid charge through its own inverter.
+    p.additional_storage[0].timed_charge = Some(TimedBatteryOperation {
+        target_soc_pct: 90.0, power_kw: 0.5, periods: vec![[22 * 3600, 23 * 3600]],
+    });
+    let units = [
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![1000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] },
+    ];
+    let load = [0.0, 1500.0, 2500.0, 0.0];
+    let r = dispatch(&p, &units, &load, &[12, 20, 21, 22], 1.0).unwrap();
+    let [west, east] = r.flows.battery_banks.as_slice() else { panic!("expected one meter per DC bank") };
+    assert_eq!(west.hybrid_unit_id.as_deref(), Some("west"));
+    assert_eq!(east.hybrid_unit_id.as_deref(), Some("east"));
+    assert_ne!(west.battery_id, east.battery_id);
+    // Charge is limited by each bank's own port: min(surplus, port) per bank.
+    assert_eq!(west.charge_wh[0], 1000.0);
+    assert_eq!(east.charge_wh[0], 600.0);
+    // Discharge never exceeds the owning port limit and the two banks together cover the load.
+    for k in [1, 2] {
+        assert!(west.discharge_wh[k] <= 1200.0 + 1e-3 && east.discharge_wh[k] <= 700.0 + 1e-3);
+        let covered = f64::from(west.discharge_wh[k] + east.discharge_wh[k]);
+        assert!((covered - f64::from(r.flows.load_served[k] - r.flows.import[k])).abs() < 1e-3,
+            "hour {k}: {covered} vs load {} import {}", r.flows.load_served[k], r.flows.import[k]);
+    }
+    assert_eq!(west.discharge_wh[2], 1200.0);
+    assert_eq!(east.discharge_wh[2], 700.0);
+    assert_eq!(r.flows.import[2], 600.0);
+    // Independent SOC ledgers: Δsoc = ±energy / capacity with unit efficiencies.
+    let expected = |start: f64, cap_wh: f64, charge: &[f32], discharge: &[f32]| {
+        let mut soc = start;
+        charge.iter().zip(discharge).map(|(&c, &d)| { soc += 100.0 * f64::from(c - d) / cap_wh; soc }).collect::<Vec<_>>()
+    };
+    for (bank, start, cap) in [(west, 50.0, 20_000.0), (east, 80.0, 10_000.0)] {
+        for (got, want) in bank.soc_pct.iter().zip(expected(start, cap, &bank.charge_wh, &bank.discharge_wh)) {
+            assert!((f64::from(*got) - want).abs() < 1e-3, "soc {got} vs {want}");
+            assert!((5.0..=100.0).contains(&f64::from(*got)));
+        }
+    }
+    // The fleet SOC is the capacity-weighted mean of its banks.
+    for k in 0..4 {
+        let mean = (f64::from(west.soc_pct[k]) * 20.0 + f64::from(east.soc_pct[k]) * 10.0) / 30.0;
+        assert!((f64::from(r.flows.soc_pct[k]) - mean).abs() < 1e-3);
+    }
+    // Reverse draw through the east inverter is a negative net AC flow, limited by the timer.
+    assert_eq!(east.charge_grid_wh[3], 500.0);
+    assert_eq!(west.charge_grid_wh[3], 0.0);
+    assert_eq!(r.flows.import[3], 500.0);
+    assert_eq!(r.flows.inverter_ac_net[3], -500.0);
+    assert!(r.flows.inverter_ac_net[0] > 0.0);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn two_dc_hybrids_follow_the_shared_export_limit_in_every_hour() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    let (mut p, west_spec, east_spec) = two_dc_banks_fixture();
+    p.grid.export_limit_kw = Some(1.0);
+    for bank in p.storage.iter_mut().chain(&mut p.additional_storage) {
+        bank.initial_soc_pct = 100.0;
+    }
+    let units = [
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![4000.0; 2], v_dc: vec![350.0; 2] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![2000.0; 2], v_dc: vec![350.0; 2] },
+    ];
+    let r = dispatch(&p, &units, &[500.0, 0.0], &[12, 13], 1.0).unwrap();
+    // Full batteries cannot absorb PV, so the grid limit curtails instead of letting banks exceed it.
+    for k in 0..2 {
+        assert!(r.flows.export[k] <= 1000.0 + 1e-3, "export {} above shared limit", r.flows.export[k]);
+        assert!(r.flows.curtailed[k] > 0.0);
+    }
+    for bank in &r.flows.battery_banks {
+        assert!(bank.soc_pct.iter().all(|&s| s <= 100.0 + 1e-4));
+    }
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn dc_hybrid_ports_survive_a_project_serialization_round_trip() {
+    use solarcraft_model::plant::{Coupling, DemandMinimum, NetMeteringCreditCap};
+    let (mut p, _, _) = two_dc_banks_fixture();
+    p.tariff.demand_minimum = Some(DemandMinimum { annual_charge: 87.5, shared_contract: Some("x/1/87.5".into()) });
+    let text = serde_json::to_string(&p).unwrap();
+    let back: Project = serde_json::from_str(&text).unwrap();
+    assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&p).unwrap());
+    let ports: Vec<_> = back.storage_banks().map(|bank| match &bank.coupling {
+        Coupling::DcHybrid { unit_id } => unit_id.clone(),
+        other => panic!("unexpected coupling {other:?}"),
+    }).collect();
+    assert_eq!(ports, ["west", "east"]);
+    assert_eq!(back.tariff.demand_minimum, p.tariff.demand_minimum);
+    let cap = NetMeteringCreditCap::ArchivedLoadPercent { value: 12.5 };
+    assert_eq!(serde_json::from_str::<NetMeteringCreditCap>(&serde_json::to_string(&cap).unwrap()).unwrap(), cap);
+}
+
+#[test]
+fn duplicate_dc_port_binding_is_reported_by_validation() {
+    use solarcraft_model::plant::Coupling;
+    let (mut p, _, _) = two_dc_banks_fixture();
+    let codes = |p: &Project| solarcraft_model::validate::validate(p).into_iter().map(|i| i.code).collect::<Vec<_>>();
+    assert!(!codes(&p).contains(&"STORAGE_DC_PORT"));
+    p.additional_storage[0].coupling = Coupling::DcHybrid { unit_id: "west".into() };
+    assert!(codes(&p).contains(&"STORAGE_DC_PORT"));
+}
+
+#[test]
+fn two_dc_hybrids_close_the_ledger_and_respect_limits_across_service_modes() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    use solarcraft_model::plant::{GridService, Outage};
+    // Deterministic pseudo-random PV and load, 72 hours, repeated for each control strategy.
+    let mut seed = 0x2545_F491_u64;
+    let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f64 / (1u64 << 53) as f64 };
+    let hours = 72;
+    let pv_w: Vec<f64> = (0..hours).map(|h| if (6..18).contains(&(h % 24)) { 5200.0 * next() } else { 0.0 }).collect();
+    let pv_e: Vec<f64> = (0..hours).map(|h| if (7..17).contains(&(h % 24)) { 2600.0 * next() } else { 0.0 }).collect();
+    let load: Vec<f64> = (0..hours).map(|_| 200.0 + 3500.0 * next()).collect();
+    let local: Vec<u32> = (0..hours as u32).map(|h| h % 24).collect();
+    for (lossy, (name, service, backup, limit, outage)) in [false, true].into_iter().flat_map(|lossy| [
+        ("ordinary", GridService::None, false, None, false),
+        ("grid-charged backup", GridService::None, true, None, false),
+        ("peak shaving", GridService::PeakShaving { import_limit_kw: 0.8 }, false, None, false),
+        ("export window", GridService::ExportWindow { start_hour: 17, end_hour: 21, power_kw: 3.0 }, false, Some(1.5), false),
+        ("outage", GridService::None, true, None, true),
+    ].map(move |case| (lossy, case))) {
+        let (mut p, mut west_spec, mut east_spec) = two_dc_banks_fixture();
+        if lossy {
+            for battery in &mut p.library.batteries { battery.roundtrip_efficiency = 0.9; battery.self_discharge_pct_per_month = 3.0; }
+            for spec in [&mut west_spec, &mut east_spec] {
+                spec.efficiency_curve = vec![[0.05, 0.90], [0.5, 0.97], [1.0, 0.96]];
+                spec.battery_port.as_mut().unwrap().dc_dc_efficiency = 0.95;
+            }
+        }
+        for bank in p.storage.iter_mut().chain(&mut p.additional_storage) {
+            bank.grid_service = service.clone();
+            bank.grid_services_pct = if matches!(service, GridService::None) { 0.0 } else { 50.0 };
+            bank.grid_charge_backup = backup;
+            bank.backup_reserve_pct = if backup { 30.0 } else { 0.0 };
+            if outage { bank.outages = vec![Outage { start_hour: 2, hours: 6 }]; }
+        }
+        p.grid.export_limit_kw = limit;
+        let units = [
+            UnitInput { id: "west", spec: &west_spec, dc_w: pv_w.clone(), v_dc: vec![350.0; hours] },
+            UnitInput { id: "east", spec: &east_spec, dc_w: pv_e.clone(), v_dc: vec![350.0; hours] },
+        ];
+        let r = dispatch(&p, &units, &load, &local, 1.0).unwrap();
+        assert!(r.balance.max_abs_residual_wh < 1e-6, "{name} (lossy {lossy}): residual {}", r.balance.max_abs_residual_wh);
+        let [west, east] = r.flows.battery_banks.as_slice() else { panic!("two meters") };
+        for (bank, charge_limit, discharge_limit) in [(west, 1000.0, 1200.0), (east, 600.0, 700.0)] {
+            assert_eq!(bank.soc_pct.len(), hours);
+            for k in 0..hours {
+                assert!((5.0 - 1e-4..=100.0 + 1e-4).contains(&f64::from(bank.soc_pct[k])), "{name}: soc {}", bank.soc_pct[k]);
+                assert!(f64::from(bank.charge_wh[k]) <= charge_limit + 1e-3, "{name}: charge {}", bank.charge_wh[k]);
+                assert!(f64::from(bank.discharge_wh[k]) <= discharge_limit + 1e-3, "{name}: discharge {}", bank.discharge_wh[k]);
+                assert!(bank.charge_wh[k] >= 0.0 && bank.discharge_wh[k] >= 0.0);
+                assert!(bank.charge_grid_wh[k] <= bank.charge_wh[k] + 1e-3);
+                assert!(!(bank.charge_wh[k] > 1e-3 && bank.discharge_wh[k] > 1e-3), "{name}: bank charges and discharges in hour {k}");
+            }
+        }
+        let total = |v: &[f32]| v.iter().map(|&x| f64::from(x)).sum::<f64>();
+        assert!(total(&r.flows.batt_discharge) > 1000.0, "{name}: scenario never discharges");
+        if outage {
+            let (low, high) = r.flows.backup_wh.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            assert!(low < high, "{name}: the outage never draws on the backup allocation");
+        }
+        for k in 0..hours {
+            if let Some(limit) = limit { assert!(f64::from(r.flows.export[k]) <= limit * 1000.0 + 1e-2, "{name}: export {}", r.flows.export[k]); }
+            assert!(r.flows.import[k] >= 0.0 && r.flows.export[k] >= 0.0);
+            // Aggregate meters equal the sum of the bank meters.
+            let charge = f64::from(west.charge_wh[k] + east.charge_wh[k]);
+            assert!((f64::from(r.flows.batt_charge[k]) - charge).abs() < 1e-2, "{name}: hour {k} charge {} vs {charge}", r.flows.batt_charge[k]);
+            let discharge = f64::from(west.discharge_wh[k] + east.discharge_wh[k]);
+            assert!((f64::from(r.flows.batt_discharge[k]) - discharge).abs() < 1e-2, "{name}: hour {k} discharge {} vs {discharge}", r.flows.batt_discharge[k]);
+        }
+    }
+}

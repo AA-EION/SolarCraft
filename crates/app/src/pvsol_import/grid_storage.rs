@@ -62,16 +62,38 @@ pub(super) fn apply(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: 
     let mut staged_warnings = Vec::new();
     let prepared = systems.into_iter().map(|node| prepare(project, root, node, db, sha, &mut staged_warnings))
         .collect::<Result<Vec<_>>>()?;
-    let hybrids = prepared.iter().filter(|bank| bank.hybrid_port.is_some()).count();
-    if hybrids > 1 {
-        return Err(e("PVSOL_IMPORT", "A shared fleet supports one DC hybrid inverter. The archive binds multiple DC battery configurations."));
+    let mut bindings = std::collections::HashSet::new();
+    for (unit, _) in prepared.iter().filter_map(|bank| bank.hybrid_port.as_ref()) {
+        if !bindings.insert(unit.clone()) {
+            return Err(e("PVSOL_IMPORT", format!("Several DC battery configurations bind the same inverter '{unit}'.")));
+        }
     }
+    let hybrids = bindings.len();
     project.storage = None;
     project.additional_storage.clear();
+    let mut configured = std::collections::HashSet::new();
     for bank in prepared {
         if let Some((id, port)) = bank.hybrid_port {
-            project.library.inverters.iter_mut().find(|inverter| inverter.id == id)
-                .expect("hybrid inverter verified before import").battery_port = Some(port);
+            let unit = project.electrical.inverters.iter_mut().find(|unit| unit.id == id)
+                .expect("physical hybrid inverter verified before import");
+            let record = project.library.inverters.iter().position(|inverter| inverter.id == unit.inverter_id)
+                .expect("hybrid equipment verified before import");
+            if configured.insert(unit.inverter_id.clone()) {
+                project.library.inverters[record].battery_port = Some(port);
+            } else if project.library.inverters[record].battery_port.as_ref() != Some(&port) {
+                // Two identical inverter models can have distinct saved battery-side converters.
+                let mut inverter = project.library.inverters[record].clone();
+                let alias = format!("{}-dc-{}", inverter.id, unit.id);
+                inverter.id = alias.clone();
+                let mut suffix = 2;
+                while project.library.inverter(&inverter.id).is_some() {
+                    inverter.id = format!("{alias}-{suffix}");
+                    suffix += 1;
+                }
+                inverter.battery_port = Some(port);
+                unit.inverter_id.clone_from(&inverter.id);
+                project.library.inverters.push(inverter);
+            }
         }
         project.library.batteries.retain(|battery| battery.id != bank.spec.id);
         project.library.batteries.push(bank.spec);
@@ -79,7 +101,9 @@ pub(super) fn apply(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: 
         else { project.additional_storage.push(bank.storage); }
     }
     warnings.extend(staged_warnings);
-    if !project.additional_storage.is_empty() && hybrids == 1 {
+    if hybrids > 1 {
+        warnings.push(format!("SolarCraft restored {hybrids} independent hybrid ports. They use their own DC input and battery limits, share the grid export limit, and respond to the bus in the saved battery order before any AC banks."));
+    } else if !project.additional_storage.is_empty() && hybrids == 1 {
         warnings.push("The DC bank uses its bound hybrid inverter. It charges from that inverter's PV surplus and serves demand before the AC battery groups respond to the remaining bus balance. SolarCraft prevents opposing bank transfers within the same hour.".into());
     } else if !project.additional_storage.is_empty() {
         warnings.push("The shared AC bus allocates PV surplus and demand in proportion to each battery group's nominal converter rating. Each group keeps its own limits, SOC, and timed controls.".into());
@@ -213,7 +237,7 @@ fn prepare(project: &Project, root: Node<'_, '_>, node: Node<'_, '_>, db: &Value
         // The serializer may leave the generator flag set on a catalog DC-link system.
         let generator_side = system["Coupling"].as_i64() != Some(3) && xml_dc;
         let unit = bound_hybrid(project, root, index, generator_side)?;
-        let inverter = project.library.inverter(&unit.inverter_id)
+        project.library.inverter(&unit.inverter_id)
             .ok_or_else(|| e("PVSOL_IMPORT", "The battery inverter record is missing from the project library."))?;
         spec.unverified.insert("pack_voltage_window".into(), json!("±20 % of nominal (the archive stores no converter voltage window)"));
         if system["Coupling"].as_i64() == Some(3) {
@@ -224,7 +248,7 @@ fn prepare(project: &Project, root: Node<'_, '_>, node: Node<'_, '_>, db: &Value
             dc_dc_efficiency: curve.iter().find(|k| k[0] == 0.5).map_or(0.95, |k| k[1]),
             efficiency_curve: curve, p_rated_w: Some(nominal_w),
         };
-        (Coupling::DcHybrid { unit_id: unit.id.clone() }, Some((inverter.id.clone(), port)))
+        (Coupling::DcHybrid { unit_id: unit.id.clone() }, Some((unit.id.clone(), port)))
     };
     let scale = |mut control: TimedBatteryOperation| {
         // The archive saves this power per unit. The native timer limits the whole group.

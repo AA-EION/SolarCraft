@@ -31,7 +31,10 @@ fn credit_cap(demand: &Value, period: NetMeteringPeriod, zone_count: usize) -> R
                 .ok_or("production percentage outside 0–100")?;
             Ok(Some(NetMeteringCreditCap::ProductionPercent { percent }))
         }
-        "ProzentDerLast" => Err("the archived load-percentage credit limit"),
+        "ProzentDerLast" => {
+            let value = nonnegative(&demand["ThresholdValue_1"]).ok_or("invalid archived load credit limit")?;
+            Ok(Some(NetMeteringCreditCap::ArchivedLoadPercent { value }))
+        }
         _ => Err("an unknown credit limit"),
     }
 }
@@ -150,7 +153,9 @@ pub(super) fn apply(p: &mut Project, economy: &Value, demand: &Value, root: Node
         zone_rates,
         savings_degradation: degradation(p, root),
         credit_cap,
-        use_inverter_net: matches!(credit_cap, Some(NetMeteringCreditCap::ProductionPercent { .. })),
+        use_inverter_net: matches!(credit_cap, Some(
+            NetMeteringCreditCap::ProductionPercent { .. } | NetMeteringCreditCap::ArchivedLoadPercent { .. }
+        )),
         minimum,
     });
 }
@@ -176,7 +181,11 @@ mod tests {
         assert!(minimum(&d, annual, 1).is_err());
         assert!(minimum(&d, monthly, 2).is_err());
         d["ThresholdType_1"] = json!("ProzentDerLast");
-        assert!(credit_cap(&d, monthly, 1).is_err());
+        assert_eq!(credit_cap(&d, monthly, 1), Ok(Some(NetMeteringCreditCap::ArchivedLoadPercent { value: 50.0 })));
+        d["ThresholdValue_1"] = json!(120);
+        assert_eq!(credit_cap(&d, annual, 2), Ok(Some(NetMeteringCreditCap::ArchivedLoadPercent { value: 120.0 })));
+        d["ThresholdValue_1"] = json!(-1);
+        assert!(credit_cap(&d, annual, 1).is_err());
     }
 
     #[test]

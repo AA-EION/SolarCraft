@@ -333,6 +333,8 @@ pub enum NetMeteringCreditCap {
     BankKwh { kwh: f64 },
     /// Limit credits by withholding the remaining percentage of PV production.
     ProductionPercent { percent: f64 },
+    /// Archived `ProzentDerLast`: the stored number caps monthly PV minus load in kWh.
+    ArchivedLoadPercent { value: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -419,6 +421,22 @@ pub struct ConsumerNetMetering {
     pub terms: NetMeteringTerms,
 }
 
+/// Floor on the annual energy charge for an ordinary import contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DemandMinimum {
+    pub annual_charge: f64,
+    /// Imported consumers can share the same supplier contract and one floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_contract: Option<String>,
+}
+
+impl DemandMinimum {
+    pub fn valid(&self) -> bool {
+        (0.0..=1e12).contains(&self.annual_charge)
+            && self.shared_contract.as_ref().is_none_or(|id| !id.is_empty() && id.len() <= 200)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsumerTariff {
     pub consumer: Consumer,
@@ -428,6 +446,8 @@ pub struct ConsumerTariff {
     pub fixed_per_month: f64,
     #[serde(default)]
     pub demand_charge_per_kw_month: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demand_minimum: Option<DemandMinimum>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zones: Option<ZoneSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,6 +470,8 @@ pub struct Tariff {
     pub fixed_per_month: f64,
     /// Charge per kW of the month's highest hourly import.
     pub demand_charge_per_kw_month: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demand_minimum: Option<DemandMinimum>,
     /// Annual price escalation, %.
     pub import_escalation_pct: f64,
     pub export_escalation_pct: f64,
@@ -514,6 +536,7 @@ impl NetMeteringTerms {
         if self.credit_cap.is_some_and(|cap| match cap {
             NetMeteringCreditCap::BankKwh { kwh } => !nonnegative(kwh),
             NetMeteringCreditCap::ProductionPercent { percent } => !(0.0..=100.0).contains(&percent),
+            NetMeteringCreditCap::ArchivedLoadPercent { value } => !nonnegative(value),
         }) || self.minimum.is_some_and(|minimum| match minimum {
             NetMeteringMinimum::AnnualCharge { amount } => !nonnegative(amount),
             NetMeteringMinimum::MonthlyKwh { kwh } => !nonnegative(kwh)
@@ -587,7 +610,7 @@ impl ZoneSchedule {
 impl Default for Tariff {
     fn default() -> Self {
         Tariff { name: "Flat tariff".into(), currency: "EUR".into(), import_price: 0.30, tou: vec![], export: ExportCompensation::Fixed { price: 0.08 }, net_metering: None,
-                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None }
+                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, demand_minimum: None, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None }
     }
 }
 

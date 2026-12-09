@@ -82,9 +82,11 @@ public sealed partial class MainWindow
         var rollover = new CheckBox { Content = T("metering_rollover"), IsChecked = source?["rollover"]?.GetValue<bool>() == true };
         panel.Children.Add(Row(period, rollover));
         var cap = source?["credit_cap"];
-        var capKind = Combo(T("metering_cap"), [("none", T("gs_none")), ("bank_kwh", T("metering_cap_kwh")),
-            ("production_percent", T("metering_cap_pv_pct"))], S(cap, "kind") is "" ? "none" : S(cap, "kind"));
-        var capValue = Num(T("metering_value"), N(cap, "kwh", N(cap, "percent")));
+        var capChoices = new List<(string, string)> { ("none", T("gs_none")), ("bank_kwh", T("metering_cap_kwh")),
+            ("production_percent", T("metering_cap_pv_pct")) };
+        if (S(cap, "kind") == "archived_load_percent") capChoices.Add(("archived_load_percent", T("metering_cap_archived_load")));
+        var capKind = Combo(T("metering_cap"), capChoices, S(cap, "kind") is "" ? "none" : S(cap, "kind"));
+        var capValue = Num(T("metering_value"), N(cap, "kwh", N(cap, "percent", N(cap, "value"))));
         var minimum = source?["minimum"];
         var minimumKind = Combo(T("metering_minimum"), [("none", T("gs_none")), ("annual_charge", T("metering_annual_charge")),
             ("monthly_kwh", T("metering_monthly_kwh"))], S(minimum, "kind") is "" ? "none" : S(minimum, "kind"));
@@ -110,6 +112,7 @@ public sealed partial class MainWindow
             terms["credit_cap"] = Sel(capKind) switch {
                 "bank_kwh" => new JsonObject { ["kind"] = "bank_kwh", ["kwh"] = capValue.Value },
                 "production_percent" => new JsonObject { ["kind"] = "production_percent", ["percent"] = capValue.Value },
+                "archived_load_percent" => new JsonObject { ["kind"] = "archived_load_percent", ["value"] = capValue.Value },
                 _ => null,
             };
             terms["minimum"] = Sel(minimumKind) switch {
@@ -120,6 +123,15 @@ public sealed partial class MainWindow
             return terms;
         }
         return (panel, Read);
+    }
+
+    private static JsonObject? DemandMinimumValue(JsonNode? saved, double amount, bool changedPrice)
+    {
+        if (amount == 0) return null;
+        var rule = !changedPrice && N(saved, "annual_charge") == amount
+            ? saved?.DeepClone() as JsonObject ?? new JsonObject() : new JsonObject();
+        rule["annual_charge"] = amount;
+        return rule;
     }
 
     private void AddConsumerRates(Panel parent, JsonNode? tariff)
@@ -150,6 +162,7 @@ public sealed partial class MainWindow
         var price = Num(T("import_price"), N(current, "import_price", defaultPrice));
         var fixedCharge = Num(T("fixed_monthly"), N(current, "fixed_per_month"));
         var demandCharge = Num(T("demand_charge"), N(current, "demand_charge_per_kw_month"));
+        var minimum = Num(T("demand_annual_minimum"), N(current?["demand_minimum"], "annual_charge"));
         foreach (var field in new UIElement[] { consumer, name, price, fixedCharge, demandCharge }) panel.Children.Add(field);
         var savedNet = current?["net_metering"];
         var useNet = new ToggleSwitch { Header = T("net_metering"), IsOn = savedNet is not null };
@@ -157,8 +170,14 @@ public sealed partial class MainWindow
         var payout = Num(T("export_price"), N(savedNet, "surplus_price"));
         var editor = MeteringTermsEditor(savedNet?["terms"]);
         editor.Panel.Children.Insert(0, Row(share, payout));
-        editor.Panel.Visibility = useNet.IsOn ? Visibility.Visible : Visibility.Collapsed;
-        useNet.Toggled += (_, _) => editor.Panel.Visibility = useNet.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        void ShowSettlement()
+        {
+            editor.Panel.Visibility = useNet.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            minimum.Visibility = useNet.IsOn ? Visibility.Collapsed : Visibility.Visible;
+        }
+        useNet.Toggled += (_, _) => ShowSettlement();
+        ShowSettlement();
+        panel.Children.Add(minimum);
         panel.Children.Add(useNet);
         panel.Children.Add(editor.Panel);
         return AdvancedDialog(T("consumer_tariffs"), panel, () =>
@@ -178,6 +197,7 @@ public sealed partial class MainWindow
             rate["import_price"] = price.Value;
             rate["fixed_per_month"] = fixedCharge.Value;
             rate["demand_charge_per_kw_month"] = demandCharge.Value;
+            if (!useNet.IsOn) rate["demand_minimum"] = DemandMinimumValue(current?["demand_minimum"], minimum.Value, changed);
             rate["net_metering"] = useNet.IsOn ? new JsonObject {
                 ["export_share_pct"] = share.Value, ["surplus_price"] = payout.Value,
                 ["terms"] = editor.Read(changed, true),

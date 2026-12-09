@@ -889,8 +889,8 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
         let (without, with, consumers) = if tariff.consumer_rates.is_empty() {
             let zero = vec![0.0; n];
             (finance::bill(&tariff, &load_f32, &zero, &local_hour),
-             finance::bill_with_production(&tariff, &en.flows.import, &en.flows.export, &local_hour,
-                 finance::consumers::production(&tariff, &en.flows)), vec![])
+             finance::bill_with_meter_basis(&tariff, &en.flows.import, &en.flows.export, &local_hour,
+                 finance::consumers::production(&tariff, &en.flows), &en.flows.load), vec![])
         } else {
             use finance::consumers::Demand;
             use solarcraft_model::plant::Consumer;
@@ -902,11 +902,9 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
             })).collect();
             finance::consumers::bills(&tariff, &demands, &en.flows, &load_f32, &local_hour)
         };
-        let mut result = finance::cash_flow(&tariff, &p.economics, &finance::Plant {
+        Some(finance::cash_flow_with_consumers(&tariff, &p.economics, &finance::Plant {
             dc_kwp, ac_kw, battery_kwh, pv_ac_kwh: en.balance.pv_generation_kwh,
-        }, without, with);
-        result.consumers = consumers;
-        Some(result)
+        }, without, with, consumers))
     };
     progress(1.0);
     if en.balance.pv_to_battery_dc_kwh > 0.0 {

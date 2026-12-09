@@ -96,6 +96,7 @@ pub fn apply(t: &mut Tariff, family: TariffFamily, rec: &Value, ctx: TariffConte
         t.import_price = defaults.import_price;
         t.fixed_per_month = defaults.fixed_per_month;
         t.demand_charge_per_kw_month = defaults.demand_charge_per_kw_month;
+        t.demand_minimum = None;
         t.tou.clear();
         t.zones = None;
         t.net_metering = None;
@@ -154,7 +155,17 @@ pub fn apply(t: &mut Tariff, family: TariffFamily, rec: &Value, ctx: TariffConte
         t.name = rec["name"].as_str().unwrap_or("").to_string();
         t.catalog_ref = Some(cref);
     }
-    for (k, why) in [("minimumPrice", "minimum price rule"), ("thresholdValue_1", "threshold rule"), ("saldoRollover", "rollover rule"), ("payoutDuration", "payout duration")] {
+    let minimum = &rec["minimumPrice"];
+    if !minimum.is_null() && minimum.as_f64() != Some(0.0) {
+        if let Some(annual_charge) = minimum.as_f64().filter(|&x| (0.0..=1e12).contains(&x) && family == TariffFamily::Demand
+            && (rec["minimumPriceUnitId"].is_null() || rec["minimumPriceUnitId"].as_i64() == Some(0))) {
+            t.demand_minimum = Some(solarcraft_model::plant::DemandMinimum { annual_charge, shared_contract: None });
+            cv.notes.push(format!("annual minimum energy charge {annual_charge}"));
+        } else {
+            cv.unsupported.push(format!("minimum price rule ({minimum}) requires a supported annual demand unit"));
+        }
+    }
+    for (k, why) in [("thresholdValue_1", "threshold rule"), ("saldoRollover", "rollover rule"), ("payoutDuration", "payout duration")] {
         if !rec[k].is_null() && rec[k] != json!(0) && rec[k] != json!(false) { cv.unsupported.push(format!("{why} ({k} = {}) preserved, not applied", rec[k])); }
     }
     if rec["isDynamic"].as_bool() == Some(true) { cv.unsupported.push("dynamic tariff: no price series in the source".into()); }

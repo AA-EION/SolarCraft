@@ -397,13 +397,13 @@ fn plant_issues(p: &Project, push: &mut Push) {
     if !all_islands_have_loads && matches!(p.loads.profile, LoadProfile::Synthetic { .. }) && p.loads.annual_kwh <= 0.0 { push("LOAD_ANNUAL", Severity::Error, "/loads/annual_kwh".into(), "Annual consumption must be positive.".into()); }
     if !all_islands_have_loads && !(0.0..=1.0).contains(&p.loads.critical_fraction) { push("LOAD_CRITICAL", Severity::Error, "/loads/critical_fraction".into(), "Critical load share must be between 0 and 1.".into()); }
     if !p.additional_storage.is_empty() && (p.storage.is_none() || p.additional_storage.len() > 31 || system.islanded()
-        || p.storage_banks().filter(|s| matches!(s.coupling, Coupling::DcHybrid { .. })).count() > 1
         || p.storage_banks().any(|s| s.generator_id.is_some())) {
         push("STORAGE_TOPOLOGY", Severity::Error, "/additional_storage".into(),
-            "A shared bus supports up to 32 battery groups with a primary battery and a grid connection. Up to one group can use a DC hybrid inverter. A generator requires a separate setup.".into());
+            "A shared bus supports up to 32 battery groups with a primary battery and a grid connection. A generator requires a separate setup.".into());
     }
     let paths = p.storage.iter().map(|s| ("/storage".to_owned(), s))
         .chain(p.additional_storage.iter().enumerate().map(|(i, s)| (format!("/additional_storage/{i}"), s)));
+    let mut hybrid_ports = std::collections::HashSet::new();
     for (base, st) in paths {
         let Some(b) = p.library.battery(&st.battery_id) else { push("BATTERY_MISSING", Severity::Error, format!("{base}/battery_id"), format!("Battery '{}' is not in the project library.", st.battery_id)); continue };
         for (name, timed) in [("timed_charge", &st.timed_charge), ("timed_discharge", &st.timed_discharge)] {
@@ -427,6 +427,10 @@ fn plant_issues(p: &Project, push: &mut Push) {
         if pr.len() != 3 || st.charge_priority.len() != 3 { push("STORAGE_PRIORITY", Severity::Error, format!("{base}/charge_priority"), "Charge priority must list backup, self_consumption and grid_services once each.".into()); }
         match &st.coupling {
             Coupling::DcHybrid { unit_id } => {
+                if !hybrid_ports.insert(unit_id) {
+                    push("STORAGE_DC_PORT", Severity::Error, format!("{base}/coupling"),
+                        format!("Inverter unit '{unit_id}' already has a battery bank on its DC port."));
+                }
                 let e = crate::derive::electrical(p);
                 match e.inverters.iter().find(|u| &u.id == unit_id) {
                     None => push("STORAGE_COUPLING", Severity::Error, format!("{base}/coupling"), format!("DC coupling names inverter unit '{unit_id}', which does not exist. Units: {}.", e.inverters.iter().map(|u| u.id.as_str()).collect::<Vec<_>>().join(", "))),
@@ -465,6 +469,10 @@ fn plant_issues(p: &Project, push: &mut Push) {
         }
     }
     if system.islanded() { return; }
+    if p.tariff.demand_minimum.as_ref().is_some_and(|rule| !rule.valid()) {
+        push("DEMAND_MINIMUM", Severity::Error, "/tariff/demand_minimum".into(),
+            "Enter a valid nonnegative annual minimum energy charge.".into());
+    }
     if let crate::plant::ExportCompensation::NetMetering { surplus_price } = p.tariff.export {
         if !surplus_price.is_finite() || surplus_price < 0.0
             || p.tariff.net_metering.as_ref().is_some_and(|terms| !terms.valid(p.tariff.zones.as_ref())) {
@@ -498,6 +506,7 @@ fn plant_issues(p: &Project, push: &mut Push) {
     let mut assigned_export = 0.0;
     for (i, rate) in p.tariff.consumer_rates.iter().enumerate() {
         let valid = seen.insert(&rate.consumer) && !rate.name.trim().is_empty() && rate.name.len() <= 200
+            && rate.demand_minimum.as_ref().is_none_or(|rule| rule.valid())
             && [rate.import_price, rate.fixed_per_month, rate.demand_charge_per_kw_month]
                 .iter().all(|v| v.is_finite() && *v >= 0.0);
         if !valid {

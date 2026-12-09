@@ -83,7 +83,7 @@ fn archive_with(path: &Path, storage_enabled: bool, catalog_coupling: Option<i32
     for (offset, number) in [(781, 4.7_f64), (789, 74.1), (866, 100.0), (948, 5.0)] {
         weather[offset..offset + 8].copy_from_slice(&number.to_le_bytes());
     }
-    for (i, row) in weather[2517..].chunks_exact_mut(12).enumerate() {
+    for (i, row) in weather[2517..].as_chunks_mut::<12>().0.iter_mut().enumerate() {
         let irradiance: f32 = if (9..15).contains(&(i % 24)) { 500.0 } else { 0.0 };
         row[0..4].copy_from_slice(&20_f32.to_le_bytes());
         row[4..8].copy_from_slice(&irradiance.to_le_bytes());
@@ -189,6 +189,83 @@ fn dc_coupled_battery_system_and_absolute_feed_in_limit_are_migrated() {
     let result = call("compare_pvsol", json!({"file": destination}));
     assert!(result["comparison"]["inverter_ac"]["solarcraft_basis"].as_str().unwrap().starts_with("PV and battery delivered"));
     for file in [source, destination] { fs::remove_file(file).unwrap(); }
+    fs::remove_dir(dir).unwrap();
+}
+
+/// Rewrite the saved battery list of a generated archive, repeating the one DC battery system.
+fn archive_with_battery_indices(path: &Path, indices: &[usize]) {
+    use std::io::Read;
+    let temporary = path.with_extension("base.pvprj");
+    archive_with(&temporary, true, Some(2));
+    let mut source = zip::ZipArchive::new(File::open(&temporary).unwrap()).unwrap();
+    let mut writer = ZipWriter::new(File::create(path).unwrap());
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if name == "Project.xml" {
+            let xml = String::from_utf8(data).unwrap();
+            let start = xml.find("<BatSys>").unwrap();
+            let end = xml.find("</BatSys>").unwrap() + "</BatSys>".len();
+            let template = &xml[start..end];
+            let systems: String = indices.iter().map(|index| template.replace(
+                "<ConnectedWrOrMppIndex>0</ConnectedWrOrMppIndex>", &format!("<ConnectedWrOrMppIndex>{index}</ConnectedWrOrMppIndex>"))).collect();
+            data = format!("{}{systems}{}", &xml[..start], &xml[end..]).into_bytes();
+        }
+        writer.start_file(name, options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.finish().unwrap();
+    fs::remove_file(temporary).unwrap();
+}
+
+#[test]
+fn dc_batteries_on_separate_inverters_import_as_independent_hybrid_ports() {
+    use solarcraft_model::plant::Coupling;
+    let dir = std::env::temp_dir().join(format!("SolarCraft-PVPRJ-two-dc-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("two.pvprj");
+    let destination = dir.join("two.solarcraft");
+    archive_with_battery_indices(&source, &[0, 1]);
+    let imported = call("import_pvsol", json!({"source": source, "file": destination}));
+    let p = app::get_project(&destination).unwrap();
+    let ports: Vec<_> = p.storage_banks().map(|bank| match &bank.coupling {
+        Coupling::DcHybrid { unit_id } => unit_id.clone(),
+        other => panic!("unexpected coupling {other:?}"),
+    }).collect();
+    assert_eq!(ports, [p.electrical.inverters[0].id.clone(), p.electrical.inverters[1].id.clone()]);
+    assert!(p.electrical.inverters.iter().all(|unit| p.library.inverter(&unit.inverter_id).unwrap().battery_port.is_some()));
+    assert!(imported["reference"]["warnings"].as_array().unwrap().iter()
+        .any(|warning| warning.as_str().unwrap().contains("independent hybrid ports")));
+    assert!(solarcraft_model::validate::validate(&p).iter().all(|issue| issue.code != "STORAGE_DC_PORT" && issue.code != "STORAGE_TOPOLOGY"));
+    let run = app::simulate(&destination, |_| true).unwrap();
+    assert_eq!(run.flows.battery_banks.len(), 2);
+    assert!(run.flows.battery_banks.iter().all(|bank| bank.hybrid_unit_id.is_some()));
+    assert!(run.balance.max_abs_residual_wh < 1e-6);
+    for file in [source, destination] { fs::remove_file(file).unwrap(); }
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn two_dc_battery_configurations_on_one_physical_inverter_are_withheld_with_a_warning() {
+    let dir = std::env::temp_dir().join(format!("SolarCraft-PVPRJ-same-dc-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("same.pvprj");
+    let destination = dir.join("same.solarcraft");
+    archive_with_battery_indices(&source, &[0, 0]);
+    // The design still imports; the unsupported battery list is withheld with an actionable warning.
+    let imported = call("import_pvsol", json!({"source": source, "file": destination}));
+    assert!(imported["reference"]["warnings"].as_array().unwrap().iter().any(|warning| {
+        let text = warning.as_str().unwrap();
+        text.contains("could not be imported") && text.contains("bind the same inverter 'inv-1'")
+    }));
+    let p = app::get_project(&destination).unwrap();
+    assert!(p.storage.is_none() && p.additional_storage.is_empty());
+    assert!(p.library.inverters.iter().all(|inverter| inverter.battery_port.is_none()));
+    fs::remove_file(destination).unwrap();
+    fs::remove_file(source).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 

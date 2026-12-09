@@ -468,10 +468,11 @@ public sealed partial class MainWindow
         var units = Num(T("units"), N(s, "units", 1));
         var c = s?["coupling"];
         var couplingChoices = new List<(string, string)> { ("ac_coupled", T("ac_coupled")), ("integrated", T("integrated")) };
-        if (!otherBanks.Any(b => S(b?["coupling"], "kind") == "dc_hybrid"))
-            couplingChoices.Insert(0, ("dc_hybrid", T("dc_hybrid")));
+        var reservedUnits = otherBanks.Select(b => S(b?["coupling"], "unit_id")).ToHashSet();
+        couplingChoices.Insert(0, ("dc_hybrid", T("dc_hybrid")));
         var coupling = Combo(T("coupling"), couplingChoices, S(c, "kind") is "" ? "dc_hybrid" : S(c, "kind"));
-        var hybrids = Arr(_stringing?["inverters"]).Where(i => i?["has_battery_port"]?.GetValue<bool>() == true).Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).ToList();
+        var hybrids = Arr(_stringing?["inverters"]).Where(i => i?["has_battery_port"]?.GetValue<bool>() == true)
+            .Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).Where(i => !reservedUnits.Contains(i.Item1)).ToList();
         var unit = Combo(T("dc_hybrid"), hybrids, S(c, "unit_id"));
         var batInv = Combo(T("ac_coupled"), Arr(lib?["battery_inverters"]).Select(b => (S(b, "id"), $"{S(b, "manufacturer")} {S(b, "model")}")).ToList(), S(c, "battery_inverter_id"));
         var model = Combo(T("battery_model"), new[] { ("simple", T("model_simple")), ("detailed", T("model_detailed")) }, S(s, "model") is "" ? "simple" : S(s, "model"));
@@ -570,14 +571,15 @@ public sealed partial class MainWindow
         panel.Children.Add(battery);
         var currentKind = S(source["coupling"], "kind");
         var configs = new List<(string, string)> { ("integrated", T("integrated")), ("ac_coupled", T("ac_coupled")) };
-        var usedHybrid = S(primary["coupling"], "kind") == "dc_hybrid" ||
-            Arr(_project?["additional_storage"]).Any(other => !ReferenceEquals(other, current) && S(other?["coupling"], "kind") == "dc_hybrid");
-        if (!usedHybrid) configs.Add(("dc_hybrid", T("dc_hybrid")));
+        var reserved = Arr(_project?["additional_storage"]).Where(other => !ReferenceEquals(other, current))
+            .Select(other => S(other?["coupling"], "unit_id")).Append(S(primary["coupling"], "unit_id")).ToHashSet();
+        var ports = Arr(_stringing?["inverters"])
+            .Where(i => i?["has_battery_port"]?.GetValue<bool>() == true)
+            .Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).Where(i => !reserved.Contains(i.Item1)).ToList();
+        if (ports.Count > 0) configs.Add(("dc_hybrid", T("dc_hybrid")));
         var coupling = Combo(T("coupling"), configs,
             current is null && currentKind == "dc_hybrid" ? "ac_coupled" : currentKind);
-        var unit = Combo(T("dc_hybrid"), Arr(_stringing?["inverters"])
-            .Where(i => i?["has_battery_port"]?.GetValue<bool>() == true)
-            .Select(i => (S(i!["unit"], "id"), S(i!["unit"], "name"))).ToList(), S(source["coupling"], "unit_id"));
+        var unit = Combo(T("dc_hybrid"), ports, S(source["coupling"], "unit_id"));
         var inverter = Combo(T("inverter"), Arr(lib?["battery_inverters"]).Select(b => (S(b, "id"), S(b, "model"))).ToList(),
             S(source["coupling"], "battery_inverter_id"));
         panel.Children.Add(coupling);
@@ -747,10 +749,17 @@ public sealed partial class MainWindow
             Text = string.Join("; ", Arr(t?["tou"]).Select(x => string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3}", S(x, "name"), N(x, "price"), N(x, "start_hour"), N(x, "end_hour")))) };
         foreach (var el in new UIElement[] { currency, imp, Row(exKind, exPrice), Row(fixedM, demand), Row(escI, escE), tou }) p.Children.Add(el);
         var metering = MeteringTermsEditor(t?["net_metering"]);
-        void ShowMetering() => metering.Panel.Visibility = Sel(exKind) == "net_metering" ? Visibility.Visible : Visibility.Collapsed;
+        var minimum = Num(T("demand_annual_minimum"), N(t?["demand_minimum"], "annual_charge"));
+        void ShowMetering()
+        {
+            var net = Sel(exKind) == "net_metering";
+            metering.Panel.Visibility = net ? Visibility.Visible : Visibility.Collapsed;
+            minimum.Visibility = net ? Visibility.Collapsed : Visibility.Visible;
+        }
         exKind.SelectionChanged += (_, _) => ShowMetering();
         ShowMetering();
         p.Children.Add(metering.Panel);
+        p.Children.Add(minimum);
         p.Children.Add(Btn(T("apply"), () =>
         {
             var nt = t?.DeepClone() as JsonObject ?? new JsonObject { ["name"] = "Tariff" };
@@ -765,7 +774,11 @@ public sealed partial class MainWindow
             }
             nt["export"] = Sel(exKind) switch { "none" => new JsonObject { ["kind"] = "none" }, "net_metering" => new JsonObject { ["kind"] = "net_metering", ["surplus_price"] = exPrice.Value }, _ => new JsonObject { ["kind"] = "fixed", ["price"] = exPrice.Value } };
             if (Sel(exKind) == "net_metering") nt["net_metering"] = metering.Read(changedImportPrice, false);
-            else nt.Remove("net_metering");
+            else
+            {
+                nt.Remove("net_metering");
+                nt["demand_minimum"] = DemandMinimumValue(t?["demand_minimum"], minimum.Value, changedImportPrice);
+            }
             var periods = new JsonArray();
             foreach (var part in tou.Text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {

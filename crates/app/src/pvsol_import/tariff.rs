@@ -3,7 +3,7 @@
 use serde_json::Value;
 use roxmltree::Node;
 use solarcraft_catalog::tariff::{encode_htnt, zone_schedule};
-use solarcraft_model::{plant::{CatalogRef, CatalogTierRate, Consumer, ConsumerTariff, ExportCompensation, FeedIn, Tariff}, Project};
+use solarcraft_model::{plant::{CatalogRef, CatalogTierRate, Consumer, ConsumerTariff, DemandMinimum, ExportCompensation, FeedIn, Tariff}, Project};
 
 fn reference(data: &Value, db: &Value, key: &str, family: &str, sha: &str) -> Option<CatalogRef> {
     let id = data["ID"].as_str().filter(|s| !s.is_empty())?;
@@ -12,6 +12,25 @@ fn reference(data: &Value, db: &Value, key: &str, family: &str, sha: &str) -> Op
     Some(CatalogRef { family: family.into(), id: id.into(), version, source_sha256: sha.into(), dataset: key.into() })
 }
 fn number(v: &Value) -> Option<f64> { v.as_f64().filter(|n| n.is_finite() && *n >= 0.0) }
+
+fn minimum(data: &Value, warnings: &mut Vec<String>) -> Option<DemandMinimum> {
+    let raw = &data["MinimumPrice"];
+    if raw.is_null() || number(raw) == Some(0.0) { return None; }
+    let Some(annual_charge) = number(raw).filter(|&amount| amount <= 1e12) else {
+        warnings.push("The archived ordinary demand minimum has an invalid amount.".into());
+        return None;
+    };
+    let unit = &data["MinimumPriceUnit"];
+    if !unit.is_null() && unit.as_str() != Some("Euro_Jahr") {
+        warnings.push("The archived ordinary demand minimum uses an unsupported unit. SolarCraft supports an annual energy charge.".into());
+        return None;
+    }
+    let shared_contract = data["ID"].as_str()
+        .filter(|id| id.len() == 36 && id.bytes().any(|c| c.is_ascii_hexdigit() && c != b'0'))
+        .zip(data["Version"].as_i64())
+        .map(|(id, version)| format!("{}/{version}/{annual_charge}", id.to_ascii_lowercase()));
+    Some(DemandMinimum { annual_charge, shared_contract })
+}
 
 fn read_demand(tariff: &mut Tariff, d: &Value, db: &Value, sha: &str, warnings: &mut Vec<String>) -> bool {
     tariff.catalog_ref = reference(d, db, "DemandTariffs", "tariff", sha);
@@ -23,8 +42,9 @@ fn read_demand(tariff: &mut Tariff, d: &Value, db: &Value, sha: &str, warnings: 
     if number(&d["DemandTariff"]).is_some_and(|x| x != 0.0) {
         warnings.push("The archived demand charge requires review; its billing period is not imported.".into());
     }
-    if number(&d["MinimumPrice"]).is_some_and(|v| v != 0.0) || number(&d["ThresholdValue_1"]).is_some_and(|v| v != 0.0) {
-        warnings.push("The archived minimum or threshold rule is not represented in SolarCraft billing.".into());
+    tariff.demand_minimum = minimum(d, warnings);
+    if number(&d["ThresholdValue_1"]).is_some_and(|v| v != 0.0) {
+        warnings.push("The archived threshold rule on the ordinary demand tariff requires review.".into());
     }
     let Some(htnt) = d.get("HTNT").filter(|v| v.is_object()) else {
         warnings.push("The archived grid tariff has no usable price schedule; review grid prices.".into());
@@ -103,6 +123,7 @@ fn consumer_demand(p: &mut Project, root: Node<'_, '_>, list: &[Value], db: &Val
                 p.tariff.consumer_rates.push(ConsumerTariff {
                     consumer, name: meter.name, import_price: meter.import_price,
                     fixed_per_month: meter.fixed_per_month, demand_charge_per_kw_month: meter.demand_charge_per_kw_month,
+                    demand_minimum: meter.demand_minimum,
                     zones: meter.zones, catalog_ref: meter.catalog_ref, net_metering: None,
                 });
             }
@@ -170,6 +191,19 @@ pub(super) fn apply(p: &mut Project, root: Node<'_, '_>, economy: Option<&Value>
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn restores_annual_demand_minimum_and_leaves_unverified_units_in_review() {
+        let data = json!({"ID":"2b9a4185-7ed1-4d6d-8dcf-ce1ca9b45331","Version":2,
+            "MinimumPrice":80,"MinimumPriceUnit":"Euro_Jahr"});
+        let mut warnings = vec![];
+        let rule = minimum(&data, &mut warnings).unwrap();
+        assert_eq!(rule.annual_charge, 80.0);
+        assert!(rule.shared_contract.is_some());
+        assert!(warnings.is_empty());
+        let unsupported = json!({"MinimumPrice":80,"MinimumPriceUnit":"kWh_Monat"});
+        assert!(minimum(&unsupported, &mut warnings).is_none());
+        assert_eq!(warnings.len(), 1);
+    }
     #[test]
     fn saved_values_and_exact_revision() {
         let mut p = Project::new("x", "x", 0.0, 0.0);

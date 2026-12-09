@@ -29,6 +29,7 @@ struct Energy {
     imported: f64,
     exported: f64,
     produced: f64,
+    load: f64,
     gross_cost: f64,
 }
 
@@ -51,12 +52,24 @@ fn settle(
     (cost, available - offset)
 }
 
-fn apply_cap(months: &mut [Energy; 12], terms: &NetMeteringTerms) -> f64 {
+fn apply_cap(months: &mut [Energy; 12], terms: &NetMeteringTerms, have_load_basis: bool) -> f64 {
     match terms.credit_cap {
         Some(NetMeteringCreditCap::ProductionPercent { percent }) => {
             let rejected = 1.0 - percent / 100.0;
             months.iter_mut().map(|month| {
                 let excluded = (month.produced.max(0.0) * rejected).min(month.exported);
+                month.exported -= excluded;
+                excluded
+            }).sum()
+        }
+        Some(NetMeteringCreditCap::ArchivedLoadPercent { value }) if have_load_basis => {
+            months.iter_mut().enumerate().map(|(index, month)| {
+                let retention = terms.savings_degradation.as_ref()
+                    .and_then(|curve| curve.retention(index as u32 + 1))
+                    .unwrap_or(1.0);
+                // PV*SOL subtracts the saved number directly from this month's kWh balance.
+                let surplus = month.produced * retention - month.load;
+                let excluded = (surplus - value).max(0.0).min(month.exported);
                 month.exported -= excluded;
                 excluded
             }).sum()
@@ -78,6 +91,7 @@ fn apply_cap(months: &mut [Energy; 12], terms: &NetMeteringTerms) -> f64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bill(
     tariff: &Tariff,
     terms: &NetMeteringTerms,
@@ -86,7 +100,9 @@ pub(super) fn bill(
     export_wh: &[f32],
     local_hour: &[u32],
     production_wh: &[f32],
+    load_wh: &[f32],
 ) -> Bill {
+    let have_load_basis = production_wh.len() == local_hour.len() && load_wh.len() == local_hour.len();
     let prices = tariff.zones.as_ref().map_or(&[][..], |zones| zones.zone_prices.as_slice());
     // The last bucket handles any slot using the ordinary tariff instead of a preset zone.
     let mut by_zone = vec![[Energy::default(); 12]; prices.len() + 1];
@@ -109,6 +125,7 @@ pub(super) fn bill(
         slot.imported += imported;
         slot.exported += exported;
         slot.produced += produced;
+        slot.load += f64::from(load_wh.get(k).copied().unwrap_or_default()) / 1000.0;
         let cost = imported * import_price(tariff, hoy);
         slot.gross_cost += cost;
         monthly_cost[month] += cost;
@@ -124,7 +141,7 @@ pub(super) fn bill(
         metering.monthly_flat_cost = Some(monthly_cost);
     }
     for (zone, mut months) in by_zone.into_iter().enumerate() {
-        metering.excluded_export_kwh += apply_cap(&mut months, terms);
+        metering.excluded_export_kwh += apply_cap(&mut months, terms, have_load_basis);
         let price = |period: Energy, quantity| {
             if let Some(&flat) = prices.get(zone) {
                 terms.rate(zone, flat, quantity)
@@ -140,6 +157,7 @@ pub(super) fn bill(
                     imported: a.imported + b.imported,
                     exported: a.exported + b.exported,
                     produced: a.produced + b.produced,
+                    load: a.load + b.load,
                     gross_cost: a.gross_cost + b.gross_cost,
                 });
                 let (cost, unused) = settle(&mut metering, year, 0.0, 0.0, |kwh| price(year, kwh));
@@ -183,7 +201,7 @@ pub(super) fn bill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solarcraft_model::plant::{CatalogTierRate, ExportCompensation, ZoneSchedule};
+    use solarcraft_model::plant::{CatalogTierRate, DegradationArray, ExportCompensation, MeteringDegradation, ZoneSchedule};
 
     #[test]
     fn annual_metering_is_separate_by_zone_and_tiers_apply_to_net_demand() {
@@ -264,6 +282,86 @@ mod tests {
             }),
             ..Tariff::default()
         }
+    }
+
+    #[test]
+    fn archived_load_cap_keeps_only_the_allowed_monthly_surplus_in_each_zone() {
+        let mut tariff = capped_tariff(NetMeteringPeriod::Annual,
+            NetMeteringCreditCap::ArchivedLoadPercent { value: 20.0 }, None);
+        let mut row = vec![1; 288];
+        row[1] = 2;
+        tariff.zones = Some(ZoneSchedule {
+            weekday_rows: [0; 7],
+            rows: vec![row],
+            zone_prices: vec![0.20, 0.30],
+            zone_names: vec![],
+            time_plus_minutes: None,
+            raw_encoded: String::new(),
+        });
+        tariff.net_metering.as_mut().unwrap().savings_degradation = Some(MeteringDegradation {
+            reference_annual_pct: 0.0,
+            arrays: vec![DegradationArray { kwp: 1.0, points: vec![(0, 1.0), (1, 0.0)] }],
+        });
+        let hours = [0, 1, 2, 744, 1416];
+        let import = [0.0, 0.0, 10_000.0, 0.0, 60_000.0];
+        let export = [55_000.0, 20_000.0, 0.0, 5_000.0, 0.0];
+        let production = [100_000.0, 20_000.0, -10_000.0, 50_000.0, 0.0];
+        let load = [60_000.0, 0.0, 0.0, 10_000.0, 60_000.0];
+        let result = super::super::bill_with_meter_basis(&tariff, &import, &export, &hours, &production, &load);
+        let meter = result.metering.unwrap();
+        // January zone 1 has 22.5 kWh of signed surplus after retention. February
+        // loses its 5 kWh of export. January zone 2 stays below the threshold.
+        assert_eq!(result.export_kwh, 80.0);
+        assert_eq!(meter.excluded_export_kwh, 7.5);
+        assert_eq!((meter.offset_kwh, meter.billed_kwh), (52.5, 17.5));
+        assert_eq!(result.export_credit, 1.0);
+
+        let unspecified_load = super::super::bill_with_production(&tariff, &import, &export, &hours, &production);
+        assert_eq!(unspecified_load.metering.unwrap().excluded_export_kwh, 0.0);
+    }
+
+    fn load_cap_excluded(period: NetMeteringPeriod, value: f64) -> (f64, Bill) {
+        let tariff = capped_tariff(period, NetMeteringCreditCap::ArchivedLoadPercent { value }, None);
+        // January surplus 40 kWh (exports 55), February deficit (exports 5),
+        // March surplus 100 kWh but only 3 kWh actually exported.
+        let hours = [0, 744, 1416];
+        let export = [55_000.0, 5_000.0, 3_000.0];
+        let production = [100_000.0, 10_000.0, 100_000.0];
+        let load = [60_000.0, 50_000.0, 0.0];
+        let bill = super::super::bill_with_meter_basis(&tariff, &[0.0; 3], &export, &hours, &production, &load);
+        (bill.metering.clone().unwrap().excluded_export_kwh, bill)
+    }
+
+    #[test]
+    fn archived_load_cap_compares_signed_monthly_surplus_with_the_raw_threshold() {
+        for period in [NetMeteringPeriod::Monthly, NetMeteringPeriod::Annual] {
+            // A zero threshold removes the whole surplus, limited to metered export; the
+            // deficit month contributes nothing.
+            assert_eq!(load_cap_excluded(period, 0.0).0, 40.0 + 0.0 + 3.0, "{period:?}");
+            // The stored number is kWh, not a percentage of load or production.
+            assert_eq!(load_cap_excluded(period, 25.0).0, 15.0 + 0.0 + 3.0, "{period:?}");
+            assert_eq!(load_cap_excluded(period, 99.0).0, 1.0, "{period:?}");
+            assert_eq!(load_cap_excluded(period, 100.0).0, 0.0, "{period:?}");
+            assert_eq!(load_cap_excluded(period, 1e6).0, 0.0, "{period:?}");
+        }
+        // Credited surplus is what survives the cap: 15 + 5 + 0 kWh at 0.05 per kWh.
+        let (excluded, bill) = load_cap_excluded(NetMeteringPeriod::Annual, 0.0);
+        let meter = bill.metering.unwrap();
+        assert_eq!(bill.export_kwh, 63.0);
+        assert_eq!(meter.offset_kwh, 0.0);
+        assert!((bill.export_credit - 1.0).abs() < 1e-12);
+        assert_eq!(meter.unused_export_kwh, 20.0 + excluded);
+    }
+
+    #[test]
+    fn native_production_percent_cap_ignores_the_load_basis() {
+        let tariff = capped_tariff(NetMeteringPeriod::Annual, NetMeteringCreditCap::ProductionPercent { percent: 50.0 }, None);
+        let hours = [0, 744];
+        let (import, export, production) = ([0.0, 2_000.0], [30_000.0, 0.0], [40_000.0, 0.0]);
+        let plain = super::super::bill_with_production(&tariff, &import, &export, &hours, &production);
+        let with_load = super::super::bill_with_meter_basis(&tariff, &import, &export, &hours, &production, &[90_000.0, 90_000.0]);
+        assert_eq!(plain, with_load);
+        assert_eq!(plain.metering.unwrap().excluded_export_kwh, 20.0);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use solarcraft_model::plant::{Economics, ExportCompensation, MeteringDegradation, NetMeteringPeriod, Tariff};
 
 mod metering;
+mod demand_minimum;
 pub use metering::MeteringBill;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -57,10 +58,19 @@ pub fn bill(t: &Tariff, import_wh: &[f32], export_wh: &[f32], local_hour: &[u32]
 }
 
 /// Bill a meter with production as well as grid flows. Generation whose only
-/// measured channel is export can use the export series for both.
+/// measured channel is export can use the export series for both. Archived
+/// load-basis credit caps require `bill_with_meter_basis`.
 pub fn bill_with_production(t: &Tariff, import_wh: &[f32], export_wh: &[f32], local_hour: &[u32], production_wh: &[f32]) -> Bill {
+    bill_with_meter_basis(t, import_wh, export_wh, local_hour, production_wh, &[])
+}
+
+/// Bill a meter with separate production and gross consumption series in Wh.
+pub fn bill_with_meter_basis(
+    t: &Tariff, import_wh: &[f32], export_wh: &[f32], local_hour: &[u32],
+    production_wh: &[f32], load_wh: &[f32],
+) -> Bill {
     if let (Some(terms), ExportCompensation::NetMetering { surplus_price }) = (&t.net_metering, &t.export) {
-        return metering::bill(t, terms, *surplus_price, import_wh, export_wh, local_hour, production_wh);
+        return metering::bill(t, terms, *surplus_price, import_wh, export_wh, local_hour, production_wh, load_wh);
     }
     let mut b = Bill { fixed: t.fixed_per_month * 12.0, ..Default::default() };
     let (mut imp_m, mut exp_m, mut cost_m, mut peak_m) = ([0.0f64; 12], [0.0f64; 12], [0.0f64; 12], [0.0f64; 12]);
@@ -84,7 +94,10 @@ pub fn bill_with_production(t: &Tariff, import_wh: &[f32], export_wh: &[f32], lo
             }
         };
     }
-    b.total = b.energy + b.demand + b.fixed - b.export_credit;
+    if !matches!(t.export, ExportCompensation::NetMetering { .. }) {
+        b.minimum_charge = t.demand_minimum.as_ref().map_or(0.0, |rule| demand_minimum::adjustment(rule, b.energy));
+    }
+    b.total = b.energy + b.demand + b.fixed + b.minimum_charge - b.export_credit;
     b
 }
 
@@ -132,6 +145,11 @@ fn archived_savings(curve: &MeteringDegradation, months: [f64; 12], year: u32) -
 }
 
 pub fn cash_flow(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with: Bill) -> Finance {
+    cash_flow_with_consumers(t, ec, plant, without, with, vec![])
+}
+
+pub(crate) fn cash_flow_with_consumers(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with: Bill,
+    consumers: Vec<ConsumerBill>) -> Finance {
     let mut notes = vec![];
     let investment = ec.cost_fixed + ec.cost_per_kwp * plant.dc_kwp + ec.cost_per_battery_kwh * plant.battery_kwh;
     let inv_repl = if ec.inverter_replacement_cost > 0.0 { ec.inverter_replacement_cost } else { 120.0 * plant.ac_kw };
@@ -142,6 +160,13 @@ pub fn cash_flow(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with:
     let annuity = ec.loan.as_ref().map(|l| { let i = l.rate_pct / 100.0; if i.abs() < 1e-12 { l.amount / l.years.max(1) as f64 } else { l.amount * i / (1.0 - (1.0 + i).powi(-(l.years.max(1) as i32))) } });
     let base_import = without.energy + without.demand + without.fixed + without.minimum_charge
         - (with.energy + with.demand + with.fixed + with.minimum_charge);
+    let demand_accounts = if consumers.is_empty() {
+        let ordinary = t.demand_minimum.as_ref().filter(|_| !matches!(t.export, ExportCompensation::NetMetering { .. }));
+        demand_minimum::accounts(std::iter::once((ordinary, &without, &with)))
+    } else {
+        demand_minimum::accounts(consumers.iter().map(|m| (m.demand_minimum.as_ref(), &m.bill_without, &m.bill_with)))
+    };
+    let first_minimum_savings: f64 = demand_accounts.iter().map(|a| a.savings(1.0, 1.0)).sum();
     let archived = t.net_metering.as_ref().filter(|_| t.consumer_rates.is_empty())
         .filter(|terms| terms.period == NetMeteringPeriod::Annual && terms.minimum.is_none()
             && terms.credit_cap.is_none() && with.energy <= 1e-9 && with.export_credit == 0.0)
@@ -159,7 +184,8 @@ pub fn cash_flow(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with:
         let esc_i = (1.0 + t.import_escalation_pct / 100.0).powi(y as i32 - 1);
         let esc_e = (1.0 + t.export_escalation_pct / 100.0).powi(y as i32 - 1);
         let savings = archived.and_then(|(curve, months)| archived_savings(curve, months, y))
-            .unwrap_or(base_import * d) * esc_i;
+            .map_or_else(|| (base_import - first_minimum_savings) * d * esc_i
+                + demand_accounts.iter().map(|a| a.savings(d, esc_i)).sum::<f64>(), |savings| savings * esc_i);
         let export_revenue = with.export_credit * d * esc_e;
         let om = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1);
         let mut repl = 0.0;
@@ -190,8 +216,9 @@ pub fn cash_flow(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with:
         notes.push("Cash flow scales first-year net-metering savings using import escalation and PV degradation.".into());
     }
     if ec.loan.is_some() { notes.push("Cash flow is shown for the owner's equity: loan payout in year 0, annuities in later years.".into()); }
+    if !demand_accounts.is_empty() { notes.push("Annual minimum energy charges are reapplied to each projected bill at the specified nominal amount.".into()); }
     Finance { currency: t.currency.clone(), investment, bill_without: without, bill_with: with, years, npv, irr_pct, payback_years,
-              lcoe_per_kwh: if pv_energy > 0.0 { pv_cost / pv_energy } else { 0.0 }, notes, consumers: vec![] }
+              lcoe_per_kwh: if pv_energy > 0.0 { pv_cost / pv_energy } else { 0.0 }, notes, consumers }
 }
 
 /// Internal rate of return by bisection; None without a sign change.
@@ -207,6 +234,27 @@ pub fn irr(cf: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn demand_minimum_is_an_energy_floor_and_is_reapplied_in_cash_flow() {
+        use solarcraft_model::plant::DemandMinimum;
+        let tariff = Tariff {
+            import_price: 1.0, fixed_per_month: 5.0, demand_charge_per_kw_month: 2.0,
+            import_escalation_pct: 50.0,
+            export: ExportCompensation::Fixed { price: 2.0 },
+            demand_minimum: Some(DemandMinimum { annual_charge: 100.0, shared_contract: None }),
+            ..Default::default()
+        };
+        let before = bill(&tariff, &[120_000.0], &[0.0], &[0]);
+        let after = bill(&tariff, &[80_000.0], &[10_000.0], &[0]);
+        assert_eq!(before.minimum_charge, 0.0);
+        assert_eq!(after.minimum_charge, 20.0);
+        assert_eq!(after.total, 80.0 + 160.0 + 60.0 + 20.0 - 20.0);
+        let econ = Economics { horizon_years: 2, degradation_pct_per_year: 0.0, ..Default::default() };
+        let result = cash_flow(&tariff, &econ, &Plant { dc_kwp: 10.0, ac_kw: 10.0, battery_kwh: 0.0,
+            pv_ac_kwh: 100.0 }, before, after);
+        assert_eq!(result.years[1].savings, 100.0);
+        assert_eq!(result.years[2].savings, 180.0);
+    }
     #[test]
     fn irr_of_simple_annuity() {
         // −1000 then 10 × 150 → IRR ≈ 8.144 %.

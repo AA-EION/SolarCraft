@@ -279,6 +279,7 @@ pub fn summary(r: &solarcraft_engine::SimResult) -> Value {
            })).collect::<Vec<_>>(),
            "battery_banks": r.flows.battery_banks.iter().map(|bank| json!({
                "battery_id":bank.battery_id, "units":bank.units,
+               "hybrid_unit_id":bank.hybrid_unit_id,
                "charge_kwh":bank.charge_wh.iter().map(|&v| f64::from(v)).sum::<f64>() / 1000.0,
                "grid_charge_kwh":bank.charge_grid_wh.iter().map(|&v| f64::from(v)).sum::<f64>() / 1000.0,
                "discharge_kwh":bank.discharge_wh.iter().map(|&v| f64::from(v)).sum::<f64>() / 1000.0,

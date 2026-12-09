@@ -151,9 +151,6 @@ impl<'a> AcFleet<'a> {
             || p.storage_banks().any(|st| st.generator_id.is_some()) {
             return Err("Multiple battery groups require a primary battery and one grid-connected bus without a generator.".into());
         }
-        if p.storage_banks().filter(|st| matches!(st.coupling, Coupling::DcHybrid { .. })).count() > 1 {
-            return Err("A battery fleet can bind at most one DC hybrid inverter.".into());
-        }
         let banks = p.storage_banks().filter(|st| !matches!(st.coupling, Coupling::DcHybrid { .. }))
             .map(|st| {
                 let spec = p.library.battery(&st.battery_id).ok_or("battery missing")?;
@@ -167,6 +164,8 @@ impl<'a> AcFleet<'a> {
     pub(super) fn standby(&self) -> f64 {
         self.banks.iter().map(|bank| bank.converter.standby_w).sum()
     }
+
+    pub(super) fn states(&self) -> impl Iterator<Item = &Batt<'a>> { self.banks.iter().map(|bank| &bank.state) }
 
     pub(super) fn stored(&self) -> f64 {
         self.banks.iter().map(|bank| bank.state.acc.total()).sum()
@@ -266,6 +265,6 @@ impl<'a> AcFleet<'a> {
     }
 }
 
-fn window(hour: u32, start: u32, end: u32) -> bool {
+pub(super) fn window(hour: u32, start: u32, end: u32) -> bool {
     if start <= end { (start..end).contains(&hour) } else { hour >= start || hour < end }
 }
