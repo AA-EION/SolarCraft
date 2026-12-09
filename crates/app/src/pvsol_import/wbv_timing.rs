@@ -21,8 +21,8 @@ pub(super) fn infer_midpoint(ghi: &[f64], hour_mark_zeniths: &[f64]) -> Option<b
 
     let mut phases = Vec::new();
     let mut year_segments = [0_u8; 12];
-    for (day, (radiation, zeniths)) in ghi.chunks_exact(HOURS_PER_DAY)
-        .zip(hour_mark_zeniths.chunks_exact(HOURS_PER_DAY)).enumerate() {
+    for (day, (radiation, zeniths)) in ghi.as_chunks::<HOURS_PER_DAY>().0.iter()
+        .zip(hour_mark_zeniths.as_chunks::<HOURS_PER_DAY>().0).enumerate() {
         let (mut observed, mut clear, mut observed_moment, mut clear_moment) = (0.0, 0.0, 0.0, 0.0);
         for (hour, (&ghi, &zenith)) in radiation.iter().zip(zeniths).enumerate() {
             let expected = clear_sky(day, zenith);

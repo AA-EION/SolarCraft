@@ -90,6 +90,7 @@ fn electric_heat(heating: &Heating, emitter: &ThermalEmitter, hour: usize, outsi
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mixed_tank(heat: &Heating, tank: &HeatStore, controls: &ThermalControls, temp: &[f64],
     local_hour: &[u32], load: &[f64], pv: &[f32], facades: Option<&[[f64; 4]]>) -> TankRun
 {

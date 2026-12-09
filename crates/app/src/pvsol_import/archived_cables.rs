@@ -12,6 +12,7 @@ fn metal(node: Node<'_, '_>, key: &str) -> Option<Metal> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row(node: Node<'_, '_>, length: &str, area: &str, material: &str,
        kind: Kind, label: String, binding: Binding, circuits: u32) -> Option<Circuit> {
     let length = number::<f64>(node, &[length, "Value"])?;
