@@ -107,7 +107,7 @@ impl EmpiricalRef {
         let temperature_ratio = (1.0 + (t - 25.0) * p.gamma) / ((p.v_oc + dv) * (p.i_sc + di) / (p.v_oc * p.i_sc));
         let ff = g / ((a * g + b) * g + c);
         let log_span = (G_STC / self.g0).ln();
-        if !(g > 0.0) || !(ff > 0.0) || !(temperature_ratio > 0.0) || p.v_oc * (g / self.g0).ln() <= dv * log_span { return None; }
+        if [g, ff, temperature_ratio].iter().any(|v| v.is_nan() || *v <= 0.0) || p.v_oc * (g / self.g0).ln() <= dv * log_span { return None; }
         let v_oc = p.v_oc * (g / self.g0).ln() / log_span + dv;
         let i_sc = self.fitted_isc(g) + di * g / G_STC;
         // Maximum power is FF·Voc·Isc times the temperature ratio; the fitted
@@ -144,7 +144,7 @@ impl EmpiricalRef {
             if !(candidate.i_0 > 0.0 && candidate.i_0.is_finite()) { break; }
             best = candidate;
             let power = candidate.mpp().2;
-            if !(power > 0.0) { break; }
+            if power.is_nan() || power <= 0.0 { break; }
             let ratio = goal / power;
             if (ratio - 1.0).abs() < 1e-7 { break; }
             i_l *= ratio;
