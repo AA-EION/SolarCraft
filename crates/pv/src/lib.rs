@@ -6,6 +6,7 @@
 //! Unix seconds UTC. Every model cites its publication.
 pub mod bifacial;
 pub mod diode;
+pub mod empirical;
 pub mod iam;
 pub mod inverter;
 pub mod irradiance;
