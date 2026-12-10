@@ -35,17 +35,24 @@ fn v<T: serde::Serialize>(x: &T) -> Value { serde_json::to_value(x).unwrap_or(Va
 
 pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
-    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "import_horizon", "set_horizon", "set_albedo_monthly",
+    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
-    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "results_summary", "results_hours",
+    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
     "cash_flow", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
     "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
     "report_picture_add", "report_picture_update", "report_picture_remove", "report_picture_list",
     "report_preview", "catalog_audit", "catalog_import", "catalog_search", "catalog_details", "catalog_history", "catalog_pin", "catalog_apply_tariff", "catalog_coverage", "library_list", "library_get", "library_save", "library_delete", "library_history", "library_pin", "library_import", "library_import_workbook", "library_count",
+    "import_pan", "import_ond", "import_equipment_file", "library_export", "library_import_data", "equipment_updates", "apply_equipment_update",
+    "save_template", "list_templates", "delete_template", "create_from_template", "user_defaults", "set_user_defaults",
+    "redo", "restore_backup", "recent_projects", "clear_recent_projects", "open_project", "example_projects",
 ];
 
 /// Project sections that `set_section` replaces as a whole (validated on save).
-pub const SECTIONS: &[&str] = &["ev", "fleet", "imported_ev_groups", "heating", "heat_store", "island_plan", "island_clusters", "hourly_cables", "grid", "loads", "consumer_loads", "storage", "additional_storage", "tariff", "economics", "electrical", "losses", "simulation", "customer", "site"];
+pub const SECTIONS: &[&str] = &["ev", "fleet", "imported_ev_groups", "heating", "heat_store", "island_plan", "island_clusters", "hourly_cables", "grid", "loads", "consumer_loads", "storage", "additional_storage", "tariff", "economics", "electrical", "losses", "simulation", "customer", "site", "ac_phases"];
+
+fn opt_path(p: &Value, k: &str) -> Option<PathBuf> { p.get(k).and_then(Value::as_str).map(PathBuf::from) }
+fn flag(p: &Value, k: &str) -> bool { p.get(k).and_then(Value::as_bool).unwrap_or(false) }
+fn report_lang(p: &Value) -> String { p.get("lang").and_then(Value::as_str).map(str::to_string).unwrap_or_else(app::projects_ops::default_report_language) }
 
 fn lib_path(p: &Value) -> PathBuf { p.get("library").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::userlib::default_path) }
 fn cat_path(p: &Value) -> PathBuf { p.get("catalog").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::catalog_ops::default_catalog) }
@@ -103,6 +110,7 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         }
         "simulate_years" => Ok(v(&app::climate_ops::simulate_years(&path(params, "file")?, params.get("include_primary").and_then(Value::as_bool).unwrap_or(false), progress)?)),
         "yield_uncertainty" => app::climate_ops::yield_uncertainty(&path(params, "file")?, params),
+        "offgrid_sizing" => app::sizing_ops::offgrid_sizing(&path(params, "file")?, params, progress),
         "import_horizon" => {
             // {file, source, format?: auto|csv|pvsyst_hor|two_column, azimuth_convention?: auto|north|south, label?}
             app::climate_ops::import_horizon(&path(params, "file")?, &path(params, "source")?, params.get("format").and_then(Value::as_str).unwrap_or("auto"),
@@ -228,6 +236,9 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             app::plant_ops::import_prices(&path(params, "file")?, source.as_deref(), &s(params, "kind")?, params.get("unit").and_then(Value::as_str).unwrap_or("kwh"))
         }
         "stringing" => app::plant_ops::stringing(&path(params, "file")?),
+        "bill_of_materials" => app::bom_ops::bill_of_materials(&path(params, "file")?),
+        "protection_devices" => app::bom_ops::protection_devices(&path(params, "file")?),
+        "phase_report" => app::bom_ops::phase_report(&path(params, "file")?),
         "set_stringing" => {
             // {file, manual: bool, inverters?: [...]} — manual=false returns to derived stringing.
             let file = path(params, "file")?;
@@ -256,9 +267,9 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         },
         "export_report" => {
             let fmt: ReportFormat = serde_json::from_value(arg(params, "format")?.clone()).map_err(|e| AppError { code: "INVALID_ARGUMENT", message: format!("format: {e}") })?;
-            let lang = params.get("lang").and_then(Value::as_str).unwrap_or("en");
+            let lang = report_lang(params);
             let designer = params.get("designer").and_then(Value::as_str).unwrap_or("");
-            Ok(v(&app::generate_report_selected(&path(params, "file")?, &path(params, "output")?, fmt, lang, designer, report_type(params)?, &exclude_sections(params)?)?))
+            Ok(v(&app::generate_report_selected(&path(params, "file")?, &path(params, "output")?, fmt, &lang, designer, report_type(params)?, &exclude_sections(params)?)?))
         }
         "catalog_audit" => app::catalog_ops::audit(&path(params, "source")?),
         "catalog_import" => app::catalog_ops::import(&path(params, "source")?, &cat_path(params)),
@@ -272,7 +283,7 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         }
         "catalog_coverage" => app::catalog_ops::coverage(&path(params, "tsv")?, params.get("catalog").and_then(Value::as_str).map(std::path::Path::new), params.get("output").and_then(Value::as_str).map(std::path::Path::new)),
         "report_preview" => {
-            let view = app::report_view_selected(&path(params, "file")?, params.get("lang").and_then(Value::as_str).unwrap_or("en"),
+            let view = app::report_view_selected(&path(params, "file")?, &report_lang(params),
                 report_type(params)?, params.get("designer").and_then(Value::as_str).unwrap_or(""), &exclude_sections(params)?)?;
             let mut preview = v(&view);
             if params.get("include_figures").and_then(Value::as_bool).unwrap_or(false) {
@@ -304,8 +315,36 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         "scene_shading" => app::scene_ops::shading(&path(params, "file")?),
         "scene_export" => app::scene_ops::export(&path(params, "file")?, &path(params, "output")?, params.get("format").and_then(Value::as_str)),
         "scene_import" => app::scene_ops::import(&path(params, "file")?, &path(params, "source")?, params.get("options").unwrap_or(&Value::Null), params.get("preview").and_then(Value::as_bool).unwrap_or(false)),
-        "undo" => Ok(json!({"undone": app::undo(&path(params, "file")?)?.is_some()})),
-        "history" => Ok(json!({"changes": app::history(&path(params, "file")?, 50)?.into_iter().map(|(seq, op, at)| json!({"seq": seq, "op": op, "at_unix": at})).collect::<Vec<_>>()})),
+        "undo" => { let file = path(params, "file")?; let undone = app::undo(&file)?.is_some(); Ok(json!({"undone": undone, "redo_available": app::redo_depth(&file)?})) }
+        "redo" => { let file = path(params, "file")?; let redone = app::redo(&file)?.is_some(); Ok(json!({"redone": redone, "redo_available": app::redo_depth(&file)?})) }
+        "history" => { let file = path(params, "file")?; Ok(json!({"changes": app::history(&file, 50)?.into_iter().map(|(seq, op, at)| json!({"seq": seq, "op": op, "at_unix": at})).collect::<Vec<_>>(), "redo_available": app::redo_depth(&file)?})) }
+        "import_pan" | "import_ond" | "import_equipment_file" => {
+            // {source: file or folder, file?: project to add the records to, library?: user library to save them in, kind?: module|inverter}
+            let kind = match method { "import_pan" => Some("module".to_string()), "import_ond" => Some("inverter".to_string()), _ => params.get("kind").and_then(Value::as_str).map(str::to_string) };
+            app::equipment_import::import_files(&path(params, "source")?, kind.as_deref(), opt_path(params, "file").as_deref(), opt_path(params, "library").as_deref())
+        }
+        "library_export" => {
+            let selection: Option<Vec<(String, String)>> = params.get("selection").map(|x| serde_json::from_value::<Vec<Value>>(x.clone()).map_err(|e| bad(format!("selection: {e}")))
+                .and_then(|rows| rows.iter().map(|r| Ok((s(r, "kind")?, s(r, "id")?))).collect())).transpose()?;
+            app::library_exchange::export(&lib_path(params), &path(params, "output")?, params.get("format").and_then(Value::as_str).unwrap_or("json"), params.get("kind").and_then(Value::as_str), selection.as_deref(), flag(params, "all_revisions"))
+        }
+        "library_import_data" => app::library_exchange::import(&lib_path(params), &path(params, "source")?, &app::library_exchange::ImportOptions::from_params(params)?),
+        "equipment_updates" => app::catalog_ops::equipment_updates(&cat_path(params), &path(params, "file")?),
+        "apply_equipment_update" => app::catalog_ops::apply_equipment_update(&cat_path(params), &path(params, "file")?, &s(params, "kind")?, &s(params, "id")?, params.get("to_version").and_then(Value::as_i64), flag(params, "force")),
+        "save_template" => app::projects_ops::save_template(&path(params, "file")?, &s(params, "name")?, params.get("description").and_then(Value::as_str).unwrap_or(""), opt_path(params, "dir").as_deref(), flag(params, "include_scene"), flag(params, "overwrite")),
+        "list_templates" => app::projects_ops::list_templates(opt_path(params, "dir").as_deref()),
+        "delete_template" => app::projects_ops::delete_template(&s(params, "id")?, opt_path(params, "dir").as_deref()),
+        "create_from_template" => app::projects_ops::create_from_template(&s(params, "template")?, &path(params, "file")?, &s(params, "name")?, f(params, "latitude")?, f(params, "longitude")?, opt_path(params, "dir").as_deref()),
+        "user_defaults" => Ok(json!({"defaults": app::projects_ops::user_defaults(), "file": app::projects_ops::config_dir().join("defaults.json"), "templates_dir": app::projects_ops::templates_dir(None)})),
+        "set_user_defaults" => app::projects_ops::set_user_defaults(arg(params, "defaults")?, flag(params, "replace")),
+        "restore_backup" => app::projects_ops::restore_backup(&path(params, "source")?, &path(params, "file")?, flag(params, "overwrite")),
+        "recent_projects" => app::projects_ops::recent_projects(params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize, flag(params, "prune")),
+        "clear_recent_projects" => app::projects_ops::clear_recent(),
+        "open_project" => Ok(v(&app::projects_ops::open_project(&path(params, "file")?)?)),
+        "example_projects" => {
+            let ids: Vec<String> = params.get("ids").map(|x| serde_json::from_value(x.clone())).transpose().map_err(|e| bad(format!("ids: {e}")))?.unwrap_or_default();
+            app::projects_ops::example_projects(opt_path(params, "dir").as_deref(), &ids, flag(params, "overwrite"))
+        }
         _ => Err(AppError { code: "UNKNOWN_METHOD", message: format!("unknown method '{method}'") }),
     }
 }

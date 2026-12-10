@@ -80,7 +80,7 @@ The core renders the view (`scene_image`: z-buffered, 2× supersampled PNG; `sce
 
 Every export and import returns a fidelity report: counts, units, axes, georeference, the largest coordinate change caused by the number format (all formats < 1 µm on the sample scene), the id map, conversions and what the format cannot carry. SolarCraft → format → SolarCraft round trips are exact for glTF, GLB, OBJ, IFC, `.igz` and JSON, and a second export is byte-identical. `relink` re-imports a revised file: objects from the same file and external id get the new geometry and keep their SolarCraft id, layer, name and fields; objects missing upstream are reported, not deleted.
 
-Not read or written: SketchUp `.skp` and Revit `.rvt/.rfa` (need vendor SDKs; use IFC/glTF from those tools, or IngeTrazo), DWG (planned via LibreDWG), COLLADA and CityGML (planned), IFC opening subtraction, ZIP `.igz` (format 2/3). The importer names the alternative when it refuses a file.
+Not read or written: SketchUp `.skp` and Revit `.rvt/.rfa` (need vendor SDKs; use IFC/glTF from those tools, or IngeTrazo), DWG (planned via LibreDWG), COLLADA import (export only), CityGML export (import only: 2.0/3.0 LoD2 buildings, roof faces `<id>/f0…` take modules; other LoDs, textures and windows are not read), IFC opening subtraction, ZIP `.igz` (format 2/3). The importer names the alternative when it refuses a file.
 
 Re-run the external checks with:
 

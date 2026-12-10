@@ -8,6 +8,8 @@
 //! | DXF R12 (AutoCAD) | 3D faces + hidden-line plan + modules/strings + dimension texts | 3DFACE, closed (LW)POLYLINE footprints | layer names `SC3D_<id>_<ROLE>` |
 //! | IFC4 (Revit, ArchiCAD, BlenderBIM) | spatial tree, IfcRoof/IfcWall/IfcSlab/IfcSolarDevice…, Pset_SolarCraft | tessellated, faceted-brep and extruded geometry | `Tag` + deterministic `GlobalId` + `Pset_SolarCraft` |
 //! | IngeTrazo `.igz` (format 1) | groups with `uid`, layers, IFC tags, datum | groups, prototypes/instances, loose faces | group `uid` + `ext.solarcraft` |
+//! | COLLADA 1.4.1 `.dae` | triangulated, Z_UP, meter, materials by object class | no | node names |
+//! | CityGML 2.0/3.0 LoD2 `.gml` | no | buildings (roof, wall, ground surfaces), UTM/EPSG georeference | `gml:id` as external id, `citygml:*` properties |
 //! | SolarCraft scene JSON | yes | yes | exact |
 //!
 //! Every exchange returns a [`Fidelity`] report: counts, units and axes,
@@ -20,6 +22,8 @@ use crate::{Edit, Georef, Kind, Object, Scene, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod citygml;
+pub mod dae;
 pub mod dxf;
 pub mod gltf;
 pub mod ifc;
@@ -28,17 +32,17 @@ pub mod obj;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Format { Glb, Gltf, Obj, Dxf, Ifc, Igz, Json }
+pub enum Format { Glb, Gltf, Obj, Dxf, Ifc, Igz, Json, Gml, Dae }
 
 impl Format {
     pub fn from_name(s: &str) -> Option<Format> {
         Some(match s.to_ascii_lowercase().trim_start_matches('.') {
-            "glb" => Format::Glb, "gltf" => Format::Gltf, "obj" => Format::Obj, "dxf" => Format::Dxf, "ifc" => Format::Ifc, "igz" => Format::Igz, "json" | "scene" => Format::Json,
+            "glb" => Format::Glb, "gltf" => Format::Gltf, "obj" => Format::Obj, "dxf" => Format::Dxf, "ifc" => Format::Ifc, "igz" => Format::Igz, "json" | "scene" => Format::Json, "gml" | "citygml" => Format::Gml, "dae" => Format::Dae,
             _ => return None,
         })
     }
     pub fn from_path(p: &std::path::Path) -> Option<Format> { p.extension().and_then(|e| e.to_str()).and_then(Format::from_name) }
-    pub fn name(self) -> &'static str { match self { Format::Glb => "glb", Format::Gltf => "gltf", Format::Obj => "obj", Format::Dxf => "dxf", Format::Ifc => "ifc", Format::Igz => "igz", Format::Json => "json" } }
+    pub fn name(self) -> &'static str { match self { Format::Glb => "glb", Format::Gltf => "gltf", Format::Obj => "obj", Format::Dxf => "dxf", Format::Ifc => "ifc", Format::Igz => "igz", Format::Json => "json", Format::Gml => "gml", Format::Dae => "dae" } }
 }
 
 /// Formats SolarCraft cannot read or write itself, with the reason (shown to users).
@@ -47,8 +51,6 @@ pub const NOT_SUPPORTED: &[(&str, &str)] = &[
     ("rvt", "Revit .rvt/.rfa needs Autodesk's API; export IFC from Revit (File ▸ Export ▸ IFC)."),
     ("rfa", "Revit families need Autodesk's API; export IFC from Revit."),
     ("dwg", "DWG needs LibreDWG (planned as an optional helper); save as DXF in AutoCAD or LibreCAD."),
-    ("dae", "COLLADA is planned; export glTF or OBJ meanwhile."),
-    ("gml", "CityGML is planned; convert to glTF/OBJ meanwhile."),
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -144,6 +146,8 @@ pub fn export(s: &Scene, format: Format) -> Result<(Vec<u8>, Fidelity), String> 
         Format::Dxf => dxf::export(s),
         Format::Ifc => ifc::export(s),
         Format::Igz => igz::export(s),
+        Format::Dae => dae::export(s),
+        Format::Gml => return Err("CityGML is import only; export glTF, OBJ, IFC or COLLADA (dae)".into()),
         Format::Json => {
             let mut f = Fidelity::new(Format::Json, "export");
             f.solarcraft_metadata = true;
@@ -168,6 +172,8 @@ pub fn import(bytes: &[u8], format: Format, name: &str, options: &Value, resourc
         Format::Dxf => dxf::import(bytes, name, options)?,
         Format::Ifc => ifc::import(bytes, name)?,
         Format::Igz => igz::import(bytes, name, options)?,
+        Format::Gml => citygml::import(bytes, name)?,
+        Format::Dae => return Err("COLLADA (dae) is export only; import glTF, OBJ or IFC".into()),
         Format::Json => {
             let s: Scene = serde_json::from_slice(bytes).map_err(|e| format!("scene JSON: {e}"))?;
             let mut f = Fidelity::new(Format::Json, "import");

@@ -368,10 +368,11 @@ pub fn compare_variants(path: &Path) -> Result<Vec<VariantMetrics>> {
 pub fn stringing(path: &Path) -> Result<Value> {
     let (_, p) = open(path)?;
     let e = solarcraft_model::derive::electrical(&p);
-    let issues: Vec<_> = solarcraft_model::validate::validate(&p).into_iter().filter(|i| i.pointer.starts_with("/electrical") || i.code.starts_with("STRING") || i.code.starts_with("MPPT") || i.code.starts_with("INVERTER") || i.code == "DC_AC_RATIO" || i.code == "ROOF_CAPACITY" || i.code == "ARRAY_UNASSIGNED").collect();
+    let issues: Vec<_> = solarcraft_model::validate::validate(&p).into_iter().filter(|i| i.pointer.starts_with("/electrical") || i.code.starts_with("STRING") || i.code.starts_with("MPPT") || i.code.starts_with("INVERTER") || i.code.starts_with("MICRO") || i.code.starts_with("AC_PHASE") || i.code == "DC_AC_RATIO" || i.code == "ROOF_CAPACITY" || i.code == "ARRAY_UNASSIGNED").collect();
     let inverters: Vec<Value> = e.inverters.iter().map(|u| {
         let inv = p.library.inverter(&u.inverter_id);
-        serde_json::json!({"unit": u, "inverter": inv, "has_battery_port": inv.is_some_and(|i| i.battery_port.is_some())})
+        serde_json::json!({"unit": u, "inverter": inv, "has_battery_port": inv.is_some_and(|i| i.battery_port.is_some()),
+            "module_level_units": inv.and_then(|i| solarcraft_model::derive::module_level_unit_count(i, u))})
     }).collect();
     Ok(serde_json::json!({"manual": e.manual, "inverters": inverters, "issues": issues, "provenance": Provenance::User}))
 }

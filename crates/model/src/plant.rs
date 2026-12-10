@@ -287,6 +287,95 @@ pub struct Storage {
     pub timed_charge: Option<TimedBatteryOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_discharge: Option<TimedBatteryOperation>,
+    /// Optional charge strategies (delayed charging, maintenance charging, optimised dispatch).
+    /// The default keeps plain self-consumption dispatch.
+    #[serde(default, skip_serializing_if = "StorageStrategy::is_default")]
+    pub strategy: StorageStrategy,
+}
+
+/// Optional battery charge strategies; every field defaults to "off".
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StorageStrategy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delayed_charge: Option<DelayedCharge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<MaintenanceCharge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimized: Option<OptimizedDispatch>,
+}
+
+impl StorageStrategy {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+/// Forecast-free delayed charging: before `fallback_hour` (local clock) PV charges the battery only
+/// with the surplus above a threshold, so the battery fills around the midday peak instead of in the
+/// morning. From `fallback_hour` on, normal charging resumes so the battery still fills before evening.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DelayedCharge {
+    /// Fixed surplus threshold, kW.
+    pub threshold_kw: f64,
+    /// Threshold as a share of the grid export limit, % (used instead of `threshold_kw` when an export limit is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_pct_of_export_limit: Option<f64>,
+    /// Local clock hour (0-23) from which charging is no longer delayed.
+    pub fallback_hour: u32,
+}
+
+impl DelayedCharge {
+    /// Surplus power in W below which the battery is not charged yet.
+    pub fn threshold_w(&self, export_limit_w: Option<f64>) -> f64 {
+        match (self.threshold_pct_of_export_limit, export_limit_w) {
+            (Some(pct), Some(limit)) => limit * pct / 100.0,
+            _ => self.threshold_kw * 1000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceKind {
+    /// Short top-up to `target_soc_pct`.
+    Boost,
+    /// Full charge to the top of the SOC window.
+    Full,
+    /// Full charge followed by a hold of `hold_hours` with no discharge.
+    Equalize,
+}
+
+/// Periodic maintenance charge (lead-acid practice): every `interval_days` the battery is charged to
+/// the target, from PV first and, when `allow_grid`, from the grid. Its energy is reported separately.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaintenanceCharge {
+    pub kind: MaintenanceKind,
+    pub interval_days: u32,
+    /// Target SOC, % of nominal capacity (Boost only; Full and Equalize charge to the window top).
+    pub target_soc_pct: f64,
+    /// Charge power limit, kW.
+    pub power_kw: f64,
+    pub allow_grid: bool,
+    /// Local clock hour at which a due cycle starts.
+    pub start_hour: u32,
+    /// Hold after reaching the target (Equalize), hours.
+    #[serde(default)]
+    pub hold_hours: u32,
+}
+
+/// Perfect-foresight dispatch that minimises the electricity bill by dynamic programming over a
+/// discretised SOC grid with a rolling horizon (replanned every 24 h).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizedDispatch {
+    /// Look-ahead, hours (24-96).
+    pub horizon_hours: u32,
+    /// SOC grid points (8-129).
+    pub soc_levels: u32,
+    /// Wear cost per kWh of battery throughput (in tariff currency).
+    #[serde(default)]
+    pub wear_cost_per_kwh: f64,
+}
+
+impl Default for OptimizedDispatch {
+    fn default() -> Self { Self { horizon_hours: 48, soc_levels: 33, wear_cost_per_kwh: 0.0 } }
 }
 
 impl Storage {

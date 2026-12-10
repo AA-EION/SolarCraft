@@ -43,7 +43,8 @@ struct ProjectDoc: Decodable {
         let params: Params
         let modules: [ModuleRect]
     }
-    struct Simulation: Decodable { let mounting: Field<String>; let pv_model: String }
+    struct Tagged: Decodable { let type: String }
+    struct Simulation: Decodable { let mounting: Field<String>; let pv_model: String; let diffuse_model: String?; let iam: Tagged?; let cell_temperature: Tagged?; let thermal_time_constant_min: Double? }
     struct WeatherRef: Decodable { let provider: String; let summary: String }
     struct Module: Decodable { let id: String; let manufacturer: String; let model: String }
     struct Inverter: Decodable { let id: String; let manufacturer: String; let model: String }

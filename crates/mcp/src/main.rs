@@ -39,6 +39,118 @@ struct PvsolImportArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct RestoreArgs {
+    /// Backup project file (made with `export`) within the workspace.
+    source: String,
+    /// New project file within the workspace.
+    file: String,
+    /// Replace an existing destination.
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ImportEquipmentArgs {
+    /// A PVsyst .PAN or .OND file, or a folder of them, within the workspace.
+    source: String,
+    /// Project to add the records to (optional).
+    file: Option<String>,
+    /// Also save the records to the workspace equipment library.
+    #[serde(default)]
+    to_library: bool,
+    /// `module` or `inverter`; detected from the file when omitted.
+    kind: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LibraryExportArgs {
+    /// Output file within the workspace (.json or .csv).
+    output: String,
+    /// `json` (default) or `csv` (one kind per file).
+    format: Option<String>,
+    kind: Option<String>,
+    /// JSON only: every revision and deletion marker, for a lossless backup.
+    #[serde(default)]
+    all_revisions: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct LibraryImportArgs {
+    /// JSON or CSV file within the workspace.
+    source: String,
+    /// Equipment kind for CSV files without a kind column.
+    kind: Option<String>,
+    /// CSV header to field path, e.g. {"Voc [V]": "v_oc"}.
+    mapping: Option<Value>,
+    /// skip (default), new_revision, keep_both or fail.
+    on_duplicate: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    /// Put a full JSON backup (all_revisions) back with its revision numbers.
+    #[serde(default)]
+    restore: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EquipmentUpdateArgs {
+    file: String,
+    /// module, inverter, battery, battery_inverter or generator.
+    kind: String,
+    /// Project library id of the record.
+    id: String,
+    /// Catalog revision to move to (default: the newest).
+    to_version: Option<i64>,
+    /// Replace edits made to the record inside the project.
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TemplateSaveArgs {
+    file: String,
+    name: String,
+    description: Option<String>,
+    #[serde(default)]
+    include_scene: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TemplateNewArgs {
+    /// Template id (see list_templates).
+    template: String,
+    /// New project file within the workspace.
+    file: String,
+    name: String,
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct TemplateIdArgs { id: String }
+
+#[derive(Deserialize, JsonSchema)]
+struct ExampleArgs {
+    /// Folder within the workspace to create the examples in; omit to list them.
+    dir: Option<String>,
+    /// Example ids; all when omitted.
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DefaultsArgs {
+    /// Defaults for new projects: albedo, losses {..}, economics {..}, tariff {..}, simulation {..}, grid {..}, fields {pointer: value}, mode, report_language. null removes a key.
+    defaults: Value,
+    #[serde(default)]
+    replace: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct NetworkFaultArgs {
     /// Project file within the MCP workspace.
     file: String,
@@ -50,14 +162,27 @@ struct NetworkFaultArgs {
     save: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct OffgridSizingArgs {
+    file: String,
+    /// Candidate total PV sizes, kWp (arrays are scaled proportionally; needs the easy design mode).
+    pv_kwp: Vec<f64>,
+    /// Candidate battery energies, kWh (power ratings scale with the energy).
+    battery_kwh: Vec<f64>,
+    /// Candidate generator sizes, kVA (off_grid_generator workflow only); omit to keep the project's generator.
+    generator_kva: Option<Vec<f64>>,
+    /// Largest acceptable loss of load probability (unserved energy / demand), default 0.01.
+    target_lolp: Option<f64>,
+}
+
 #[derive(Deserialize, serde::Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Section { Grid, Loads, Storage, Tariff, Economics, Electrical, Losses, Simulation, Customer, Site }
+enum Section { Grid, Loads, Storage, Tariff, Economics, Electrical, Losses, Simulation, Customer, Site, AcPhases }
 
 #[derive(Deserialize, JsonSchema)]
 struct SectionArgs {
     file: String,
-    /// Section to replace as a whole. Shapes: see `get_project` (e.g. storage: {battery_id, units, coupling: {kind: dc_hybrid, unit_id} | {kind: ac_coupled, battery_inverter_id}, model: simple|detailed, soc_min_pct, soc_max_pct, initial_soc_pct, backup_reserve_pct, grid_services_pct, charge_priority: [backup, self_consumption, grid_services], grid_charge_backup, grid_service: {kind: none|export_window|peak_shaving, ...}, outages: [{start_hour, hours}]}; storage may be null).
+    /// Section to replace as a whole. Shapes: see `get_project` (e.g. storage: {battery_id, units, coupling: {kind: dc_hybrid, unit_id} | {kind: ac_coupled, battery_inverter_id}, model: simple|detailed, soc_min_pct, soc_max_pct, initial_soc_pct, backup_reserve_pct, grid_services_pct, charge_priority: [backup, self_consumption, grid_services], grid_charge_backup, grid_service: {kind: none|export_window|peak_shaving, ...}, outages: [{start_hour, hours}], strategy?: {delayed_charge?: {threshold_kw, threshold_pct_of_export_limit?, fallback_hour}, maintenance?: {kind: boost|full|equalize, interval_days, target_soc_pct, power_kw, allow_grid, start_hour, hold_hours}, optimized?: {horizon_hours, soc_levels, wear_cost_per_kwh}}}; storage may be null).
     section: Section,
     value: Value,
 }
@@ -396,7 +521,7 @@ struct SceneRenderArgs {
 #[derive(Deserialize, JsonSchema)]
 struct SceneExportArgs {
     file: String,
-    /// Output file in the workspace: .glb, .gltf, .obj, .dxf, .ifc, .igz (IngeTrazo) or .json.
+    /// Output file in the workspace: .glb, .gltf, .obj, .dxf, .ifc, .dae (COLLADA), .igz (IngeTrazo) or .json.
     output: String,
     #[serde(default)]
     overwrite: bool,
@@ -405,7 +530,7 @@ struct SceneExportArgs {
 #[derive(Deserialize, JsonSchema)]
 struct SceneImportArgs {
     file: String,
-    /// Source file in the workspace (.glb, .gltf, .obj, .dxf, .ifc, .igz, .json).
+    /// Source file in the workspace (.glb, .gltf, .obj, .dxf, .ifc, .igz, .gml CityGML, .json).
     source: String,
     /// relink (bool): update objects imported earlier from the same file; geometry_only (bool, .igz);
     /// up ("y"|"z", OBJ); unit_scale (number); default_height (DXF footprints, m).
@@ -616,7 +741,7 @@ impl SolarCraftMcp {
         }
     }
 
-    #[tool(description = "Replace a plant section (grid, loads, storage, tariff, economics, electrical, losses, simulation, customer, site) in one validated change. Returns the stored section and all validation issues. Undo with `undo`.")]
+    #[tool(description = "Replace a plant section (grid, loads, storage, tariff, economics, electrical, losses, simulation, customer, site, ac_phases) in one validated change. Returns the stored section and all validation issues. Undo with `undo`.")]
     async fn set_section(&self, Parameters(a): Parameters<SectionArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         let sec = serde_json::to_value(&a.section).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
@@ -633,6 +758,24 @@ impl SolarCraftMcp {
     async fn get_stringing(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         self.api("stringing", json!({"file": f}))
+    }
+
+    #[tool(description = "Bill of materials of the active design: modules per type, inverters or microinverters, power optimizers, batteries and battery inverters, DC/AC cable length per cross-section (cable plan or 3D string routes), string connectors (2 per string), mounting per placed module and the protection devices. Each line has category, manufacturer, model, quantity, unit and source.")]
+    async fn get_bill_of_materials(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("bill_of_materials", json!({"file": f}))
+    }
+
+    #[tool(description = "Suggested protection devices per IEC 62548 / IEC 60364-7-712 practice: string fuses (3+ parallel strings, 1.5-2.4 x Isc), DC switch-disconnectors (>= 1.25 x Isc and cold string Voc), AC breakers (next standard size >= 1.25 x inverter AC current), RCD type A or B (inverter's rcd_type) and type 2 SPDs. Each device names its rule.")]
+    async fn get_protection_devices(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("protection_devices", json!({"file": f}))
+    }
+
+    #[tool(description = "Per-phase apparent power of the inverters assigned to L1/L2/L3 (set the ac_phases section: assignments by unit id, optional unbalance_limit_va, default 4600 VA) and the unbalance against the limit.")]
+    async fn get_phase_balance(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("phase_report", json!({"file": f}))
     }
 
     #[tool(description = "Assign strings to inverter MPPT inputs (manual=true with inverters), or return to derived stringing (manual=false). Returns the checks; errors block simulation.")]
@@ -850,10 +993,98 @@ impl SolarCraftMcp {
         self.api("network_faults", request)
     }
 
+    #[tool(description = "Off-grid sizing assistant: simulates every PV kWp x battery kWh (x generator kVA) candidate of an islanded project and returns autonomy, loss of load probability, generator runtime, lifetime cost and the smallest design (lowest investment) that meets target_lolp.")]
+    async fn offgrid_sizing(&self, Parameters(a): Parameters<OffgridSizingArgs>) -> Result<CallToolResult, ErrorData> {
+        let file = self.path(&a.file, true, true)?;
+        self.api("offgrid_sizing", json!({"file": file, "pv_kwp": a.pv_kwp, "battery_kwh": a.battery_kwh, "generator_kva": a.generator_kva, "target_lolp": a.target_lolp}))
+    }
+
+    #[tool(description = "Redo the last undone change. Any new edit after an undo clears what can be redone. Returns redo_available.")]
+    async fn redo(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("redo", json!({"file": f}))
+    }
+
+    #[tool(description = "Restore a project from a backup made with `export`: checks the file, refuses newer project schemas, and never overwrites an existing project unless overwrite=true.")]
+    async fn restore_backup(&self, Parameters(a): Parameters<RestoreArgs>) -> Result<CallToolResult, ErrorData> {
+        let src = self.path(&a.source, true, true)?;
+        let f = self.path(&a.file, true, false)?;
+        self.api("restore_backup", json!({"source": src, "file": f, "overwrite": a.overwrite}))
+    }
+
+    #[tool(description = "Import PVsyst .PAN (module) and .OND (inverter) files, or a folder of them, as imported equipment records. Adds them to a project (file) and/or the workspace library (to_library). Reports encoding, warnings and the keys that were not imported.")]
+    async fn import_equipment_file(&self, Parameters(a): Parameters<ImportEquipmentArgs>) -> Result<CallToolResult, ErrorData> {
+        let src = self.path(&a.source, false, true)?;
+        let mut p = json!({"source": src, "kind": a.kind});
+        if let Some(f) = &a.file { p["file"] = json!(self.path(f, true, true)?); }
+        if a.to_library { p["library"] = json!(self.library()); }
+        self.api("import_equipment_file", p)
+    }
+
+    #[tool(description = "Export the workspace equipment library to JSON or CSV (CSV holds one kind). JSON with all_revisions is a lossless backup. Side effect: creates a file.")]
+    async fn library_export(&self, Parameters(a): Parameters<LibraryExportArgs>) -> Result<CallToolResult, ErrorData> {
+        let out = self.path(&a.output, false, false)?;
+        if out.exists() && !a.overwrite { return Err(ErrorData::invalid_params("output exists; pass overwrite=true".to_string(), None)); }
+        self.api("library_export", json!({"library": self.library(), "output": out, "format": a.format.unwrap_or_else(|| "json".into()), "kind": a.kind, "all_revisions": a.all_revisions}))
+    }
+
+    #[tool(description = "Import a CSV or JSON equipment file into the workspace library with header mapping and duplicate detection by manufacturer + model + version. dry_run reports without writing.")]
+    async fn library_import_data(&self, Parameters(a): Parameters<LibraryImportArgs>) -> Result<CallToolResult, ErrorData> {
+        let src = self.path(&a.source, false, true)?;
+        let mut p = json!({"library": self.library(), "source": src, "kind": a.kind, "on_duplicate": a.on_duplicate.unwrap_or_else(|| "skip".into()), "dry_run": a.dry_run});
+        if let Some(m) = a.mapping { p["mapping"] = m; }
+        if a.restore { p["mode"] = json!("restore"); }
+        self.api("library_import_data", p)
+    }
+
+    #[tool(description = "List catalog-pinned equipment in the project whose catalog entry has a newer revision, with a field-by-field diff, the places that use it, and whether it was edited in the project. Changes nothing.")]
+    async fn equipment_updates(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("equipment_updates", json!({"catalog": self.catalog(), "file": f}))
+    }
+
+    #[tool(description = "Update one pinned equipment record to a newer catalog revision (references follow). One undoable change; stored results become outdated. Refuses if the record was edited in the project unless force=true.")]
+    async fn apply_equipment_update(&self, Parameters(a): Parameters<EquipmentUpdateArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("apply_equipment_update", json!({"catalog": self.catalog(), "file": f, "kind": a.kind, "id": a.id, "to_version": a.to_version, "force": a.force}))
+    }
+
+    #[tool(description = "Save the project's design as a template (no weather, results, customer data, photos or scene unless include_scene) in the workspace templates folder.")]
+    async fn save_template(&self, Parameters(a): Parameters<TemplateSaveArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("save_template", json!({"file": f, "name": a.name, "description": a.description.unwrap_or_default(), "include_scene": a.include_scene, "overwrite": a.overwrite}))
+    }
+
+    #[tool(description = "List the templates of the workspace templates folder.")]
+    async fn list_templates(&self) -> Result<CallToolResult, ErrorData> { self.api("list_templates", json!({})) }
+
+    #[tool(description = "Delete a template.")]
+    async fn delete_template(&self, Parameters(a): Parameters<TemplateIdArgs>) -> Result<CallToolResult, ErrorData> { self.api("delete_template", json!({"id": a.id})) }
+
+    #[tool(description = "Create a new project file from a template with a name and site. The design is the template's; weather and customer data are empty.")]
+    async fn create_from_template(&self, Parameters(a): Parameters<TemplateNewArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, false)?;
+        self.api("create_from_template", json!({"template": a.template, "file": f, "name": a.name, "latitude": a.latitude, "longitude": a.longitude}))
+    }
+
+    #[tool(description = "Defaults applied to new projects in this workspace (albedo, losses, economics, tariff, mode, report language).")]
+    async fn user_defaults(&self) -> Result<CallToolResult, ErrorData> { self.api("user_defaults", json!({})) }
+
+    #[tool(description = "Merge defaults for new projects in this workspace (a null value removes a key; replace=true starts empty). Values are validated against the project model before saving.")]
+    async fn set_user_defaults(&self, Parameters(a): Parameters<DefaultsArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("set_user_defaults", json!({"defaults": a.defaults, "replace": a.replace}))
+    }
+
+    #[tool(description = "SolarCraft's own example projects (made-up data, generated from code): without dir they are listed; with dir (a workspace folder) they are created and checked.")]
+    async fn example_projects(&self, Parameters(a): Parameters<ExampleArgs>) -> Result<CallToolResult, ErrorData> {
+        let dir = match &a.dir { Some(d) => Some(self.path(d, false, false)?), None => None };
+        self.api("example_projects", json!({"dir": dir, "ids": a.ids.unwrap_or_default(), "overwrite": a.overwrite}))
+    }
+
     #[tool(description = "Undo the last saved change to the project.")]
     async fn undo(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
-        match app::undo(&f) { Ok(p) => ok(json!({"undone": p.is_some()})), Err(e) => app_err(e) }
+        self.api("undo", json!({"file": f}))
     }
 
     #[tool(description = "List recent changes (newest first).")]
@@ -886,6 +1117,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws = args.iter().position(|a| a == "--workspace").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
     let ws = ws.canonicalize().map_err(|e| format!("workspace {}: {e}", ws.display()))?;
     eprintln!("solarcraft-mcp: workspace {}", ws.display());
+    // Recent projects, defaults and templates stay inside the workspace unless the operator chose a folder.
+    if std::env::var_os("SOLARCRAFT_CONFIG").is_none() { std::env::set_var("SOLARCRAFT_CONFIG", ws.join(".solarcraft-config")); }
     let service = SolarCraftMcp::new(ws).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())

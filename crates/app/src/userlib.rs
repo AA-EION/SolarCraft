@@ -21,7 +21,7 @@ pub fn default_path() -> PathBuf {
     base.join("library.sqlite")
 }
 
-fn conn(lib: &Path) -> Result<Connection> {
+pub(crate) fn conn(lib: &Path) -> Result<Connection> {
     if let Some(d) = lib.parent() { std::fs::create_dir_all(d).map_err(|x| e("LIBRARY_OPEN", x))?; }
     let c = Connection::open(lib).map_err(|x| e("LIBRARY_OPEN", x))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;

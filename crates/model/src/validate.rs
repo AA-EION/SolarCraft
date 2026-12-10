@@ -43,6 +43,11 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
         push("COLD_VOLTAGE_TEMPERATURE", Severity::Error, "/simulation/cold_voltage_temperature_c".into(),
             "Cold voltage test temperature must be between −100 and 25 °C.".into());
     }
+    if let Err(m) = p.simulation.iam.validate() { push("IAM_MODEL_INVALID", Severity::Error, "/simulation/iam".into(), m); }
+    if let Err(m) = p.simulation.cell_temperature.validate() { push("CELL_TEMPERATURE_MODEL_INVALID", Severity::Error, "/simulation/cell_temperature".into(), m); }
+    if p.simulation.thermal_time_constant_min.is_some_and(|t| !(t.is_finite() && t > 0.0 && t <= 1440.0)) {
+        push("THERMAL_TIME_CONSTANT", Severity::Error, "/simulation/thermal_time_constant_min".into(), "The thermal time constant must be above 0 and at most 1440 minutes.".into());
+    }
     let archived_arrays = p.arrays.iter().any(|a| a.archived_shading.is_some());
     let archived_counts = archived_arrays.then(|| crate::derive::modules_by_array(&crate::derive::electrical(p)));
     for (i, a) in p.arrays.iter().enumerate() {
@@ -87,6 +92,7 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
             }
         }
         let Some(m) = p.library.module(&a.module_id.value) else { push("MODULE_MISSING", Severity::Error, format!("{base}/module_id"), format!("Module '{}' is not in the project library.", a.module_id.value)); continue };
+        if let Some(Err(msg)) = m.iam.as_ref().map(crate::IamModel::validate) { push("IAM_MODEL_INVALID", Severity::Error, format!("{base}/module_id"), format!("Module '{}': {msg}", m.model)); }
         if let Some(mp) = &m.model_params {
             if !mp.fit_acceptable { push("MODULE_FIT_APPROX", Severity::Warning, format!("{base}/module_id"), format!("Module datasheet could only be fitted approximately (Pmp error {:.2} %, γ error {:.3} %/K). Check the datasheet values.", mp.pmp_rel_err * 100.0, mp.gamma_abs_err)); }
         } else { push("MODULE_NOT_FITTED", Severity::Error, format!("{base}/module_id"), "Module has no fitted electrical model.".into()); }
@@ -98,6 +104,7 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
         }
     }
     electrical_issues(p, &mut push);
+    phase_issues(p, &mut push);
     plant_issues(p, &mut push);
     scene_issues(p, &mut push);
     v
@@ -159,6 +166,10 @@ fn electrical_issues(p: &Project, push: &mut Push) {
     for (ui, u) in e.inverters.iter().enumerate() {
         let base = base_of(ui);
         let Some(inv) = p.library.inverter(&u.inverter_id) else { push("INVERTER_MISSING", Severity::Error, format!("{base}/inverter_id"), format!("{}: inverter '{}' is not in the project library.", u.name, u.inverter_id)); continue };
+        if inv.modules_per_unit.is_some() && inv.module_level().is_none() {
+            push("MICROINVERTER_UNITS", Severity::Error, format!("{base}/inverter_id"), format!("{}: a module-level inverter serves 1, 2 or 4 modules per unit.", u.name));
+        }
+        if inv.module_level().is_some() { micro_issues(p, u, inv, &base, push); continue; }
         if u.mppts.len() > inv.mppt_count as usize && u.mppts[inv.mppt_count as usize..].iter().any(|g| !g.is_empty()) {
             push("MPPT_INDEX", Severity::Error, format!("{base}/mppts"), format!("{}: strings assigned to MPPT {} but {} {} has only {} MPPT input(s).", u.name, u.mppts.len(), inv.manufacturer, inv.model, inv.mppt_count));
         }
@@ -261,6 +272,66 @@ fn electrical_issues(p: &Project, push: &mut Push) {
                 push("ROOF_CAPACITY", Severity::Error, format!("/arrays/{i}/strings"), format!("{}: {n} modules in strings, but only {} fit on the roof layout.", a.name.value, roof.modules.len()));
             }
         }
+    }
+}
+
+/// Module-level units: every module has its own tracker, so string length, string mismatch and
+/// string voltage windows do not apply; the per-input limits and DC/AC ratio do.
+fn micro_issues(p: &Project, u: &crate::plant::InverterUnit, inv: &crate::equipment::InverterSpec, base: &str, push: &mut Push) {
+    let per_unit = inv.module_level().unwrap_or(1);
+    let inp = inv.input(0);
+    let mp = format!("{base}/mppts");
+    let (mut stc_w, mut modules) = (0.0, 0u32);
+    for g in u.mppts.iter().flatten() {
+        let Some(a) = p.arrays.iter().find(|a| a.id == g.array_id) else { push("STRING_ARRAY_MISSING", Severity::Error, mp.clone(), format!("{}: array '{}' does not exist.", u.name, g.array_id)); continue };
+        let Some(m) = p.library.module(&a.module_id.value) else { continue };
+        if g.modules_per_string == 0 || g.strings == 0 { push("STRING_EMPTY", Severity::Error, mp.clone(), format!("{}: a string group has zero modules or strings.", u.name)); continue; }
+        if g.optimizer.is_some() || g.series_chain.is_some() {
+            push("MICRO_STRING_FEATURES", Severity::Error, mp.clone(), format!("{}: power optimizers and series-linked areas cannot be combined with module-level conversion.", u.name));
+        }
+        if m.requires_transformer_inverter && inv.transformer == Some(false) { push("MODULE_NEEDS_TRANSFORMER", Severity::Error, mp.clone(), format!("{}: {} {} may only be used with a transformer inverter; {} {} is transformerless.", u.name, m.manufacturer, m.model, inv.manufacturer, inv.model)); }
+        let voc = cold_open_circuit_voltage(m, p.simulation.cold_voltage_temperature_c);
+        let (_, vmp_hot) = module_voltages(m, T_CELL_MAX);
+        let (_, vmp_cold) = module_voltages(m, T_CELL_MIN);
+        if m.max_system_voltage_v.is_some_and(|vmax| voc > vmax) { push("MODULE_SYSTEM_VOLTAGE", Severity::Error, mp.clone(), format!("{}: module Voc {voc:.0} V exceeds the module's maximum system voltage.", u.name)); }
+        if voc > inv.v_dc_max { push("STRING_VOC_MAX", Severity::Error, mp.clone(), format!("{}: module Voc {voc:.0} V is above the microinverter maximum {:.0} V.", u.name, inv.v_dc_max)); }
+        if vmp_hot < inp.v_min { push("STRING_VMP_MIN", Severity::Warning, mp.clone(), format!("{}: module Vmp at {T_CELL_MAX} °C is {vmp_hot:.0} V, below the MPPT minimum {:.0} V.", u.name, inp.v_min)); }
+        if vmp_cold > inp.v_max { push("STRING_VMP_MAX", Severity::Warning, mp.clone(), format!("{}: module Vmp at {T_CELL_MIN} °C is {vmp_cold:.0} V, above the MPPT maximum {:.0} V.", u.name, inp.v_max)); }
+        let (isc_lim, isc_txt) = match inp.i_sc_max { Some(x) => (x, format!("the input's {x:.1} A short-circuit rating")), None => (inp.i_max * 1.25, format!("125 % of the {:.1} A input limit", inp.i_max)) };
+        if m.i_sc > isc_lim { push("MPPT_CURRENT", Severity::Error, mp.clone(), format!("{}: module short-circuit current {:.1} A exceeds {isc_txt}.", u.name, m.i_sc)); }
+        else if m.i_mp > inp.i_max { push("MPPT_CURRENT_LIMITED", Severity::Warning, mp.clone(), format!("{}: module MPP current {:.1} A exceeds the {:.1} A input limit; the inverter will limit current (simulated).", u.name, m.i_mp, inp.i_max)); }
+        if g.modules_per_string % per_unit != 0 { push("MICRO_UNIT_GROUPING", Severity::Warning, mp.clone(), format!("{}: {} modules per string do not fill whole units of {per_unit}; the last unit of each string is partly used.", u.name, g.modules_per_string)); }
+        stc_w += f64::from(g.strings * g.modules_per_string) * m.pmp_stc();
+        modules += g.strings * g.modules_per_string;
+    }
+    if let (Some(3), 1) = (inv.phases, p.grid.phases) { push("INVERTER_PHASES", Severity::Error, format!("{base}/inverter_id"), format!("{}: a three-phase inverter cannot connect to a single-phase grid.", u.name)); }
+    if modules > 0 {
+        let r = stc_w / f64::from(modules) * f64::from(per_unit) / inv.pac_max_w;
+        if !(0.8..=1.5).contains(&r) { push("DC_AC_RATIO", Severity::Warning, format!("{base}/inverter_id"), format!("{}: DC/AC ratio {r:.2} per unit is outside 0.8–1.5.", u.name)); }
+    }
+}
+
+/// Phase assignments and the unbalance limit (ELEC-014).
+fn phase_issues(p: &Project, push: &mut Push) {
+    let limit = p.ac_phases.unbalance_limit_va;
+    if limit.is_some_and(|v| !v.is_finite() || v < 0.0) {
+        push("AC_PHASE_LIMIT", Severity::Error, "/ac_phases/unbalance_limit_va".into(), "The phase unbalance limit must be a non-negative apparent power in VA.".into());
+        return;
+    }
+    let electrical = crate::derive::electrical(p);
+    for (key, connection) in &p.ac_phases.assignments {
+        let three = p.library.inverter(&electrical.inverters.iter().find(|u| &u.id == key).map(|u| u.inverter_id.clone()).unwrap_or_default())
+            .map(|inv| inv.phases == Some(3));
+        let pointer = format!("/ac_phases/assignments/{key}");
+        match (three, connection) {
+            (Some(true), c) if c.single_phase().is_some() => push("AC_PHASE_INVERTER", Severity::Error, pointer, format!("{key}: a three-phase inverter cannot be assigned to a single phase.")),
+            (Some(false), crate::phases::PhaseConnection::ThreePhase) => push("AC_PHASE_INVERTER", Severity::Error, pointer, format!("{key}: a single-phase inverter cannot be assigned to the three-phase connection.")),
+            _ => {}
+        }
+    }
+    let r = crate::phases::analyse(p);
+    if r.exceeded {
+        push("AC_PHASE_UNBALANCE", Severity::Warning, "/ac_phases".into(), format!("Phase unbalance {:.0} VA (L1 {:.0}, L2 {:.0}, L3 {:.0} VA) exceeds the limit of {:.0} VA.", r.unbalance_va, r.per_phase_va[0], r.per_phase_va[1], r.per_phase_va[2], r.limit_va));
     }
 }
 
@@ -427,6 +498,7 @@ fn plant_issues(p: &Project, push: &mut Push) {
                 }
             }
         }
+        validate_strategy(st, &base, !p.additional_storage.is_empty(), system.islanded(), push);
         if st.units == 0 { push("BATTERY_UNITS", Severity::Error, format!("{base}/units"), "At least one battery unit is required.".into()); }
         if st.soc_min_pct < b.soc_min_pct - 1e-9 || st.soc_max_pct > b.soc_max_pct + 1e-9 || st.soc_min_pct >= st.soc_max_pct {
             push("STORAGE_SOC_WINDOW", Severity::Error, format!("{base}/soc_min_pct"), format!("Operating SOC window {:.0}–{:.0} % must lie inside the battery's {:.0}–{:.0} % and be non-empty.", st.soc_min_pct, st.soc_max_pct, b.soc_min_pct, b.soc_max_pct));
@@ -540,4 +612,35 @@ fn plant_issues(p: &Project, push: &mut Push) {
     }
     crate::economics::validate(p, push);
     if p.economics.horizon_years == 0 || p.economics.horizon_years > 50 { push("ECON_HORIZON", Severity::Error, "/economics/horizon_years".into(), "Analysis period must be 1–50 years.".into()); }
+}
+
+/// Charge strategies (delayed charging, maintenance charging, optimised dispatch) of one storage group.
+fn validate_strategy(st: &crate::plant::Storage, base: &str, banks: bool, islanded: bool, push: &mut Push) {
+    use crate::plant::GridService;
+    let sg = &st.strategy;
+    if sg.is_default() { return; }
+    if banks {
+        push("STORAGE_STRATEGY_BANKS", Severity::Error, format!("{base}/strategy"), "Delayed, maintenance and optimised charging apply to a single battery group; remove the additional battery groups.".into());
+    }
+    if let Some(d) = &sg.delayed_charge {
+        if !d.threshold_kw.is_finite() || d.threshold_kw < 0.0 || d.threshold_kw > 1e5 || d.fallback_hour > 23
+            || d.threshold_pct_of_export_limit.is_some_and(|x| !x.is_finite() || !(0.0..=200.0).contains(&x)) {
+            push("STORAGE_DELAYED_CHARGE", Severity::Error, format!("{base}/strategy/delayed_charge"), "Delayed charging needs a non-negative threshold (kW or 0-200 % of the export limit) and a fallback hour from 0 to 23.".into());
+        }
+    }
+    if let Some(m) = &sg.maintenance {
+        let target_ok = m.kind != crate::plant::MaintenanceKind::Boost || (m.target_soc_pct.is_finite() && (st.soc_min_pct..=st.soc_max_pct).contains(&m.target_soc_pct));
+        if !(1..=365).contains(&m.interval_days) || !m.power_kw.is_finite() || m.power_kw <= 0.0 || m.power_kw > 1e5
+            || m.start_hour > 23 || m.hold_hours > 24 || !target_ok {
+            push("STORAGE_MAINTENANCE", Severity::Error, format!("{base}/strategy/maintenance"), "Maintenance charging needs an interval of 1-365 days, positive power, a start hour of 0-23, a hold of at most 24 h and (Boost) a target inside the SOC window.".into());
+        }
+    }
+    if let Some(o) = &sg.optimized {
+        if !(24..=96).contains(&o.horizon_hours) || !(8..=129).contains(&o.soc_levels) || !o.wear_cost_per_kwh.is_finite() || o.wear_cost_per_kwh < 0.0 {
+            push("STORAGE_OPTIMIZED", Severity::Error, format!("{base}/strategy/optimized"), "Optimised dispatch needs a horizon of 24-96 h, 8-129 SOC levels and a non-negative wear cost.".into());
+        }
+        if sg.delayed_charge.is_some() || !matches!(st.grid_service, GridService::None) || islanded {
+            push("STORAGE_STRATEGY_CONFLICT", Severity::Error, format!("{base}/strategy/optimized"), "Optimised dispatch replaces delayed charging and grid services and needs a grid connection; switch those off.".into());
+        }
+    }
 }

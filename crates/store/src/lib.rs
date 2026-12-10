@@ -138,7 +138,17 @@ impl Store {
         if before != after {
             tx.execute("UPDATE project SET body=?1, rev=rev+1 WHERE id=1", [&after])?;
             tx.execute("INSERT INTO changes(at_unix, op, before) VALUES(?1, ?2, ?3)", params![now(), op, before])?;
+            // Any new edit ends the redo chain.
+            Self::ensure_redo(tx)?;
+            tx.execute("DELETE FROM redo", [])?;
         }
+        Ok(())
+    }
+
+    /// The redo stack: undone changes with the state they left (`base`) and the state they produced (`after`).
+    /// Older files get the table on first use; versions that predate it ignore it (`redo` checks `base`).
+    fn ensure_redo(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS redo(seq INTEGER PRIMARY KEY AUTOINCREMENT, at_unix INTEGER NOT NULL, op TEXT NOT NULL, base TEXT NOT NULL, after TEXT NOT NULL)")?;
         Ok(())
     }
 
@@ -147,13 +157,63 @@ impl Store {
         let tx = self.conn.transaction()?;
         let current: String = tx.query_row("SELECT body FROM project WHERE id=1", [], |r| r.get(0))?;
         Self::decode(&current)?;
-        let last: Option<(i64, Option<String>)> = tx.query_row("SELECT seq, before FROM changes ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        let Some((seq, Some(before))) = last else { return Ok(None) };
+        let last: Option<(i64, String, Option<String>)> = tx.query_row("SELECT seq, op, before FROM changes ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        let Some((seq, op, Some(before))) = last else { return Ok(None) };
         let restored = Self::decode(&before)?;
+        Self::ensure_redo(&tx)?;
+        tx.execute("INSERT INTO redo(at_unix, op, base, after) VALUES(?1, ?2, ?3, ?4)", params![now(), op, before, current])?;
         tx.execute("UPDATE project SET body=?1, rev=rev+1 WHERE id=1", [&before])?;
         tx.execute("DELETE FROM changes WHERE seq=?1", [seq])?;
         tx.commit()?;
         Ok(Some(restored))
+    }
+
+    /// Re-apply the most recently undone change; returns the restored project, or None when there is
+    /// nothing to redo (also when the project changed since, which clears the stale redo chain).
+    pub fn redo(&mut self) -> Result<Option<Project>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::ensure_redo(&tx)?;
+        let current: String = tx.query_row("SELECT body FROM project WHERE id=1", [], |r| r.get(0))?;
+        Self::decode(&current)?;
+        let last: Option<(i64, String, String, String)> = tx.query_row("SELECT seq, op, base, after FROM redo ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let Some((seq, op, base, after)) = last else { return Ok(None) };
+        if base != current { tx.execute("DELETE FROM redo", [])?; tx.commit()?; return Ok(None); }
+        let restored = Self::decode(&after)?;
+        tx.execute("UPDATE project SET body=?1, rev=rev+1 WHERE id=1", [&after])?;
+        tx.execute("INSERT INTO changes(at_unix, op, before) VALUES(?1, ?2, ?3)", params![now(), op, base])?;
+        tx.execute("DELETE FROM redo WHERE seq=?1", [seq])?;
+        tx.commit()?;
+        Ok(Some(restored))
+    }
+
+    /// How many undone changes can be redone.
+    pub fn redo_depth(&self) -> Result<usize> {
+        let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='redo')", [], |r| r.get(0))?;
+        if !exists { return Ok(0); }
+        let current: String = self.conn.query_row("SELECT body FROM project WHERE id=1", [], |r| r.get(0))?;
+        let top: Option<String> = self.conn.query_row("SELECT base FROM redo ORDER BY seq DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        if top.as_deref() != Some(current.as_str()) { return Ok(0); }
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM redo", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// `schema_version` recorded in the stored project, read without decoding the whole project.
+    pub fn project_schema_version(&self) -> Result<u32> {
+        let body: String = self.conn.query_row("SELECT body FROM project WHERE id=1", [], |r| r.get(0))?;
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+        v["schema_version"].as_u64().map(|x| x as u32).ok_or(StoreError::Missing("schema_version"))
+    }
+
+    /// SQLite's own consistency check; `Ok(())` when the file is sound.
+    pub fn integrity_check(&self) -> Result<()> {
+        let r: String = self.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if r == "ok" { Ok(()) } else { Err(StoreError::NotAProject(format!("integrity check failed: {r}"))) }
+    }
+
+    /// Number of stored blobs and changes (for backup reports).
+    pub fn counts(&self) -> Result<(usize, usize)> {
+        let b: i64 = self.conn.query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))?;
+        let c: i64 = self.conn.query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))?;
+        Ok((b as usize, c as usize))
     }
 
     pub fn history(&self, limit: usize) -> Result<Vec<Change>> {
@@ -225,6 +285,83 @@ mod tests {
         let _ = std::fs::remove_file(&copy);
         s.export_copy(&copy).unwrap();
         assert_eq!(Store::open(&copy).unwrap().load().unwrap().arrays[0].tilt.value, 5.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn snap(s: &Store) -> serde_json::Value { serde_json::to_value(s.load().unwrap()).unwrap() }
+
+    /// Property test: for random edit sequences, undoing everything restores the original and
+    /// redoing everything restores the final state; any new edit clears the redo chain.
+    #[test]
+    fn random_edits_undo_all_then_redo_all() {
+        let dir = std::env::temp_dir().join(format!("sc-store-redo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for seed in 1..=12u64 {
+            let path = dir.join(format!("r{seed}.solarcraft"));
+            let _ = std::fs::remove_file(&path);
+            let mut p = Project::new("p", "Redo", 4.711, -74.072);
+            let mut s = Store::create(&path, &p).unwrap();
+            let original = snap(&s);
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+            let mut states = vec![original.clone()];
+            let n = 5 + (next() % 20) as usize;
+            for _ in 0..n {
+                let r = next();
+                let (ptr, val) = match r % 4 {
+                    0 => ("/arrays/0/tilt", serde_json::json!((r >> 8) % 60)),
+                    1 => ("/arrays/0/azimuth", serde_json::json!((r >> 8) % 360)),
+                    2 => ("/site/albedo", serde_json::json!(((r >> 8) % 50) as f64 / 100.0)),
+                    _ => ("/losses/soiling_pct", serde_json::json!(((r >> 8) % 10) as f64)),
+                };
+                p.set_by_pointer(ptr, val).unwrap();
+                s.save(&p, &format!("set {ptr}")).unwrap();
+                let now = snap(&s);
+                if states.last() != Some(&now) { states.push(now); }
+            }
+            let last = states.last().unwrap().clone();
+            assert_eq!(s.redo_depth().unwrap(), 0);
+            assert!(s.redo().unwrap().is_none(), "nothing to redo before any undo");
+            for _ in 1..states.len() { assert!(s.undo().unwrap().is_some()); }
+            assert!(s.undo().unwrap().is_none());
+            assert_eq!(snap(&s), original, "seed {seed}: undo all");
+            assert_eq!(s.redo_depth().unwrap(), states.len() - 1);
+            // Partial redo then a fresh edit clears the chain.
+            if states.len() > 3 {
+                s.redo().unwrap().unwrap();
+                assert_eq!(snap(&s), states[1]);
+                let mut q = s.load().unwrap();
+                q.set_by_pointer("/site/albedo", serde_json::json!(0.777)).unwrap();
+                s.save(&q, "diverge").unwrap();
+                assert_eq!(s.redo_depth().unwrap(), 0);
+                assert!(s.redo().unwrap().is_none());
+                s.undo().unwrap();
+                s.undo().unwrap();
+                assert_eq!(snap(&s), original);
+                // Rebuild the original chain for the final check.
+                for st in &states[1..] {
+                    let mut q: Project = serde_json::from_value(st.clone()).unwrap();
+                    q.id = "p".into();
+                    s.save(&q, "replay").unwrap();
+                }
+                for _ in 1..states.len() { s.undo().unwrap(); }
+                assert_eq!(snap(&s), original);
+            }
+            let mut redone = 0;
+            while s.redo().unwrap().is_some() { redone += 1; }
+            assert_eq!(redone, states.len() - 1, "seed {seed}");
+            assert_eq!(snap(&s), last, "seed {seed}: redo all");
+            // Undo/redo survive reopening the file.
+            drop(s);
+            let mut s = Store::open(&path).unwrap();
+            s.undo().unwrap();
+            assert_eq!(s.redo_depth().unwrap(), 1);
+            drop(s);
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.redo_depth().unwrap(), 1);
+            s.redo().unwrap();
+            assert_eq!(snap(&s), last);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

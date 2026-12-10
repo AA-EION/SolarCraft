@@ -316,6 +316,28 @@ public sealed partial class MainWindow
             p.Children.Add(new TextBlock { Text = (err ? "✖ " : "⚠ ") + S(i, "message"), TextWrapping = TextWrapping.Wrap, Foreground = new SolidColorBrush(err ? Colors.Firebrick : Colors.DarkOrange) });
         }
 
+        // AC phase of each inverter and the grid-code unbalance limit.
+        p.Children.Add(H(T("ac_phase")));
+        var phaseItems = new[] { ("auto", T("phase_auto")), ("l1", "L1"), ("l2", "L2"), ("l3", "L3"), ("three_phase", T("phase_three")) };
+        var phaseBoxes = new List<(string id, ComboBox box)>();
+        foreach (var entry in Arr(_stringing?["inverters"]))
+        {
+            var unitId = S(entry!["unit"], "id");
+            var chosen = S(_project!["ac_phases"]?["assignments"], unitId);
+            var box = Combo(S(entry["unit"], "name"), phaseItems, chosen.Length > 0 ? chosen : "auto");
+            phaseBoxes.Add((unitId, box)); p.Children.Add(box);
+        }
+        var phaseLimit = Num(T("phase_limit"), N(_project!["ac_phases"], "unbalance_limit_va", 4600));
+        p.Children.Add(phaseLimit);
+        p.Children.Add(Btn(T("apply"), () =>
+        {
+            var assignments = new JsonObject();
+            foreach (var (unitId, box) in phaseBoxes) if (Sel(box) != "auto") assignments[unitId] = Sel(box);
+            var section = new JsonObject { ["assignments"] = assignments };
+            if (!double.IsNaN(phaseLimit.Value) && Math.Abs(phaseLimit.Value - 4600) > 1e-9) section["unbalance_limit_va"] = phaseLimit.Value;
+            SetSection("ac_phases", section);
+        }));
+
         p.Children.Add(H(T("equipment")));
         var lib = _project!["library"];
         var rows = new List<IList<string>>();
@@ -376,7 +398,7 @@ public sealed partial class MainWindow
         (string key, string label, double def)[] fields = kind switch
         {
             "module" => new[] { ("cells_in_series", "Cells in series", 72.0), ("length_m", "Length (m)", 1.76), ("width_m", "Width (m)", 1.13), ("v_oc", "Voc (V)", 49.6), ("i_sc", "Isc (A)", 11.6), ("v_mp", "Vmp (V)", 41.4), ("i_mp", "Imp (A)", 10.87), ("alpha_sc", "α Isc (A/K)", 0.0058), ("beta_voc", "β Voc (V/K)", -0.134), ("gamma_pmp", "γ Pmp (%/K)", -0.35) },
-            "inverter" => new[] { ("pac_max_w", "Pac max (W)", 5000.0), ("eta_nominal", "Efficiency", 0.97), ("mppt_v_min", "MPPT V min", 120.0), ("mppt_v_max", "MPPT V max", 500.0), ("v_dc_max", "V DC max", 600.0), ("mppt_count", "MPPT inputs", 2.0), ("i_max_per_mppt", "I max per MPPT (A)", 16.0), ("night_w", "Night (W)", 2.0), ("port_v_min", "Battery port V min (0 = none)", 150.0), ("port_v_max", "Battery port V max", 500.0), ("port_p", "Battery port power (W)", 5000.0) },
+            "inverter" => new[] { ("pac_max_w", "Pac max (W)", 5000.0), ("eta_nominal", "Efficiency", 0.97), ("mppt_v_min", "MPPT V min", 120.0), ("mppt_v_max", "MPPT V max", 500.0), ("v_dc_max", "V DC max", 600.0), ("mppt_count", "MPPT inputs", 2.0), ("i_max_per_mppt", "I max per MPPT (A)", 16.0), ("night_w", "Night (W)", 2.0), ("modules_per_unit", "Modules per unit (0 = string inverter; 1, 2 or 4 = microinverter)", 0.0), ("port_v_min", "Battery port V min (0 = none)", 150.0), ("port_v_max", "Battery port V max", 500.0), ("port_p", "Battery port power (W)", 5000.0) },
             "generator" => new[] { ("rated_va", T("generator_rated"), 3000.0), ("max_va", T("generator_max"), 3000.0),
                 ("fuel_rate", T("generator_fuel_rate"), 1.0), ("voltage_v", T("voltage"), N(_project?["grid"], "voltage_v", 230)),
                 ("phases", T("phases"), N(_project?["grid"], "phases", 1)) },
@@ -391,6 +413,8 @@ public sealed partial class MainWindow
         foreach (var (_, box) in boxes) panel.Children.Add(box);
         var fuelUnit = new TextBox { Header = T("generator_fuel_unit"), Text = "L" };
         if (kind == "generator") panel.Children.Add(fuelUnit);
+        var rcd = Combo(T("rcd_type"), new[] { ("type_a", "Type A"), ("type_b", "Type B") }, "type_a");
+        if (kind == "inverter") panel.Children.Add(rcd);
         var save = new CheckBox { Content = T("save_to_library"), IsChecked = true };
         panel.Children.Add(save);
         var dlg = new ContentDialog { Title = T("new_" + kind), Content = new ScrollViewer { Content = panel, MaxHeight = 560 }, PrimaryButtonText = T("apply"), CloseButtonText = T("cancel"), XamlRoot = Content.XamlRoot };
@@ -406,6 +430,8 @@ public sealed partial class MainWindow
             case "inverter":
                 foreach (var k in new[] { "pac_max_w", "eta_nominal", "mppt_v_min", "mppt_v_max", "v_dc_max", "i_max_per_mppt", "night_w" }) rec[k] = v[k];
                 rec["mppt_count"] = (int)v["mppt_count"];
+                if (v["modules_per_unit"] > 0) rec["modules_per_unit"] = (int)v["modules_per_unit"];
+                if (Sel(rcd) == "type_b") rec["rcd_type"] = "type_b";
                 if (v["port_v_min"] > 0) rec["battery_port"] = new JsonObject { ["v_min"] = v["port_v_min"], ["v_max"] = v["port_v_max"], ["p_charge_max_w"] = v["port_p"], ["p_discharge_max_w"] = v["port_p"], ["dc_dc_efficiency"] = 0.98 };
                 break;
             case "generator":
@@ -506,7 +532,18 @@ public sealed partial class MainWindow
             p.Children.Add(bar);
             p.Children.Add(Note($"■ {T("backup_reserve")}   ■ {T("self_consumption")}   ■ {T("grid_services")}"));
         }
-        foreach (var el in new UIElement[] { Row(backup, services), Note(T("allocation_note")), gsKind, Row(gsA, gsB, gsC), gridCharge, outages }) {
+        var strategy = s?["strategy"];
+        var strategyKind = Combo(T("charge_strategy"), new[] { ("none", T("strategy_none")), ("delayed", T("strategy_delayed")), ("maintenance", T("strategy_maintenance")), ("optimized", T("strategy_optimized")) },
+            strategy?["optimized"] is not null ? "optimized" : strategy?["maintenance"] is not null ? "maintenance" : strategy?["delayed_charge"] is not null ? "delayed" : "none");
+        var delayedPct = Num(T("strategy_threshold_pct"), N(strategy?["delayed_charge"], "threshold_pct_of_export_limit", 85));
+        var delayedKw = Num(T("strategy_threshold_kw"), N(strategy?["delayed_charge"], "threshold_kw", 0));
+        var delayedHour = Num(T("strategy_fallback_hour"), N(strategy?["delayed_charge"], "fallback_hour", 13));
+        var maintenanceKind = Combo(T("maintenance_kind"), new[] { ("boost", T("maintenance_boost")), ("full", T("maintenance_full")), ("equalize", T("maintenance_equalize")) }, S(strategy?["maintenance"], "kind") is "" ? "full" : S(strategy?["maintenance"], "kind"));
+        var maintenanceDays = Num(T("maintenance_days"), N(strategy?["maintenance"], "interval_days", 14));
+        var maintenanceKw = Num("kW", N(strategy?["maintenance"], "power_kw", 2));
+        var maintenanceGrid = new CheckBox { Content = T("maintenance_grid"), IsChecked = strategy?["maintenance"]?["allow_grid"]?.GetValue<bool>() == true };
+        foreach (var el in new UIElement[] { Row(backup, services), Note(T("allocation_note")), gsKind, Row(gsA, gsB, gsC), gridCharge, outages,
+            strategyKind, Row(delayedPct, delayedKw, delayedHour), Row(maintenanceKind, maintenanceDays, maintenanceKw), maintenanceGrid, Note(T("strategy_note")) }) {
             if (!Islanded) p.Children.Add(el);
         }
         var genChoices = new List<(string, string)> { ("", T("gs_none")) };
@@ -537,14 +574,25 @@ public sealed partial class MainWindow
                 "integrated" => new JsonObject { ["kind"] = "integrated" },
                 _ => new JsonObject { ["kind"] = "dc_hybrid", ["unit_id"] = Sel(unit) },
             };
-            SetSection("storage", new JsonObject
+            var storageValue = new JsonObject
             {
                 ["battery_id"] = Sel(battery), ["units"] = (int)units.Value, ["coupling"] = cp, ["model"] = Sel(model), ["soc_min_pct"] = socMin.Value, ["soc_max_pct"] = socMax.Value, ["initial_soc_pct"] = init.Value,
                 ["backup_reserve_pct"] = backup.Value, ["grid_services_pct"] = services.Value, ["charge_priority"] = new JsonArray("backup", "self_consumption", "grid_services"),
                 ["grid_charge_backup"] = gridCharge.IsChecked == true, ["grid_service"] = gsv, ["outages"] = outs,
                 ["generator_id"] = Sel(generator) is "" ? null : Sel(generator),
                 ["timed_charge"] = s?["timed_charge"]?.DeepClone(), ["timed_discharge"] = s?["timed_discharge"]?.DeepClone(),
-            });
+            };
+            JsonObject? strategyValue = Islanded ? null : Sel(strategyKind) switch
+            {
+                "delayed" => new JsonObject { ["delayed_charge"] = new JsonObject { ["threshold_kw"] = delayedKw.Value, ["threshold_pct_of_export_limit"] = delayedPct.Value, ["fallback_hour"] = (int)delayedHour.Value } },
+                "maintenance" => new JsonObject { ["maintenance"] = new JsonObject {
+                    ["kind"] = Sel(maintenanceKind), ["interval_days"] = (int)maintenanceDays.Value, ["target_soc_pct"] = socMax.Value, ["power_kw"] = maintenanceKw.Value,
+                    ["allow_grid"] = maintenanceGrid.IsChecked == true, ["start_hour"] = 0, ["hold_hours"] = Sel(maintenanceKind) == "equalize" ? 2 : 0 } },
+                "optimized" => new JsonObject { ["optimized"] = new JsonObject { ["horizon_hours"] = 48, ["soc_levels"] = 33, ["wear_cost_per_kwh"] = 0 } },
+                _ => null,
+            };
+            if (strategyValue is not null) storageValue["strategy"] = strategyValue;
+            SetSection("storage", storageValue);
         }, true));
         if (!Islanded && s is JsonObject)
         {

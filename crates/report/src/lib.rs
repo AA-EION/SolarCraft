@@ -10,6 +10,7 @@ pub mod i18n;
 pub mod pdf;
 mod profiles;
 mod detail;
+mod bom;
 pub use profiles::{ContentBlock, ContentSection, ReportType};
 
 use i18n::Lang;
@@ -93,6 +94,44 @@ pub struct View {
 pub fn figure_png(view: &View, index: usize) -> Result<Vec<u8>, String> {
     let svg = view.figures.get(index).ok_or("missing report figure")?;
     docx::svg_to_png(svg, 1.0).map(|(data, _, _)| data)
+}
+
+/// Fill the incidence-angle, cell-temperature and irradiance-split model names (SIM-002/005/006).
+fn simulation_models_text(l: Lang, template: &str, p: &Project) -> String {
+    use solarcraft_model::{CellTemperatureModel as T, DiffuseModel as D, IamModel as I};
+    let sim = &p.simulation;
+    let n = |v: f64, d: usize| l.num(v, d);
+    let iam = match &sim.iam {
+        I::Physical => tr(l, "physical incidence-angle model", "modelo físico de ángulo de incidencia", "physikalisches Einfallswinkelmodell", "modelo físico de ângulo de incidência"),
+        I::Ashrae { b0 } => tr(l, &format!("ASHRAE incidence-angle model (b0 = {})", n(*b0, 3)), &format!("modelo ASHRAE de ángulo de incidencia (b0 = {})", n(*b0, 3)), &format!("ASHRAE-Einfallswinkelmodell (b0 = {})", n(*b0, 3)), &format!("modelo ASHRAE de ângulo de incidência (b0 = {})", n(*b0, 3))),
+        I::MartinRuiz { ar } => tr(l, &format!("Martin–Ruiz incidence-angle model (ar = {})", n(*ar, 3)), &format!("modelo Martin–Ruiz de ángulo de incidencia (ar = {})", n(*ar, 3)), &format!("Martin-Ruiz-Einfallswinkelmodell (ar = {})", n(*ar, 3)), &format!("modelo Martin–Ruiz de ângulo de incidência (ar = {})", n(*ar, 3))),
+        I::Table { angles, .. } => tr(l, &format!("tabulated incidence-angle modifier ({} points)", angles.len()), &format!("modificador de ángulo de incidencia tabulado ({} puntos)", angles.len()), &format!("tabellierter Einfallswinkelmodifikator ({} Punkte)", angles.len()), &format!("modificador de ângulo de incidência tabelado ({} pontos)", angles.len())),
+    };
+    let mut temperature = match &sim.cell_temperature {
+        T::Faiman => "Faiman".to_string(),
+        T::Noct { noct_c, wind_correction, .. } => tr(l,
+            &format!("linear NOCT model (NOCT {} °C{})", n(*noct_c, 1), if *wind_correction { ", wind-corrected" } else { "" }),
+            &format!("modelo lineal NOCT (NOCT {} °C{})", n(*noct_c, 1), if *wind_correction { ", con corrección por viento" } else { "" }),
+            &format!("lineares NOCT-Modell (NOCT {} °C{})", n(*noct_c, 1), if *wind_correction { ", windkorrigiert" } else { "" }),
+            &format!("modelo linear NOCT (NOCT {} °C{})", n(*noct_c, 1), if *wind_correction { ", com correção de vento" } else { "" })),
+        T::Pvsyst { uc, uv, .. } => format!("PVsyst (Uc = {} W/m²K, Uv = {} W·s/m³K)", n(*uc, 1), n(*uv, 1)),
+        T::Sandia { a, b, delta_t } => format!("Sandia/King (a = {}, b = {}, ΔT = {} K)", n(*a, 2), n(*b, 4), n(*delta_t, 1)),
+    };
+    if let Some(minutes) = sim.thermal_time_constant_min {
+        temperature += &tr(l, &format!(" with thermal-mass lag (time constant {} min)", n(minutes, 1)), &format!(" con inercia térmica (constante de tiempo {} min)", n(minutes, 1)),
+            &format!(" mit thermischer Trägheit (Zeitkonstante {} min)", n(minutes, 1)), &format!(" com inércia térmica (constante de tempo {} min)", n(minutes, 1)));
+    }
+    let mut text = template.replace("%IAM%", &iam).replace("%TEMP%", &temperature);
+    let split = match sim.diffuse_model {
+        D::Weather => None, D::Erbs => Some("Erbs"), D::OrgillHollands => Some("Orgill–Hollands"), D::Reindl => Some("Reindl"), D::ReindlFull => Some("Reindl (T, RH)"),
+        D::Boland => Some("Boland"), D::Brl => Some("BRL (Boland–Ridley–Lauret)"), D::Disc => Some("DISC (Maxwell)"),
+    };
+    if let Some(name) = split {
+        text.push(' ');
+        text += &tr(l, &format!("Irradiance split: {name} for weather that carries only global irradiance."), &format!("Separación de la irradiancia: {name} para clima que solo contiene irradiancia global."),
+            &format!("Strahlungsaufteilung: {name} für Wetterdaten, die nur Globalstrahlung enthalten."), &format!("Separação da irradiância: {name} para clima que só contém irradiância global."));
+    }
+    text
 }
 
 pub fn build_view(inp: &ReportInput) -> View {
@@ -216,18 +255,30 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
         monthly_header: [s["month"].into(), "GHI kWh/m²".into(), "POA kWh/m²".into(), format!("{} kWh", s["energy"])],
         monthly_rows,
         assumption_rows: vec![[s["soiling"].into(), pct(lo.soiling_pct.value)], [s["lid"].into(), pct(lo.lid_pct.value)], [s["mismatch"].into(), pct(lo.mismatch_pct.value)], [s["dc_wiring"].into(), wire_pct(lo.dc_wiring_pct.value, p.hourly_cables.dc_pct, true)], [s["ac_wiring"].into(), wire_pct(lo.ac_wiring_pct.value, p.hourly_cables.ac_pct, false)], [s["availability"].into(), pct(lo.availability_pct.value)], ["Albedo".into(), n(p.site.albedo.value, 2)]],
-        models_text: s["models_text"].replace("%MODEL%", &model_name).replace("%PV_MODEL%", match r.manifest.pv_model {
+        models_text: simulation_models_text(l, &s["models_text"].replace("%MODEL%", &model_name).replace("%PV_MODEL%", match r.manifest.pv_model {
             solarcraft_model::PvModel::SingleDiode => s["single_diode"],
             solarcraft_model::PvModel::TwoDiode => s["two_diode"],
             solarcraft_model::PvModel::TwoDiodePvsol => s["two_diode_pvsol"],
             solarcraft_model::PvModel::PvsolEmpirical => s["pvsol_empirical"],
-        }),
+        }), p),
         notes: r.warnings.iter().filter(|w| w.code != "HORIZON_IN_WEATHER").map(|w| match w.code.as_str() {
             "NEAR_SHADING" => s["note_shading"].replace("%S%", &w.subject),
             "MPP_WINDOW_HOURS" => s["note_mpp"].replace("%S%", &w.subject).replace("%N%", &n(w.value, 0)),
             "DC_BATTERY_LEDGER" => tr(l, &w.text, &format!("La cascada de pérdidas muestra la producción FV como si toda pasara por los inversores; {} kWh cargaron la batería en CC antes de la conversión (ver balance energético).", n(w.value, 0)),
                 &format!("Der Verlustbaum zeigt die PV-Erzeugung, als würde sie vollständig gewandelt; {} kWh luden die DC-gekoppelte Batterie vor der Wandlung (siehe Energiebilanz).", n(w.value, 0)),
                 &format!("A cascata de perdas mostra a produção FV como se toda passasse pelos inversores; {} kWh carregaram a bateria em CC antes da conversão (ver balanço energético).", n(w.value, 0))),
+            "DIFFUSE_MODEL_SKIPPED" => tr(l, &w.text, "El archivo meteorológico contiene irradiancia directa y difusa propia; no se aplicó el modelo de separación de GHI seleccionado.",
+                "Die Wetterdatei enthält eigene Direkt- und Diffusstrahlung; das gewählte GHI-Aufteilungsmodell wurde nicht angewendet.",
+                "O arquivo meteorológico traz irradiância direta e difusa própria; o modelo de separação de GHI selecionado não foi aplicado."),
+            "DIFFUSE_MODEL_RH_ASSUMED" => tr(l, &w.text, "El modelo de Reindl con temperatura necesita la humedad relativa, que el clima horario no incluye; se supone 60 %.",
+                "Das Reindl-Modell mit Temperatur benötigt die relative Luftfeuchte, die stündliche Wetterdaten nicht enthalten; angenommen werden 60 %.",
+                "O modelo de Reindl com temperatura precisa da umidade relativa, que o clima horário não traz; assume-se 60 %."),
+            "IAM_MODEL_ARCHIVED" => tr(l, &w.text, "Los factores de reflexión guardados de Visual3D tienen prioridad sobre el modelo de ángulo de incidencia seleccionado en este campo.",
+                "Die gespeicherten Reflexionsfaktoren aus Visual3D haben für dieses Feld Vorrang vor dem gewählten Einfallswinkelmodell.",
+                "Os fatores de reflexão salvos do Visual3D têm prioridade sobre o modelo de ângulo de incidência selecionado neste campo."),
+            "TEMPERATURE_MODEL_ARCHIVED" => tr(l, &w.text, "El modelo de temperatura de módulo guardado tiene prioridad sobre el modelo de temperatura de celda seleccionado en este campo.",
+                "Das gespeicherte Modultemperaturmodell hat für dieses Feld Vorrang vor dem gewählten Zelltemperaturmodell.",
+                "O modelo de temperatura do módulo salvo tem prioridade sobre o modelo de temperatura da célula selecionado neste campo."),
             _ => w.text.clone(),
         }).collect(),
         disclaimer: s["disclaimer"].into(),

@@ -15,17 +15,22 @@ use solarcraft_weather::{QcReport, Weather};
 use std::path::Path;
 
 pub mod api;
+pub mod bom_ops;
 pub mod catalog_ops;
 pub mod climate_ops;
 pub mod curves;
+pub mod equipment_import;
+pub mod library_exchange;
 mod load_import;
 pub mod photo;
 pub mod pictures;
 pub mod plant_ops;
 pub mod planning;
+pub mod projects_ops;
 pub mod pvsol_import;
 pub mod results_export;
 pub mod scene_ops;
+pub mod sizing_ops;
 pub mod ui_strings;
 pub mod userlib;
 pub mod workbook_import;
@@ -47,8 +52,10 @@ pub(crate) fn save(s: &mut Store, p: &Project, op: &str) -> Result<()> { s.save(
 pub fn create_project(path: &Path, name: &str, lat: f64, lon: f64, target_kwp: Option<f64>) -> Result<Project> {
     let id = format!("prj-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let mut p = Project::new(&id, name, lat, lon);
+    projects_ops::apply_defaults(&mut p, &projects_ops::user_defaults());
     if let Some(k) = target_kwp { p.set_by_pointer("/arrays/0/target_kwp", Value::from(k)).map_err(|m| e("INVALID_VALUE", m))?; }
     Store::create(path, &p).map_err(|x| e("PROJECT_CREATE", x))?;
+    projects_ops::record_recent(path, name);
     Ok(p)
 }
 
@@ -158,7 +165,7 @@ pub fn add_module(path: &Path, m: ModuleInput) -> Result<ModuleSpec> {
         alpha_sc: m.alpha_sc, beta_voc: m.beta_voc, gamma_pmp: m.gamma_pmp, model_params: None,
         max_system_voltage_v: None, bypass_diodes: None, bypass_diode_voltage_v: None, half_cell: false, bifaciality: None, low_light: None,
         thickness_m: None, weight_kg: None, unverified: Default::default(), datasheet_ref: String::new(),
-        catalog_ref: None, voc_initial_increase: None, requires_transformer_inverter: false, nameplate_w: None, description: String::new(),
+        catalog_ref: None, voc_initial_increase: None, requires_transformer_inverter: false, nameplate_w: None, description: String::new(), max_series_fuse_a: None, iam: None,
     };
     spec.fit().map_err(|x| e("MODULE_FIT", x))?;
     p.library.modules.retain(|x| x.id != spec.id);
@@ -171,6 +178,17 @@ pub fn add_module(path: &Path, m: ModuleInput) -> Result<ModuleSpec> {
 pub fn undo(path: &Path) -> Result<Option<Project>> {
     let mut s = Store::open(path).map_err(|x| e("PROJECT_OPEN", x))?;
     s.undo().map_err(|x| e("PROJECT_SAVE", x))
+}
+
+/// Re-apply the most recently undone change. Any new edit since the undo clears what can be redone.
+pub fn redo(path: &Path) -> Result<Option<Project>> {
+    let mut s = Store::open(path).map_err(|x| e("PROJECT_OPEN", x))?;
+    s.redo().map_err(|x| e("PROJECT_SAVE", x))
+}
+
+/// How many undone changes can be redone.
+pub fn redo_depth(path: &Path) -> Result<usize> {
+    Store::open(path).map_err(|x| e("PROJECT_OPEN", x))?.redo_depth().map_err(|x| e("PROJECT_LOAD", x))
 }
 
 pub fn history(path: &Path, limit: usize) -> Result<Vec<(i64, String, i64)>> {

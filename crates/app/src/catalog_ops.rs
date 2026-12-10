@@ -82,3 +82,150 @@ pub fn coverage(tsv: &Path, catalog: Option<&Path>, out: Option<&Path>) -> Resul
     let open: Vec<Value> = rows.iter().filter(|r| !r.open.is_empty() && r.source.starts_with("Online")).map(|r| json!({"dataset": r.dataset, "path": r.path, "role": r.role, "open": r.open})).collect();
     Ok(json!({"entries": rows.len(), "by_source_and_role": by, "open_items": open.len(), "open": open, "written": out.map(|o| o.display().to_string())}))
 }
+
+// ---------------------------------------------------------------- equipment updates (CAT-006)
+
+/// Leaf-level differences between two equipment records (objects recurse; arrays and scalars are
+/// compared whole). `id` and `catalog_ref` are bookkeeping, not data, and are skipped. Fields
+/// computed from the others (the fitted model parameters) are marked `derived`.
+pub fn record_diff(old: &Value, new: &Value) -> Vec<Value> {
+    fn walk(path: &str, a: &Value, b: &Value, out: &mut Vec<Value>) {
+        if let (Value::Object(x), Value::Object(y)) = (a, b) {
+            let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys {
+                if path.is_empty() && (k == "id" || k == "catalog_ref") { continue; }
+                walk(&if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), out);
+            }
+        } else if a != b {
+            out.push(json!({"path": path, "old": a, "new": b, "derived": path.starts_with("model_params")}));
+        }
+    }
+    let mut out = vec![];
+    walk("", old, new, &mut out);
+    out
+}
+
+fn library_records(p: &solarcraft_model::Project) -> Vec<(&'static str, Value)> {
+    let l = serde_json::to_value(&p.library).unwrap_or_default();
+    [("module", "modules"), ("inverter", "inverters"), ("battery", "batteries"), ("battery_inverter", "battery_inverters"), ("generator", "generators")].into_iter()
+        .flat_map(|(kind, key)| l[key].as_array().cloned().unwrap_or_default().into_iter().map(move |r| (kind, r))).collect()
+}
+
+/// JSON pointers of every non-library place that names the record `id`.
+fn used_by(p: &solarcraft_model::Project, id: &str) -> Vec<String> {
+    fn walk(path: &str, v: &Value, id: &str, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if s == id => out.push(path.to_string()),
+            Value::Array(a) => for (i, x) in a.iter().enumerate() { walk(&format!("{path}/{i}"), x, id, out); },
+            Value::Object(m) => for (k, x) in m { walk(&format!("{path}/{k}"), x, id, out); },
+            _ => {}
+        }
+    }
+    let mut doc = serde_json::to_value(p).unwrap_or_default();
+    if let Some(o) = doc.as_object_mut() { o.remove("library"); o.remove("variants"); }
+    let mut out = vec![];
+    walk("", &doc, id, &mut out);
+    out
+}
+
+/// The project id a catalog revision gets: `cat-<id>-v<version>` (as pinning names it).
+fn scoped_id(catalog_id: &str, version: i64) -> String { format!("cat-{catalog_id}-v{version}") }
+
+/// The id the updated record takes: records named after their revision move to the new revision's
+/// name (references follow); any other id is kept.
+fn updated_id(old_id: &str, cref: &solarcraft_model::plant::CatalogRef, new_version: i64) -> String {
+    if old_id == scoped_id(&cref.id, cref.version) { scoped_id(&cref.id, new_version) } else { old_id.to_string() }
+}
+
+struct Candidate { kind: &'static str, old: Value, cref: solarcraft_model::plant::CatalogRef, latest: i64, new: Value, local_changes: Vec<Value> }
+
+/// Differences between a record and the revision it was pinned from, without catalog provenance text.
+fn local_edits(pinned: &Value, current: &Value) -> Vec<Value> {
+    record_diff(pinned, current).into_iter().filter(|c| !(c["path"] == "datasheet_ref" && c["new"].as_str().is_some_and(|t| t.starts_with("catalog:")))).collect()
+}
+
+fn build_revision(catalog: &Path, kind: &'static str, cref: &solarcraft_model::plant::CatalogRef, version: i64, id: &str) -> Result<Value> {
+    let (mut rec, new_ref, _) = cat::resolve(catalog, &cref.family, &cref.id, Some(version)).map_err(ce)?;
+    rec["catalog_ref"] = serde_json::to_value(&new_ref).unwrap_or_default();
+    rec["id"] = json!(id);
+    crate::plant_ops::canonical_equipment(kind, &rec)
+}
+
+fn candidate(catalog: &Path, kind: &'static str, old: Value) -> Result<Option<Candidate>> {
+    let Some(cref) = old.get("catalog_ref").filter(|c| !c.is_null()).and_then(|c| serde_json::from_value::<solarcraft_model::plant::CatalogRef>(c.clone()).ok()) else { return Ok(None) };
+    let latest = cat::details(catalog, &cref.family, &cref.id, None).map_err(ce)?["version"].as_i64().unwrap_or(0);
+    if latest <= cref.version { return Ok(None); }
+    let old_id = old["id"].as_str().unwrap_or("").to_string();
+    let new = build_revision(catalog, kind, &cref, latest, &updated_id(&old_id, &cref, latest))?;
+    // Edits made in the project since pinning: the project's record against the revision it was pinned from.
+    let local_changes = match build_revision(catalog, kind, &cref, cref.version, &old_id) { Ok(pinned) => local_edits(&pinned, &old), Err(_) => vec![] };
+    Ok(Some(Candidate { kind, old, cref, latest, new, local_changes }))
+}
+
+/// Records pinned from the catalog whose catalog entry has a newer revision, with the field-by-field
+/// difference to that revision. Nothing is changed.
+pub fn equipment_updates(catalog: &Path, project: &Path) -> Result<Value> {
+    let (_, p) = open(project)?;
+    let (mut updates, mut current, mut errors) = (vec![], 0usize, vec![]);
+    for (kind, rec) in library_records(&p) {
+        if rec.get("catalog_ref").is_none_or(Value::is_null) { continue; }
+        let (id, label) = (rec["id"].as_str().unwrap_or("").to_string(), format!("{} {}", rec["manufacturer"].as_str().unwrap_or(""), rec["model"].as_str().unwrap_or("")));
+        match candidate(catalog, kind, rec) {
+            Ok(None) => current += 1,
+            Ok(Some(c)) => {
+                let changes = record_diff(&c.old, &c.new);
+                updates.push(json!({"kind": c.kind, "id": id, "new_id": c.new["id"], "name": label.trim(), "family": c.cref.family, "catalog_id": c.cref.id, "pinned_version": c.cref.version, "latest_version": c.latest,
+                    "changes": changes, "changed_fields": changes.len(), "locally_modified": !c.local_changes.is_empty(), "local_changes": c.local_changes, "used_by": used_by(&p, &id)}));
+            }
+            Err(x) => errors.push(json!({"kind": kind, "id": id, "code": x.code, "message": x.message})),
+        }
+    }
+    Ok(json!({"updates": updates, "up_to_date": current, "errors": errors}))
+}
+
+fn remove_record(p: &mut solarcraft_model::Project, kind: &str, id: &str) {
+    let l = &mut p.library;
+    match kind {
+        "module" => l.modules.retain(|x| x.id != id),
+        "inverter" => l.inverters.retain(|x| x.id != id),
+        "battery" => l.batteries.retain(|x| x.id != id),
+        "battery_inverter" => l.battery_inverters.retain(|x| x.id != id),
+        "generator" => l.generators.retain(|x| x.id != id),
+        _ => {}
+    }
+}
+
+/// Replace a pinned record with the newest catalog revision (or `to_version`). A record named after its
+/// revision (`cat-<id>-v<n>`) becomes the new revision's record and every reference (arrays, stringing,
+/// storage, scene) follows; other ids are kept. Refuses when the record was edited in the project unless
+/// `force`. One undoable step named `equipment update …`; stored results no longer match the design afterwards.
+pub fn apply_equipment_update(catalog: &Path, project: &Path, kind: &str, id: &str, to_version: Option<i64>, force: bool) -> Result<Value> {
+    let kind: &'static str = crate::plant_ops::KINDS.iter().find(|k| **k == kind).copied().ok_or_else(|| e("INVALID_ARGUMENT", format!("unknown equipment kind '{kind}'")))?;
+    let (mut s, mut p) = open(project)?;
+    let old = library_records(&p).into_iter().find(|(k, r)| *k == kind && r["id"].as_str() == Some(id)).map(|x| x.1)
+        .ok_or_else(|| e("NOT_FOUND", format!("{kind} '{id}' is not in the project library")))?;
+    let cref: solarcraft_model::plant::CatalogRef = old.get("catalog_ref").filter(|c| !c.is_null()).and_then(|c| serde_json::from_value(c.clone()).ok())
+        .ok_or_else(|| e("NOT_FROM_CATALOG", format!("{kind} '{id}' was not pinned from a catalog")))?;
+    let latest = cat::details(catalog, &cref.family, &cref.id, None).map_err(ce)?["version"].as_i64().unwrap_or(0);
+    let target = to_version.unwrap_or(latest);
+    if target == cref.version { return Err(e("UP_TO_DATE", format!("{kind} '{id}' already uses catalog revision {target}"))); }
+    let new_id = updated_id(id, &cref, target);
+    let new = build_revision(catalog, kind, &cref, target, &new_id)?;
+    let local = build_revision(catalog, kind, &cref, cref.version, id).map(|pinned| local_edits(&pinned, &old)).unwrap_or_default();
+    if !local.is_empty() && !force {
+        return Err(e("LOCAL_EDITS", format!("{kind} '{id}' was edited in this project ({}); pass force=true to replace those edits", local.iter().filter_map(|c| c["path"].as_str()).collect::<Vec<_>>().join(", "))));
+    }
+    let changes = record_diff(&old, &new);
+    let references = if new_id != id { used_by(&p, id) } else { vec![] };
+    crate::plant_ops::insert(&mut p, kind, new.clone())?;
+    if new_id != id {
+        remove_record(&mut p, kind, id);
+        let mut doc = serde_json::to_value(&p).map_err(|x| e("PROJECT_SAVE", x))?;
+        for ptr in &references { if let Some(t) = doc.pointer_mut(ptr) { *t = json!(new_id); } }
+        p = serde_json::from_value(doc).map_err(|x| e("PROJECT_SAVE", format!("updating references: {x}")))?;
+    }
+    solarcraft_model::derive::derive(&mut p);
+    let op = format!("equipment update {kind} {id} v{} -> v{} ({} fields)", cref.version, target, changes.len());
+    save(&mut s, &p, &op)?;
+    Ok(json!({"kind": kind, "id": id, "new_id": new_id, "from_version": cref.version, "to_version": target, "changes": changes, "repointed": references, "replaced_local_edits": local, "history": op, "results_invalidated": true}))
+}

@@ -24,6 +24,11 @@ pub mod fault_network;
 pub mod local_cable;
 pub mod demand;
 pub mod report;
+pub mod phases;
+pub mod devices;
+pub mod bom;
+pub mod simmodels;
+pub use simmodels::{CellTemperatureModel, DiffuseModel, IamModel};
 
 use serde::{Deserialize, Serialize};
 
@@ -287,6 +292,21 @@ pub struct SimulationSettings {
     /// Faiman U0 (W/m²K) and U1 (W·s/m³K).
     pub faiman_u0: Field<f64>,
     pub faiman_u1: Field<f64>,
+    /// GHI decomposition for weather whose DNI/DHI were derived from global irradiance (SIM-002).
+    #[serde(default, skip_serializing_if = "DiffuseModel::is_default")]
+    pub diffuse_model: DiffuseModel,
+    /// Apply `diffuse_model` to every weather source, replacing measured DNI/DHI too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diffuse_model_all_sources: bool,
+    /// Project incidence angle modifier; a module's own `iam` wins when set (SIM-005).
+    #[serde(default, skip_serializing_if = "IamModel::is_default")]
+    pub iam: IamModel,
+    /// Steady-state cell temperature model (SIM-006).
+    #[serde(default, skip_serializing_if = "CellTemperatureModel::is_default")]
+    pub cell_temperature: CellTemperatureModel,
+    /// Thermal-mass time constant in minutes; the cell temperature lags the steady state (SIM-006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_time_constant_min: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,6 +341,9 @@ pub struct Project {
     pub electrical: plant::Electrical,
     #[serde(default)]
     pub grid: plant::Grid,
+    /// AC phase assignment of inverters and the unbalance limit (ELEC-014).
+    #[serde(default, skip_serializing_if = "phases::AcPhases::is_default")]
+    pub ac_phases: phases::AcPhases,
     #[serde(default)]
     pub loads: plant::Loads,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -405,12 +428,12 @@ impl Project {
                 soiling_pct: Field::default(2.0), module_quality_pct: Field::default(0.0), lid_pct: Field::default(1.0),
                 mismatch_pct: Field::default(1.0), dc_wiring_pct: Field::default(1.5), ac_wiring_pct: Field::default(0.5), availability_pct: Field::default(0.0),
             },
-            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84) },
+            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None },
             weather: None, weather_years: vec![], uncertainty: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
             additional_storage: vec![], consumer_loads: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
-            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(),
+            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(), ac_phases: Default::default(),
         };
         derive::derive(&mut p);
         p
@@ -486,10 +509,27 @@ impl Project {
                     site.entry(pointer.rsplit('/').next().unwrap_or_default().to_string()).or_insert(serde_json::Value::Null);
                 }
             }
-            "/uncertainty" => {
+            "/uncertainty" | "/ac_phases" => {
                 if let Some(root) = doc.as_object_mut() { root.entry(pointer[1..].to_string()).or_insert(serde_json::Value::Null); }
             }
-            _ => {}
+            // Simulation model selections are omitted from the JSON while at their defaults.
+            "/simulation/diffuse_model" | "/simulation/diffuse_model_all_sources" | "/simulation/iam" | "/simulation/cell_temperature" | "/simulation/thermal_time_constant_min" => {
+                let key = pointer.rsplit('/').next().unwrap_or_default();
+                let default = match key {
+                    "diffuse_model" => serde_json::to_value(DiffuseModel::default()),
+                    "iam" => serde_json::to_value(IamModel::default()),
+                    "cell_temperature" => serde_json::to_value(CellTemperatureModel::default()),
+                    "diffuse_model_all_sources" => Ok(serde_json::json!(false)),
+                    _ => Ok(serde_json::Value::Null),
+                }.unwrap_or_default();
+                if let Some(sim) = doc.get_mut("simulation").and_then(serde_json::Value::as_object_mut) { sim.entry(key.to_string()).or_insert(default); }
+            }
+            _ => {
+                if let ["", "library", "modules", index, "iam"] = parts.as_slice() {
+                    let module = index.parse::<usize>().ok().and_then(|i| doc.pointer_mut("/library/modules").and_then(serde_json::Value::as_array_mut).and_then(|m| m.get_mut(i)));
+                    if let Some(module) = module.and_then(serde_json::Value::as_object_mut) { module.entry("iam").or_insert(serde_json::Value::Null); }
+                }
+            }
         }
         // Optional economics sections are omitted while empty; make them addressable.
         for (parent, key, empty) in [("/economics", "tax", serde_json::to_value(economics::Taxes::default()).unwrap_or_default()),

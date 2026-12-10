@@ -68,6 +68,12 @@ pub struct ModuleSpec {
     pub unverified: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub datasheet_ref: String,
+    /// Maximum series (reverse-current) overcurrent protection rating, A, when the datasheet gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_series_fuse_a: Option<f64>,
+    /// Incidence angle modifier of this module; wins over the project setting when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iam: Option<crate::IamModel>,
 }
 
 /// A datasheet operating point at reduced irradiance (cell temperature 25 °C).
@@ -195,11 +201,27 @@ pub struct InverterSpec {
     pub dc_connectors: Option<u32>,
     #[serde(default)]
     pub v_ac: Option<f64>,
+    /// Module-level conversion: modules served by one unit (1, 2 or 4). Every unit has its own
+    /// MPP tracker, so string mismatch and string voltage windows do not apply; the per-unit
+    /// input limits, DC/AC limits and efficiency curve do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules_per_unit: Option<u32>,
+    /// Residual-current device type the installation needs upstream of this inverter. `TypeA`
+    /// (default) states that the inverter excludes DC fault currents on the AC side.
+    #[serde(default, skip_serializing_if = "RcdType::is_default")]
+    pub rcd_type: RcdType,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub unverified: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub datasheet_ref: String,
 }
+
+/// Residual-current device type (IEC 60755 classification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RcdType { #[default] TypeA, TypeB }
+
+impl RcdType { pub fn is_default(&self) -> bool { *self == RcdType::TypeA } }
 
 /// Limits of one MPP tracker input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -424,6 +446,23 @@ impl InverterSpec {
         self.inputs.get(i).cloned().unwrap_or(MpptInput { v_min: self.mppt_v_min, v_max: self.mppt_v_max, i_max: self.i_max_per_mppt, i_sc_max: None, p_max_w: None })
     }
 
+    /// Module-level units: 1, 2 or 4 modules per unit.
+    pub fn module_level(&self) -> Option<u32> { self.modules_per_unit.filter(|m| matches!(m, 1 | 2 | 4)) }
+
+    /// `n` identical units operated as one aggregate: AC and DC ratings, night and standby
+    /// consumption scale with the count; the efficiency curve (load fractions) does not change.
+    /// The per-unit start threshold is not scaled: it is applied to each unit before aggregation.
+    pub fn scaled(&self, n: f64) -> Self {
+        let mut s = self.clone();
+        s.pac_max_w *= n;
+        s.night_w *= n;
+        s.pdc_max_w = s.pdc_max_w.map(|v| v * n);
+        s.pdc_nominal_w = Some(self.pdc_nominal_w.unwrap_or_else(|| self.pdc0_w()) * n);
+        s.standby_w = s.standby_w.map(|v| v * n);
+        s.start_power_w = None;
+        s
+    }
+
     pub fn generic(pac_kw: f64) -> Self {
         let large = pac_kw > 30.0;
         let mppt = if pac_kw <= 6.0 { 2 } else if pac_kw <= 15.0 { 3 } else if pac_kw <= 30.0 { 4 } else { 6 };
@@ -446,7 +485,7 @@ impl InverterSpec {
             battery_port: None,
             inputs: vec![], pdc_nominal_w: None, v_dc_nominal: None, phases: None, standby_w: None, transformer: None, unverified: Default::default(),
             catalog_ref: None, start_power_w: None, eta_change_per_100v: None, mpp_matching: None, mppt_interconnection: None, i_dc_max: None, i_sc_dc_max: None, dc_connectors: None, v_ac: None,
-            datasheet_ref: String::new(),
+            modules_per_unit: None, rcd_type: RcdType::TypeA, datasheet_ref: String::new(),
         }
     }
 
@@ -556,7 +595,7 @@ impl Library {
             v_oc: 48.9, i_sc: 10.6, v_mp: 40.4, i_mp: 9.9, alpha_sc: 0.0053, beta_voc: -0.140, gamma_pmp: -0.36, model_params: None,
             max_system_voltage_v: Some(1000.0), bypass_diodes: Some(3), bypass_diode_voltage_v: None, half_cell: false, bifaciality: None, low_light: None,
             thickness_m: None, weight_kg: None, unverified: Default::default(), datasheet_ref: String::new(),
-            catalog_ref: None, voc_initial_increase: None, requires_transformer_inverter: false, nameplate_w: None, description: String::new(),
+            catalog_ref: None, voc_initial_increase: None, requires_transformer_inverter: false, nameplate_w: None, description: String::new(), max_series_fuse_a: None, iam: None,
         };
         m.fit().expect("generic module fits");
         Library { modules: vec![m], inverters: vec![], batteries: vec![], battery_inverters: vec![], generators: vec![] }

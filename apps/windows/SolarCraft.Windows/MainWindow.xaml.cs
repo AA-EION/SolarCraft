@@ -44,7 +44,7 @@ public sealed partial class MainWindow : Window
     private void ApplyStrings()
     {
         Title = T("app_title");
-        NewButton.Label = T("new_project"); OpenButton.Label = T("open_project"); UndoButton.Label = T("undo");
+        NewButton.Label = T("new_project"); OpenButton.Label = T("open_project"); UndoButton.Label = T("undo"); RedoButton.Label = T("redo"); RecentButton.Label = T("open_recent"); RefreshRecent();
         SimulateButton.Label = T("simulate"); CancelButton.Label = T("cancel");
         RunResultsButton.Content = T("simulate"); ResultsClimateButton.Content = T("workflow_site");
         NavSetup.Content = T("workflow_setup"); NavSystem.Content = T("workflow_system"); NavOutput.Content = T("workflow_output");
@@ -67,6 +67,13 @@ public sealed partial class MainWindow : Window
         MountingBox.ItemsSource = new[] { T("open_rack"), T("roof_mounted"), T("integrated") };
         PvModelBox.Header = T("pv_model");
         PvModelBox.ItemsSource = new[] { T("single_diode"), T("two_diode"), T("two_diode_pvsol"), T("pvsol_empirical") };
+        DiffuseModelBox.Header = T("diffuse_model");
+        DiffuseModelBox.ItemsSource = new[] { T("diffuse_weather"), T("diffuse_erbs"), T("diffuse_orgill_hollands"), T("diffuse_reindl"), T("diffuse_reindl_full"), T("diffuse_boland"), T("diffuse_brl"), T("diffuse_disc") };
+        IamBox.Header = T("iam_model");
+        IamBox.ItemsSource = new[] { T("iam_physical"), T("iam_ashrae"), T("iam_martin_ruiz"), T("iam_table") };
+        CellTempBox.Header = T("cell_temp_model");
+        CellTempBox.ItemsSource = new[] { T("temp_faiman"), T("temp_noct"), T("temp_pvsyst"), T("temp_sandia") };
+        ThermalTauBox.Header = T("thermal_time_constant");
         MpsBox.Header = T("modules_per_string"); StringsBox.Header = T("strings"); IssuesHeader.Text = T("issues");
         NoResults.Text = T("no_results"); MonthlyHeader.Text = T("monthly_energy"); LossesHeader.Text = T("losses");
         RoofShapeBox.Header = T("roof_shape");
@@ -148,7 +155,7 @@ public sealed partial class MainWindow : Window
         _roofArray = 0;
         _previewSections = null;
         _reportExclusions.Clear();
-        Nav.IsEnabled = true; UndoButton.IsEnabled = true; SimulateButton.IsEnabled = true;
+        Nav.IsEnabled = true; UndoButton.IsEnabled = true; RedoButton.IsEnabled = true; SimulateButton.IsEnabled = true; RefreshRecent();
         WelcomePage.Visibility = Visibility.Collapsed;
         Nav.Visibility = Visibility.Visible;
         Reload();
@@ -205,6 +212,10 @@ public sealed partial class MainWindow : Window
         BuildTrackingEditor(a);
         MountingBox.SelectedIndex = Api.Str(p["simulation"]!["mounting"]) switch { "open_rack" => 0, "integrated" => 2, _ => 1 };
         PvModelBox.SelectedIndex = p["simulation"]!["pv_model"]?.GetValue<string>() switch { "two_diode" => 1, "two_diode_pvsol" => 2, "pvsol_empirical" => 3, _ => 0 };
+        DiffuseModelBox.SelectedIndex = Math.Max(0, Array.IndexOf(DiffuseModelKeys, p["simulation"]!["diffuse_model"]?.GetValue<string>() ?? "weather"));
+        IamBox.SelectedIndex = p["simulation"]!["iam"]?["type"]?.GetValue<string>() switch { "ashrae" => 1, "martin_ruiz" => 2, "table" => 3, _ => 0 };
+        CellTempBox.SelectedIndex = p["simulation"]!["cell_temperature"]?["type"]?.GetValue<string>() switch { "noct" => 1, "pvsyst" => 2, "sandia" => 3, _ => 0 };
+        ThermalTauBox.Value = p["simulation"]!["thermal_time_constant_min"]?.GetValue<double>() ?? 0;
         MpsBox.Value = Api.Num(a["modules_per_string"]); StringsBox.Value = Api.Num(a["strings"]);
         MpsBox.IsEnabled = detailed; StringsBox.IsEnabled = detailed;
         foreach (var (box, key) in new[] { (KwpBox, "target_kwp"), (TiltBox, "tilt"), (AzimuthBox, "azimuth"), (MpsBox, "modules_per_string"), (StringsBox, "strings") })
@@ -538,12 +549,52 @@ public sealed partial class MainWindow : Window
     {
         if (PvModelBox.SelectedIndex >= 0) Set("/simulation/pv_model", PvModelBox.SelectedIndex switch { 1 => "two_diode", 2 => "two_diode_pvsol", 3 => "pvsol_empirical", _ => "single_diode" });
     }
+    private static readonly string[] DiffuseModelKeys = { "weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc" };
+    private void OnDiffuseModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (DiffuseModelBox.SelectedIndex >= 0) Set("/simulation/diffuse_model", DiffuseModelKeys[DiffuseModelBox.SelectedIndex]);
+    }
+    private void OnIamChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // Index 3 is the table model, which is entered in the project file; selecting it here changes nothing.
+        if (IamBox.SelectedIndex is >= 0 and <= 2) Set("/simulation/iam", new { type = new[] { "physical", "ashrae", "martin_ruiz" }[IamBox.SelectedIndex] });
+    }
+    private void OnCellTempChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (CellTempBox.SelectedIndex >= 0) Set("/simulation/cell_temperature", new { type = new[] { "faiman", "noct", "pvsyst", "sandia" }[CellTempBox.SelectedIndex] });
+    }
+    private void OnThermalTauChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (double.IsNaN(args.NewValue) || args.NewValue == args.OldValue) return;
+        Set("/simulation/thermal_time_constant_min", args.NewValue > 0 ? (object)args.NewValue : null);
+    }
     private void OnMode(object sender, SelectionChangedEventArgs e)
     {
         if (_loading || _file is null || ModeRadios.SelectedIndex < 0) return;
         if (Try(() => Api.Invoke("set_mode", new { file = _file, mode = ModeRadios.SelectedIndex == 1 ? "detailed" : "easy" }))) Reload();
     }
     private void OnUndo(object sender, RoutedEventArgs e) { if (_file is not null && Try(() => Api.Invoke("undo", new { file = _file }))) Reload(); }
+    private void OnRedo(object sender, RoutedEventArgs e) { if (_file is not null && Try(() => Api.Invoke("redo", new { file = _file }))) Reload(); }
+
+    // Recent projects (kept per user by the core); the example projects and templates are listed by the same API.
+    private void RefreshRecent()
+    {
+        var flyout = new MenuFlyout();
+        try
+        {
+            var list = Api.Invoke("recent_projects", new { limit = 10 })?["projects"]?.AsArray();
+            if (list is null || list.Count == 0) flyout.Items.Add(new MenuFlyoutItem { Text = T("no_recent_projects"), IsEnabled = false });
+            else foreach (var x in list)
+            {
+                var path = x?["path"]?.GetValue<string>() ?? "";
+                var item = new MenuFlyoutItem { Text = x?["name"]?.GetValue<string>() ?? path, IsEnabled = x?["exists"]?.GetValue<bool>() ?? true };
+                item.Click += (_, _) => Open(path);
+                flyout.Items.Add(item);
+            }
+        }
+        catch (Exception) { /* the list is a convenience; ignore failures */ }
+        RecentButton.Flyout = flyout;
+    }
 
     // ---- Weather ----
     private async void OnFetch(object sender, RoutedEventArgs e)
@@ -577,7 +628,7 @@ public sealed partial class MainWindow : Window
         if (_cts is not null || _file is null) return false;
         using var cancellation = new CancellationTokenSource();
         _cts = cancellation;
-        Nav.IsEnabled = NewButton.IsEnabled = OpenButton.IsEnabled = UndoButton.IsEnabled = false;
+        Nav.IsEnabled = NewButton.IsEnabled = OpenButton.IsEnabled = UndoButton.IsEnabled = RedoButton.IsEnabled = false;
         Progress.Value = 0; Progress.Visibility = Visibility.Visible; CancelButton.Visibility = Visibility.Visible; SimulateButton.IsEnabled = false;
         var progress = new Progress<double>(f => Progress.Value = f);
         var ok = true;
@@ -589,7 +640,7 @@ public sealed partial class MainWindow : Window
             _cts = null;
             Progress.Visibility = Visibility.Collapsed;
             CancelButton.Visibility = Visibility.Collapsed;
-            Nav.IsEnabled = NewButton.IsEnabled = OpenButton.IsEnabled = UndoButton.IsEnabled = SimulateButton.IsEnabled = true;
+            Nav.IsEnabled = NewButton.IsEnabled = OpenButton.IsEnabled = UndoButton.IsEnabled = RedoButton.IsEnabled = SimulateButton.IsEnabled = true;
         }
         Reload();
         return ok;

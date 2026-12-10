@@ -265,7 +265,7 @@ fn prepare(project: &Project, root: Node<'_, '_>, node: Node<'_, '_>, db: &Value
         model: BatteryModel::Detailed, soc_min_pct: soc_min, soc_max_pct: 100.0, initial_soc_pct: 100.0,
         backup_reserve_pct: 0.0, grid_services_pct: 0.0,
         charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
-        grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None, timed_charge, timed_discharge,
+        grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None, timed_charge, timed_discharge, strategy: Default::default(),
     };
     Ok(PreparedBank { spec, storage, hybrid_port })
 }

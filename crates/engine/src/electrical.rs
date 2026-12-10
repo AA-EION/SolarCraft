@@ -32,6 +32,22 @@ pub struct TrackerPoint {
     pub window_limited: bool,
 }
 
+impl TrackerPoint {
+    /// Add `count` identical, independent trackers (module-level conversion). The voltage is
+    /// power-weighted and normalised by [`TrackerPoint::finish_independent`].
+    pub(crate) fn add_independent(&mut self, other: &TrackerPoint, count: f64) {
+        self.p_independent += count * other.p_independent;
+        self.p_combined += count * other.p_combined;
+        self.p_operating += count * other.p_operating;
+        self.v_operating += count * other.p_operating * other.v_operating;
+        self.window_limited |= other.window_limited;
+    }
+
+    pub(crate) fn finish_independent(&mut self) {
+        self.v_operating = if self.p_operating > 0.0 { self.v_operating / self.p_operating } else { 0.0 };
+    }
+}
+
 fn current(groups: &[StringState], v: f64) -> f64 {
     groups.iter().map(|g| {
         let vm = v / g.modules;

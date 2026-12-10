@@ -64,7 +64,7 @@ public sealed partial class MainWindow
         var adder = BuildSceneAdder();
         p.Children.Add(Row(new StackPanel { Children = { H(T("selection")), _sceneInspector } }, new StackPanel { Children = { H(T("add_building")), adder } }));
         p.Children.Add(H(T("fidelity")));
-        var fmt = Combo("", new List<(string, string)> { ("ifc", "IFC"), ("glb", "GLB"), ("obj", "OBJ"), ("dxf", "DXF"), ("igz", "IGZ (IngeTrazo)"), ("gltf", "glTF"), ("json", "JSON") }, "ifc");
+        var fmt = Combo("", new List<(string, string)> { ("ifc", "IFC"), ("glb", "GLB"), ("obj", "OBJ"), ("dxf", "DXF"), ("igz", "IGZ (IngeTrazo)"), ("gltf", "glTF"), ("dae", "COLLADA (DAE)"), ("json", "JSON") }, "ifc");
         _sceneReport = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 12, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         p.Children.Add(Row(Btn(T("import_model"), ImportModel), fmt, Btn(T("export_model"), () => ExportModel(Sel(fmt)))));
         p.Children.Add(_sceneReport);
@@ -417,7 +417,7 @@ public sealed partial class MainWindow
     private async void ImportModel()
     {
         var picker = new FileOpenPicker();
-        foreach (var e in new[] { ".glb", ".gltf", ".obj", ".dxf", ".ifc", ".igz", ".json" }) picker.FileTypeFilter.Add(e);
+        foreach (var e in new[] { ".glb", ".gltf", ".obj", ".dxf", ".ifc", ".igz", ".gml", ".json" }) picker.FileTypeFilter.Add(e);
         InitPicker(picker);
         var f = await picker.PickSingleFileAsync();
         if (f is null) return;

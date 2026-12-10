@@ -162,7 +162,7 @@ struct ScenePage: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Button(m.t("import_model")) { importModel() }
-                        Picker("", selection: $exportFormat) { ForEach(["ifc", "glb", "obj", "dxf", "igz", "gltf", "json"], id: \.self) { Text($0.uppercased()).tag($0) } }.frame(width: 110)
+                        Picker("", selection: $exportFormat) { ForEach(["ifc", "glb", "obj", "dxf", "igz", "gltf", "dae", "json"], id: \.self) { Text($0.uppercased()).tag($0) } }.frame(width: 110)
                         Button(m.t("export_model")) { exportModel() }
                     }
                     if !report.isEmpty { Text(report).font(.caption.monospaced()).textSelection(.enabled) }
@@ -266,7 +266,7 @@ struct ScenePage: View {
 
     private func importModel() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["glb", "gltf", "obj", "dxf", "ifc", "igz", "json"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = ["glb", "gltf", "obj", "dxf", "ifc", "igz", "gml", "json"].compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if let r = call("scene_import", ["file": file, "source": url.path, "options": ["relink": true]]) { report = describe(r); m.reload(); refresh() }
     }

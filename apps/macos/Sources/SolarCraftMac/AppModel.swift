@@ -260,6 +260,37 @@ final class AppModel: ObservableObject {
 
     func setMode(_ mode: String) { run { _ = try Core.invokeRaw("set_mode", ["file": file, "mode": mode]) }; reload() }
     func undo() { run { _ = try Core.invokeRaw("undo", ["file": file]) }; reload() }
+    func redo() { run { _ = try Core.invokeRaw("redo", ["file": file]) }; reload() }
+
+    /// File menu helpers: recent projects, generated examples and project templates (all offline, per user).
+    func recentProjects() -> [JSONDict] { ((try? Core.invokeJSON("recent_projects", ["limit": 10]))?["projects"] as? [JSONDict]) ?? [] }
+    func clearRecent() { run { _ = try Core.invokeRaw("clear_recent_projects", [:]) } }
+    func openRecent(_ path: String) { url = URL(fileURLWithPath: path); reload() }
+    func exampleList() -> [JSONDict] { ((try? Core.invokeJSON("example_projects", [:]))?["examples"] as? [JSONDict]) ?? [] }
+    func openExample(_ id: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        run { _ = try Core.invokeRaw("example_projects", ["dir": dir.path, "ids": [id], "overwrite": true]) }
+        url = dir.appendingPathComponent("\(id).solarcraft")
+        reload()
+    }
+    func templateList() -> [JSONDict] { ((try? Core.invokeJSON("list_templates", [:]))?["templates"] as? [JSONDict]) ?? [] }
+    func newFromTemplate(_ id: String) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [Self.projectType]
+        panel.nameFieldStringValue = "Project.solarcraft"
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        try? FileManager.default.removeItem(at: u)
+        run { _ = try Core.invokeRaw("create_from_template", ["template": id, "file": u.path, "name": u.deletingPathExtension().lastPathComponent, "latitude": 4.711, "longitude": -74.072]) }
+        url = u
+        reload()
+    }
+    func saveAsTemplate() {
+        let name = url?.deletingPathExtension().lastPathComponent ?? "Template"
+        run { _ = try Core.invokeRaw("save_template", ["file": file, "name": name, "overwrite": true]) }
+        notice = t("template_saved")
+    }
 
     func fetchPVGIS() {
         let alert = NSAlert()

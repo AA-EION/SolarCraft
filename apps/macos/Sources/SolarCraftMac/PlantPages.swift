@@ -121,6 +121,14 @@ struct StorageLoadsPage: View {
     @State private var gsEnd = 21.0
     @State private var gsPower = 3.0
     @State private var gridCharge = false
+    @State private var strategyKind = "none"
+    @State private var delayedPct = 85.0
+    @State private var delayedKw = 0.0
+    @State private var delayedHour = 13.0
+    @State private var maintenanceKind = "full"
+    @State private var maintenanceDays = 14.0
+    @State private var maintenanceKw = 2.0
+    @State private var maintenanceGrid = false
     @State private var outages: [OutageEdit] = []
     @State private var generatorID = ""
     @State private var generatorEditor = false
@@ -188,6 +196,26 @@ struct StorageLoadsPage: View {
                                 Toggle(m.t("grid_charge_backup"), isOn: $gridCharge)
                             }
                             Text(m.t("allocation_note")).font(.caption).foregroundStyle(.secondary)
+                            Form {
+                                Picker(m.t("charge_strategy"), selection: $strategyKind) {
+                                    Text(m.t("strategy_none")).tag("none"); Text(m.t("strategy_delayed")).tag("delayed")
+                                    Text(m.t("strategy_maintenance")).tag("maintenance"); Text(m.t("strategy_optimized")).tag("optimized")
+                                }
+                                if strategyKind == "delayed" {
+                                    NumField(label: m.t("strategy_threshold_pct"), value: $delayedPct)
+                                    NumField(label: m.t("strategy_threshold_kw"), value: $delayedKw)
+                                    NumField(label: m.t("strategy_fallback_hour"), value: $delayedHour)
+                                }
+                                if strategyKind == "maintenance" {
+                                    Picker(m.t("maintenance_kind"), selection: $maintenanceKind) {
+                                        Text(m.t("maintenance_boost")).tag("boost"); Text(m.t("maintenance_full")).tag("full"); Text(m.t("maintenance_equalize")).tag("equalize")
+                                    }
+                                    NumField(label: m.t("maintenance_days"), value: $maintenanceDays)
+                                    NumField(label: "kW", value: $maintenanceKw)
+                                    Toggle(m.t("maintenance_grid"), isOn: $maintenanceGrid)
+                                }
+                                if strategyKind != "none" { Text(m.t("strategy_note")).font(.caption).foregroundStyle(.secondary) }
+                            }
                             Text(m.t("outages")).font(.headline)
                             ForEach($outages) { $o in
                                 HStack {
@@ -280,7 +308,7 @@ struct StorageLoadsPage: View {
         default: gs = ["kind": "none"]
         }
         let previous = m.section("storage")
-        let value: JSONDict = [
+        var value: JSONDict = [
             "timed_charge": previous["timed_charge"] ?? NSNull(), "timed_discharge": previous["timed_discharge"] ?? NSNull(),
             "battery_id": batteryId, "units": units, "coupling": c, "model": model, "soc_min_pct": socMin, "soc_max_pct": socMax, "initial_soc_pct": initSoc,
             "backup_reserve_pct": backup, "grid_services_pct": services, "charge_priority": ["backup", "self_consumption", "grid_services"],
@@ -288,6 +316,15 @@ struct StorageLoadsPage: View {
             "generator_id": generatorID.isEmpty ? NSNull() as Any : generatorID,
             "outages": outages.map { ["start_hour": max(0, Int($0.day) - 1) * 24 + Int($0.hour), "hours": Int($0.hours)] },
         ]
+        if !m.isIslanded {
+            switch strategyKind {
+            case "delayed": value["strategy"] = ["delayed_charge": ["threshold_kw": delayedKw, "threshold_pct_of_export_limit": delayedPct, "fallback_hour": Int(delayedHour)] as JSONDict]
+            case "maintenance": value["strategy"] = ["maintenance": ["kind": maintenanceKind, "interval_days": Int(maintenanceDays), "target_soc_pct": socMax, "power_kw": maintenanceKw,
+                                                                     "allow_grid": maintenanceGrid, "start_hour": 0, "hold_hours": maintenanceKind == "equalize" ? 2 : 0] as JSONDict]
+            case "optimized": value["strategy"] = ["optimized": ["horizon_hours": 48, "soc_levels": 33, "wear_cost_per_kwh": 0] as JSONDict]
+            default: break
+            }
+        }
         m.setSection("storage", value)
     }
 
@@ -313,6 +350,13 @@ struct StorageLoadsPage: View {
         let gs = s["grid_service"] as? JSONDict ?? [:]
         gsKind = str(gs, "kind").isEmpty ? "none" : str(gs, "kind")
         gsLimit = num(gs, "import_limit_kw", 2); gsStart = num(gs, "start_hour", 18); gsEnd = num(gs, "end_hour", 21); gsPower = num(gs, "power_kw", 3)
+        let strategy = s["strategy"] as? JSONDict ?? [:]
+        let delayed = strategy["delayed_charge"] as? JSONDict ?? [:]
+        let maintenance = strategy["maintenance"] as? JSONDict ?? [:]
+        strategyKind = strategy["optimized"] != nil ? "optimized" : (!maintenance.isEmpty ? "maintenance" : (!delayed.isEmpty ? "delayed" : "none"))
+        delayedPct = num(delayed, "threshold_pct_of_export_limit", 85); delayedKw = num(delayed, "threshold_kw", 0); delayedHour = num(delayed, "fallback_hour", 13)
+        maintenanceKind = str(maintenance, "kind").isEmpty ? "full" : str(maintenance, "kind")
+        maintenanceDays = num(maintenance, "interval_days", 14); maintenanceKw = num(maintenance, "power_kw", 2); maintenanceGrid = (maintenance["allow_grid"] as? Bool) ?? false
         outages = dicts(s["outages"]).map { o in OutageEdit(day: Double(int(o, "start_hour") / 24 + 1), hour: Double(int(o, "start_hour") % 24), hours: num(o, "hours", 1)) }
     }
 }
@@ -456,6 +500,8 @@ struct ElectricalPage: View {
     @State private var manual = false
     @State private var editor: String?
     @State private var query = ""
+    @State private var phases: [String: String] = [:]
+    @State private var phaseLimit = 4600.0
 
     private var inverters: [JSONDict] { dicts(m.section("library")["inverters"]) }
     private var arrays: [JSONDict] { dicts(m.raw["arrays"]) }
@@ -473,6 +519,9 @@ struct ElectricalPage: View {
                                 Picker("", selection: $u.inverterId) { ForEach(inverters.indices, id: \.self) { i in Text("\(str(inverters[i], "manufacturer")) \(str(inverters[i], "model"))").tag(str(inverters[i], "id")) } }
                                     .frame(width: 260).disabled(!manual)
                             }
+                            Picker(m.t("ac_phase"), selection: Binding(get: { phases[u.id] ?? "auto" }, set: { phases[u.id] = $0 })) {
+                                Text(m.t("phase_auto")).tag("auto"); Text("L1").tag("l1"); Text("L2").tag("l2"); Text("L3").tag("l3"); Text(m.t("phase_three")).tag("three_phase")
+                            }.frame(width: 320)
                             ForEach(0..<max(u.mppts.count, mpptCount(u.inverterId)), id: \.self) { mi in
                                 HStack(alignment: .top) {
                                     Text("MPPT \(mi + 1)").frame(width: 60, alignment: .leading).foregroundStyle(.secondary)
@@ -503,6 +552,7 @@ struct ElectricalPage: View {
                             Divider()
                         }
                     }
+                    HStack { Text(m.t("phase_limit")); TextField("", value: $phaseLimit, format: .number).frame(width: 100).multilineTextAlignment(.trailing) }
                     HStack {
                         Button(m.t("apply")) { apply() }.keyboardShortcut(.defaultAction)
                         if manual { Button("+ \(m.t("inverter"))") { units.append(UnitEdit(id: "inv-\(units.count + 1)", name: "Inverter \(units.count + 1)", inverterId: inverters.first.map { str($0, "id") } ?? "", mppts: [])) } }
@@ -543,6 +593,9 @@ struct ElectricalPage: View {
 
     private func load() {
         manual = (m.stringingDoc?["manual"] as? Bool) ?? false
+        let ac = m.section("ac_phases")
+        phases = (ac["assignments"] as? [String: String]) ?? [:]
+        phaseLimit = ac["unbalance_limit_va"] != nil ? num(ac, "unbalance_limit_va") : 4600
         units = dicts(m.stringingDoc?["inverters"]).compactMap { $0["unit"] as? JSONDict }.map { u in
             UnitEdit(id: str(u, "id"), name: str(u, "name"), inverterId: str(u, "inverter_id"),
                      mppts: (u["mppts"] as? [[JSONDict]] ?? []).map { groups in groups.map {
@@ -553,6 +606,11 @@ struct ElectricalPage: View {
     }
 
     private func apply() {
+        var assignments: JSONDict = [:]
+        for (key, phase) in phases where phase != "auto" { assignments[key] = phase }
+        var acPhases: JSONDict = ["assignments": assignments]
+        if abs(phaseLimit - 4600) > 1e-9 { acPhases["unbalance_limit_va"] = phaseLimit }
+        m.setSection("ac_phases", acPhases)
         if !manual { m.setStringing(manual: false, inverters: []); load(); return }
         let inv: [JSONDict] = units.map { u -> JSONDict in
             let mppts: [[JSONDict]] = u.mppts.map { groups in groups.map { g -> JSONDict in
@@ -578,12 +636,13 @@ struct EquipmentEditor: View {
     @State private var text: [String: String] = [:]
     @State private var values: [String: Double] = [:]
     @State private var batteryPort = true
+    @State private var rcdTypeB = false
     @State private var saveToLibrary = true
 
     private var numeric: [(String, String, Double)] {
         switch kind {
         case "module": return [("cells_in_series", "Cells in series", 72), ("length_m", "Length (m)", 1.76), ("width_m", "Width (m)", 1.13), ("v_oc", "Voc (V)", 49.6), ("i_sc", "Isc (A)", 11.6), ("v_mp", "Vmp (V)", 41.4), ("i_mp", "Imp (A)", 10.87), ("alpha_sc", "α Isc (A/K)", 0.0058), ("beta_voc", "β Voc (V/K)", -0.134), ("gamma_pmp", "γ Pmp (%/K)", -0.35)]
-        case "inverter": return [("pac_max_w", "Pac max (W)", 5000), ("eta_nominal", "Efficiency", 0.97), ("mppt_v_min", "MPPT V min", 120), ("mppt_v_max", "MPPT V max", 500), ("v_dc_max", "V DC max", 600), ("mppt_count", "MPPT inputs", 2), ("i_max_per_mppt", "I max per MPPT (A)", 16), ("night_w", "Night consumption (W)", 2), ("port_v_min", "Battery port V min", 150), ("port_v_max", "Battery port V max", 500), ("port_p", "Battery port power (W)", 5000)]
+        case "inverter": return [("pac_max_w", "Pac max (W)", 5000), ("eta_nominal", "Efficiency", 0.97), ("mppt_v_min", "MPPT V min", 120), ("mppt_v_max", "MPPT V max", 500), ("v_dc_max", "V DC max", 600), ("mppt_count", "MPPT inputs", 2), ("i_max_per_mppt", "I max per MPPT (A)", 16), ("night_w", "Night consumption (W)", 2), ("modules_per_unit", "Modules per unit (0 = string inverter; 1, 2 or 4 = microinverter)", 0), ("port_v_min", "Battery port V min", 150), ("port_v_max", "Battery port V max", 500), ("port_p", "Battery port power (W)", 5000)]
         default: return [("capacity_kwh", "Capacity (kWh)", 10), ("nominal_voltage_v", "Nominal voltage (V)", 204.8), ("soc_min_pct", "SOC min (%)", 5), ("soc_max_pct", "SOC max (%)", 100), ("p_charge_max_kw", "Charge power (kW)", 5), ("p_discharge_max_kw", "Discharge power (kW)", 5), ("roundtrip_efficiency", "Round-trip efficiency", 0.95), ("self_discharge_pct_per_month", "Self-discharge (%/month)", 2), ("cycle_life", "Cycles to 80 %", 6000)]
         }
     }
@@ -599,7 +658,7 @@ struct EquipmentEditor: View {
                     let f = numeric[i]
                     LabeledContent(f.1) { TextField("", value: Binding(get: { values[f.0] ?? f.2 }, set: { values[f.0] = $0 }), format: .number).frame(width: 120).multilineTextAlignment(.trailing) }
                 }
-                if kind == "inverter" { Toggle("Battery port (hybrid)", isOn: $batteryPort) }
+                if kind == "inverter" { Toggle("Battery port (hybrid)", isOn: $batteryPort); Toggle(m.t("rcd_type_b"), isOn: $rcdTypeB) }
                 Toggle(m.t("save_to_library"), isOn: $saveToLibrary)
             }
             HStack { Spacer(); Button(m.t("cancel")) { done() }; Button(m.t("apply")) { save(); done() }.keyboardShortcut(.defaultAction) }
@@ -621,6 +680,8 @@ struct EquipmentEditor: View {
         case "inverter":
             for k in ["pac_max_w", "eta_nominal", "mppt_v_min", "mppt_v_max", "v_dc_max", "i_max_per_mppt", "night_w"] { r[k] = v(k) }
             r["mppt_count"] = Int(v("mppt_count"))
+            if v("modules_per_unit") > 0 { r["modules_per_unit"] = Int(v("modules_per_unit")) }
+            if rcdTypeB { r["rcd_type"] = "type_b" }
             if batteryPort { let port: JSONDict = ["v_min": v("port_v_min"), "v_max": v("port_v_max"), "p_charge_max_w": v("port_p"), "p_discharge_max_w": v("port_p"), "dc_dc_efficiency": 0.98]; r["battery_port"] = port }
         default:
             r["chemistry"] = "lfp"

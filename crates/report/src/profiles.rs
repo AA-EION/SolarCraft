@@ -295,7 +295,7 @@ fn planner_sections(input: &ReportInput) -> Vec<ContentSection> {
             ]);
         }
     }
-    let mut out = vec![datasheets];
+    let mut out = vec![datasheets, crate::bom::section(input)];
     if !p.cable_plan.is_empty() {
         let mut cables = ContentSection::new("specified_cables", tr(l, "Cable estimates", "Estimación de cables", "Leitungsverluste", "Estimativa de cabos"));
         cables.text(tr(l, "Resistive loss at the specified operating point. See the wiring assumptions and hourly cable loss section for the applied model.",

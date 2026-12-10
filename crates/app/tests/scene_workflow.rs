@@ -65,6 +65,17 @@ fn scene_workflow() {
     let issues = ok("validate", json!({"file": fs}))["issues"].as_array().unwrap().clone();
     assert!(issues.iter().all(|i| i["severity"] != "error" && !i["code"].as_str().unwrap().starts_with("SCENE_FIELD")), "{issues:?}");
 
+    // BOM: the module line equals the placed module count, strings get two connectors, routes give DC cable.
+    let bom = ok("bill_of_materials", json!({"file": fs}));
+    let lines = bom["lines"].as_array().unwrap();
+    let qty = |c: &str| lines.iter().filter(|l| l["category"] == c).map(|l| l["quantity"].as_f64().unwrap()).sum::<f64>();
+    assert_eq!(qty("module"), (strings * mps as u64) as f64);
+    assert_eq!(bom["scene_modules"].as_u64(), Some(strings * mps as u64));
+    assert_eq!(qty("mounting"), qty("module"));
+    assert_eq!(qty("string_connector"), 2.0 * strings as f64);
+    assert!(qty("dc_cable") > 0.0);
+    assert!(!ok("protection_devices", json!({"file": fs}))["devices"].as_array().unwrap().is_empty());
+
     let proposal = ok("cable_plan", json!({"file":fs,"mode":"import_routes"}));
     let circuits = proposal["circuits"].as_array().unwrap();
     assert!(!circuits.is_empty());

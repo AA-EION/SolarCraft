@@ -7,6 +7,8 @@
       <AppBarButton x:Name="NewButton" Icon="Add" Click="OnNew" />
       <AppBarButton x:Name="OpenButton" Icon="OpenFile" Click="OnOpen" />
       <AppBarButton x:Name="UndoButton" Icon="Undo" Click="OnUndo" IsEnabled="False" />
+      <AppBarButton x:Name="RedoButton" Icon="Redo" Click="OnRedo" IsEnabled="False" />
+      <AppBarButton x:Name="RecentButton" Icon="Clock" />
       <AppBarSeparator />
       <AppBarButton x:Name="SimulateButton" Icon="Play" Click="OnSimulate" IsEnabled="False" />
       <AppBarButton x:Name="CancelButton" Icon="Cancel" Click="OnCancel" Visibility="Collapsed" />
@@ -134,6 +136,10 @@
             <StackPanel x:Name="TrackingPanel" Spacing="8" />
             <ComboBox x:Name="MountingBox" Width="220" SelectionChanged="OnMounting" />
             <ComboBox x:Name="PvModelBox" Width="220" SelectionChanged="OnPvModelChanged" />
+            <ComboBox x:Name="DiffuseModelBox" Width="220" SelectionChanged="OnDiffuseModelChanged" />
+            <ComboBox x:Name="IamBox" Width="220" SelectionChanged="OnIamChanged" />
+            <ComboBox x:Name="CellTempBox" Width="220" SelectionChanged="OnCellTempChanged" />
+            <NumberBox x:Name="ThermalTauBox" Width="220" HorizontalAlignment="Left" Minimum="0" Maximum="1440" ValueChanged="OnThermalTauChanged" />
             <NumberBox x:Name="MpsBox" Width="220" HorizontalAlignment="Left" Tag="/arrays/0/modules_per_string" ValueChanged="OnNumber" SpinButtonPlacementMode="Inline" Minimum="1" />
             <NumberBox x:Name="StringsBox" Width="220" HorizontalAlignment="Left" Tag="/arrays/0/strings" ValueChanged="OnNumber" SpinButtonPlacementMode="Inline" Minimum="1" />
             <TextBlock x:Name="EquipmentText" TextWrapping="Wrap" />

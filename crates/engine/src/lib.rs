@@ -10,8 +10,8 @@
 //! efficiency → clipping → night tare → AC wiring → availability → grid.
 use serde::{Deserialize, Serialize};
 use solarcraft_model::validate::Severity;
-use solarcraft_model::{Project, TranspositionModel};
-use solarcraft_pv::{diode, iam, irradiance as irr, spa, temperature};
+use solarcraft_model::{CellTemperatureModel, Project, TranspositionModel};
+use solarcraft_pv::{decomposition, diode, iam, irradiance as irr, spa, temperature};
 use solarcraft_weather::Weather;
 
 pub mod calendar;
@@ -24,6 +24,7 @@ pub mod wiring;
 pub mod flexible;
 pub mod islands;
 pub mod series;
+pub mod sizing;
 pub mod uncertainty;
 mod partial_shading;
 mod archived_shading;
@@ -273,9 +274,9 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let mut array_irradiation = vec![];
     if w.horizon_applied { warnings.push(Note { code: "HORIZON_IN_WEATHER".into(), subject: String::new(), value: 0.0, text: "Weather beam irradiance already includes far-horizon shading; no additional horizon applied.".into() }); }
     let sun: Vec<spa::SolarPosition> = w.hours.iter().map(|h| spa::solar_position(h.unix_mid as f64, &obs, spa::delta_t_estimate(2025.0))).collect();
-    let iam_beam = |aoi: f64| iam::physical(aoi, 1.526, 4.0, 0.002);
-    let tracking_iam = p.arrays.iter().any(|a| a.tracking.is_some())
-        .then(|| tracking::DiffuseIam::new(iam_beam));
+    let split = decomposed_components(p, w, &sun, &mut warnings);
+    let temperature_model = &p.simulation.cell_temperature;
+    let thermal_tau_s = p.simulation.thermal_time_constant_min.map(|minutes| minutes * 60.0);
     let user_temperature = p.simulation.mounting.is_user()
         || p.simulation.faiman_u0.is_user() || p.simulation.faiman_u1.is_user();
 
@@ -294,6 +295,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let installed_modules = assigned.get(&a.id).copied().unwrap_or(0);
         if installed_modules == 0 { continue; }
         let n_mod = f64::from(installed_modules);
+        let iam_model = module.iam.as_ref().unwrap_or(&p.simulation.iam);
+        let iam_beam = |aoi: f64| iam_model.beam(aoi);
+        let tracking_iam = a.tracking.is_some().then(|| tracking::DiffuseIam::new(iam_beam));
+        let module_efficiency = module.pmp_stc() / (module.area() * 1000.0);
+        let mut previous_cell_c = f64::NAN;
         let mut irradiation = ArrayIrradiation { array_id: a.id.clone(), name: a.name.value.clone(), ..Default::default() };
         use partial_shading::ModuleCurve;
         let module_curve = match p.simulation.pv_model {
@@ -321,11 +327,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let p_stc = n_mod * module.pmp_stc();
         dc_kwp += p_stc / 1000.0;
         area_tot += area;
-        let fixed_iam = if a.tracking.is_none() {
-            let sky = iam::diffuse_average(iam_beam, a.tilt.value, true);
-            let ground = if a.tilt.value > 0.0 { iam::diffuse_average(iam_beam, a.tilt.value, false) } else { 0.0 };
-            (sky, ground)
-        } else { (0.0, 0.0) };
+        let fixed_iam = if a.tracking.is_none() { iam_model.diffuse(a.tilt.value) } else { (0.0, 0.0) };
         let archive = a.archived_shading.as_ref().filter(|saved| {
             saved.applies_to(a, &p.site, installed_modules)
                 && (p.scene.is_none() || p.use_archived_scene_shading)
@@ -334,6 +336,14 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let archived_iam_at_50 = archive.filter(|saved| saved.diffuse_baseline.is_some())
             .and_then(|_| module.unverified.get("iam").and_then(serde_json::Value::as_f64))
             .filter(|value| (0.01..=1.0).contains(value));
+        if archived_iam_at_50.is_some() && !iam_model.is_default() {
+            warnings.push(Note { code: "IAM_MODEL_ARCHIVED".into(), subject: a.name.value.clone(), value: 0.0,
+                text: "The saved Visual3D reflection factors take precedence over the selected incidence angle model for this array.".into() });
+        }
+        if archived_temperature.is_some() && (!temperature_model.is_default() || thermal_tau_s.is_some()) {
+            warnings.push(Note { code: "TEMPERATURE_MODEL_ARCHIVED".into(), subject: a.name.value.clone(), value: 0.0,
+                text: "The saved module temperature model takes precedence over the selected cell temperature model for this array. Set the mounting or Faiman values to override it.".into() });
+        }
         let bifaciality = module.bifaciality.filter(|f| *f > 0.0 && f.is_finite());
         let rear_profile = archive.and_then(|saved| saved.rear.as_ref()).filter(|rear| {
             bifaciality.is_some() && rear.weather_hash == weather_hash
@@ -430,7 +440,8 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             if ai == 0 && k % 876 == 0 && !progress(0.6 * k as f64 / n as f64) { return Err(SimError("cancelled".into())); }
             let sp = &sun[k];
             let raw_ghi = h.ghi.max(0.0);
-            let (ghi, dni, dhi) = (raw_ghi * spectral, h.dni.max(0.0) * spectral, h.dhi.max(0.0) * spectral);
+            let (hour_dni, hour_dhi) = split.as_ref().map_or((h.dni, h.dhi), |series| series[k]);
+            let (ghi, dni, dhi) = (raw_ghi * spectral, hour_dni.max(0.0) * spectral, hour_dhi.max(0.0) * spectral);
             let (tilt, surface_azimuth, (iam_sky, iam_gnd)) = match a.tracking.zip(tracking_iam.as_ref()) {
                 Some((tracker, optics)) => {
                     let (tilt, surface_azimuth) = tracking::plane(tracker, sp, a.tilt.value, a.azimuth.value);
@@ -517,7 +528,20 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let thermal_poa = poa.global + if modeled_rear { rear_poa } else { 0.0 };
             let tc = match &mut archived_temperature {
                 Some(classic) => classic.step(after_iam + rear_thermal, h.temp_air),
-                None => temperature::faiman(thermal_poa, h.temp_air, h.wind.max(0.0), p.simulation.faiman_u0.value, p.simulation.faiman_u1.value),
+                None => {
+                    let wind = h.wind.max(0.0);
+                    let steady = match temperature_model {
+                        CellTemperatureModel::Faiman => temperature::faiman(thermal_poa, h.temp_air, wind, p.simulation.faiman_u0.value, p.simulation.faiman_u1.value),
+                        CellTemperatureModel::Noct { noct_c, tau_alpha, wind_correction } =>
+                            temperature::noct(thermal_poa, h.temp_air, wind_correction.then_some(wind), *noct_c, module_efficiency, *tau_alpha),
+                        CellTemperatureModel::Pvsyst { uc, uv, absorptance } => temperature::pvsyst(thermal_poa, h.temp_air, wind, *uc, *uv, *absorptance, module_efficiency),
+                        CellTemperatureModel::Sandia { a, b, delta_t } => temperature::sapm_cell(thermal_poa, h.temp_air, wind, *a, *b, *delta_t),
+                    };
+                    match thermal_tau_s {
+                        Some(tau) => { previous_cell_c = temperature::lag(previous_cell_c, steady, 3600.0, tau); previous_cell_c }
+                        None => steady,
+                    }
+                }
             };
             if let Some(shaded) = &mut ah.shaded {
                 shaded.hours[k] = partial_shading::Light { direct: directional * beam_iam * soiling,
@@ -580,8 +604,16 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let mut nonlinear_hours = 0;
     let mut route_offsets = std::collections::HashMap::<(&str, u32), usize>::new();
     let nu = elec.inverters.len().max(1);
+    // Module-level units: the aggregate of identical microinverters is simulated as one scaled inverter.
+    let micro_specs: Vec<Option<solarcraft_model::equipment::InverterSpec>> = elec.inverters.iter().map(|u| {
+        let base = p.library.inverter(&u.inverter_id)?;
+        solarcraft_model::derive::module_level_unit_count(base, u).map(|units| base.scaled(f64::from(units.max(1))))
+    }).collect();
+    let mut micro_archived_notes = std::collections::BTreeSet::new();
     for (ui, u) in elec.inverters.iter().enumerate() {
         let inv = p.library.inverter(&u.inverter_id).ok_or_else(|| SimError("inverter missing".into()))?;
+        let inv = micro_specs[ui].as_ref().unwrap_or(inv);
+        let micro = micro_specs[ui].is_some();
         let unit_ac_wire = routed.ac_delivery(ac_wire, &u.id, inv.pac_max_w);
         ac_kw += inv.pac_max_w / 1000.0;
         let mut dc = vec![0.0f64; n];
@@ -600,7 +632,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             }).collect();
             let groups: Vec<_> = groups_with_keys.iter().map(|&(_, group)| group).collect();
             if groups.is_empty() { continue; }
-            let composite = groups.iter().any(|g| g.series_chain.is_some() || g.optimizer.is_some());
+            let composite = !micro && groups.iter().any(|g| g.series_chain.is_some() || g.optimizer.is_some());
             let offsets: std::collections::HashMap<_, _> = groups_with_keys.iter().map(|&(key, group)| {
                 let start = route_offsets.entry((&group.array_id, group.modules_per_string)).or_default();
                 let old = *start;
@@ -643,9 +675,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let ins: Vec<_> = members.iter().map(|&m| inv.input(m)).collect();
             let v_min = ins.iter().map(|i| i.v_min).fold(f64::MIN, f64::max);
             let v_max = ins.iter().map(|i| i.v_max).fold(f64::MAX, f64::min);
-            let i_max: f64 = ins.iter().map(|i| i.i_max).sum();
+            // Each module of a module-level unit has its own input: the limits are those of one input.
+            let i_max: f64 = if micro { ins[0].i_max } else { ins.iter().map(|i| i.i_max).sum() };
             let tracker_rating = inv.tracker_dc_rating(i_max);
-            let p_max: f64 = if ins.iter().all(|i| i.p_max_w.is_some()) { ins.iter().filter_map(|i| i.p_max_w).sum() } else { f64::INFINITY };
+            let p_max: f64 = if micro { ins[0].p_max_w.unwrap_or(f64::INFINITY) }
+                else if ins.iter().all(|i| i.p_max_w.is_some()) { ins.iter().filter_map(|i| i.p_max_w).sum() } else { f64::INFINITY };
             let mut native_composite_hours = 0;
             for k in 0..n {
                 if k % 2190 == 0 && !progress(0.6 + 0.3 * (ui as f64 + k as f64 / n as f64) / nu as f64) { return Err(SimError("cancelled".into())); }
@@ -658,7 +692,33 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                     .and_then(|ah| ah.shaded.as_ref()).filter(|shaded| shaded.active(k));
                 let archived = |g: &solarcraft_model::plant::StringGroup| arr_hours.get(&g.array_id)
                     .and_then(|ah| ah.archived.as_ref()).filter(|shaded| shaded.active(k, local_hour[k] as usize));
-                let t = if composite {
+                let t = if micro {
+                    // Every module has its own tracker: no string mismatch and no string voltage window.
+                    nonlinear_hours += usize::from(groups.iter().any(|group| resolved(group).is_some() || archived(group).is_some()));
+                    let mut total = electrical::TrackerPoint::default();
+                    for &(key, group) in &groups_with_keys {
+                        if let Some(shaded) = resolved(group) {
+                            for copy in 0..group.strings as usize {
+                                for (curve, count) in shaded.module_curves(k, key, group.modules_per_string, offsets[&key], group.strings as usize, copy) {
+                                    if let Some(curve) = curve {
+                                        total.add_independent(&electrical::operate_curves(&[(curve, 1.0)], v_min, v_max, i_max, p_max), f64::from(count));
+                                    }
+                                }
+                            }
+                        } else if let Some(saved) = archived(group) {
+                            // Saved string curves cannot be split into modules: each string keeps its internal mismatch.
+                            micro_archived_notes.insert(u.name.clone());
+                            for (curve, copies) in saved.curves(k, local_hour[k] as usize, group.modules_per_string, key) {
+                                total.add_independent(&electrical::operate_curves(&[(curve, 1.0)], 0.0, f64::INFINITY, f64::INFINITY, f64::INFINITY), copies);
+                            }
+                        } else if let Some(state) = state(group) {
+                            let one = electrical::StringState { params: state.params, voc_module: state.voc_module, modules: 1.0, strings: 1.0 };
+                            total.add_independent(&electrical::operate_limited(&[one], v_min, v_max, i_max, p_max), f64::from(group.strings * group.modules_per_string));
+                        }
+                    }
+                    total.finish_independent();
+                    total
+                } else if composite {
                     let mut available = 0.0;
                     let mut curves = Vec::new();
                     let mut nonlinear = false;
@@ -755,6 +815,10 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             }
             if mr.limited_hours > 0 { warnings.push(Note { code: "MPP_WINDOW_HOURS".into(), subject: format!("{} MPPT {}", u.name, mi + 1), value: mr.limited_hours as f64, text: format!("{} MPPT {}: {} h limited by the MPP voltage window or input current", u.name, mi + 1, mr.limited_hours) }); }
             ur.mppts.push(mr);
+        }
+        if micro_archived_notes.remove(&u.name) {
+            warnings.push(Note { code: "MICRO_ARCHIVED_SHADE".into(), subject: u.name.clone(), value: 0.0,
+                text: "Saved string shading cannot be split into modules; each string keeps its internal mismatch in the module-level model.".into() });
         }
         let v_dc: Vec<f64> = (0..n).map(|k| if dc[k] > 0.0 { vw[k] / dc[k] } else { 0.0 }).collect();
         // PV-only inverter chain for the loss ledger.
@@ -881,7 +945,14 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         hourly.cluster_soc_pct = run.soc_pct;
         run.energy
     } else {
-        let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export };
+        let optimized = p.storage.as_ref().is_some_and(|s| s.strategy.optimized.is_some());
+        let dispatch_prices = optimized.then(|| {
+            let mut tariff = p.tariff.clone();
+            tariff.phases.clear();
+            if p.tariff.dynamic.is_some() { tariff.spot = prices.clone(); }
+            energy::DispatchPrices::from_tariff(&tariff, &schedule_hour)
+        });
+        let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref() };
         energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, ev, &routed).map_err(SimError)?
     };
     if let Some(result) = &mut fleet {
@@ -995,6 +1066,7 @@ pub fn inputs_hash(p: &Project, weather_hash: &str) -> String {
         fields.remove("network_fault_studies"); // Independent design study, reported with the current cable plan.
         fields.remove("weather_years"); // Extra years feed the multi-year run only.
         fields.remove("uncertainty"); // Post-processing inputs; the hourly simulation does not read them.
+        fields.remove("ac_phases"); // Phase assignment only feeds the grid-code unbalance check.
         if p.workflow.system == solarcraft_model::workflow::SystemType::Custom {
             fields.remove("workflow");
         } else if let Some(workflow) = fields.get_mut("workflow").and_then(serde_json::Value::as_object_mut) {
@@ -1127,6 +1199,34 @@ fn trace_roof(a: &solarcraft_model::Array, roof: &solarcraft_model::RoofLayout, 
     let (summary, trace) = shade_planar_substrings(&field, &triangles, &suns, &weights, half_cell);
     let (near, diagnostic) = shade_summary(summary, a, &weights, roof.face.obstacles.len(), false, diodes, true, half_cell);
     (near, diagnostic, trace)
+}
+
+/// Hourly (DNI, DHI) from the selected decomposition model (SIM-002). Applies when the
+/// weather's components were themselves derived from GHI, or for every source on request.
+fn decomposed_components(p: &Project, w: &Weather, sun: &[spa::SolarPosition], warnings: &mut Vec<Note>) -> Option<Vec<(f64, f64)>> {
+    let method = p.simulation.diffuse_model.method()?;
+    let derived = w.provenance.notes.iter().any(|n| n.contains("derived from GHI with the Erbs model"));
+    if !derived && !p.simulation.diffuse_model_all_sources {
+        warnings.push(Note { code: "DIFFUSE_MODEL_SKIPPED".into(), subject: String::new(), value: 0.0,
+            text: "The weather file carries its own direct and diffuse irradiance, so the selected GHI decomposition model was not applied.".into() });
+        return None;
+    }
+    let lon = w.longitude;
+    let samples: Vec<decomposition::Sample> = w.hours.iter().zip(sun).map(|(h, sp)| {
+        let day_seconds = (h.unix_mid as f64).rem_euclid(86400.0);
+        decomposition::Sample {
+            ghi: h.ghi.max(0.0), zenith: sp.apparent_zenith,
+            dni_extra: irr::dni_extra(solarcraft_pv::day_of_year_utc(h.unix_mid as f64) as f64, 1366.1),
+            temp_air: h.temp_air, pressure_pa: h.pressure,
+            ast_h: (day_seconds / 3600.0 + lon / 15.0 + sp.equation_of_time / 60.0).rem_euclid(24.0),
+        }
+    }).collect();
+    let day: Vec<u32> = w.hours.iter().map(|h| ((h.unix_mid as f64 + lon / 15.0 * 3600.0) / 86400.0).floor().max(0.0) as u32).collect();
+    if method == decomposition::Method::ReindlFull {
+        warnings.push(Note { code: "DIFFUSE_MODEL_RH_ASSUMED".into(), subject: String::new(), value: decomposition::ASSUMED_RH * 100.0,
+            text: "The Reindl model with temperature needs relative humidity, which hourly weather rows do not carry; 60 % is assumed.".into() });
+    }
+    Some(decomposition::split_series(method, &samples, &day))
 }
 
 fn shade_inputs(sun: &[spa::SolarPosition], weather: &Weather) -> (Vec<(f64, f64)>, Vec<f64>) {

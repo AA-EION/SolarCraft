@@ -197,3 +197,11 @@ pub fn equipment_counts(project: &Project) -> Vec<EquipmentCount> {
     }
     counts.into_values().collect()
 }
+
+/// Physical microinverter units in an inverter unit that serves modules individually (or in
+/// groups of 2 or 4): every string of `n` modules needs `ceil(n / modules_per_unit)` units, and a
+/// unit never spans two strings. `None` for a string inverter.
+pub fn module_level_unit_count(inv: &InverterSpec, unit: &crate::plant::InverterUnit) -> Option<u32> {
+    let per_unit = inv.module_level()?;
+    Some(unit.mppts.iter().flatten().map(|g| g.strings * g.modules_per_string.div_ceil(per_unit)).sum())
+}

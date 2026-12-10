@@ -25,9 +25,34 @@ struct SolarCraftApp: App {
             CommandGroup(replacing: .newItem) {
                 Button(model.t("new_project")) { model.newProject() }.keyboardShortcut("n")
                 Button(model.t("open_project")) { model.openProject() }.keyboardShortcut("o")
+                Menu(model.t("open_recent")) {
+                    let recent = model.recentProjects()
+                    if recent.isEmpty { Text(model.t("no_recent_projects")) }
+                    ForEach(recent.indices, id: \.self) { i in
+                        let path = recent[i]["path"] as? String ?? ""
+                        Button(recent[i]["name"] as? String ?? path) { model.openRecent(path) }.disabled(recent[i]["exists"] as? Bool == false)
+                    }
+                    Divider()
+                    Button(model.t("clear_recent")) { model.clearRecent() }
+                }
+                Menu(model.t("example_projects")) {
+                    ForEach(model.exampleList().indices, id: \.self) { i in
+                        let x = model.exampleList()[i]
+                        Button(x["name"] as? String ?? "") { model.openExample(x["id"] as? String ?? "") }
+                    }
+                }
+                Menu(model.t("new_from_template")) {
+                    let templates = model.templateList()
+                    if templates.isEmpty { Text(model.t("no_templates")) }
+                    ForEach(templates.indices, id: \.self) { i in
+                        Button(templates[i]["name"] as? String ?? "") { model.newFromTemplate(templates[i]["id"] as? String ?? "") }.disabled(templates[i]["usable"] as? Bool == false)
+                    }
+                }
+                Button(model.t("save_as_template")) { model.saveAsTemplate() }.disabled(model.url == nil)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button(model.t("undo")) { model.undo() }.keyboardShortcut("z").disabled(model.url == nil)
+                Button(model.t("redo")) { model.redo() }.keyboardShortcut("z", modifiers: [.command, .shift]).disabled(model.url == nil)
             }
         }
     }
@@ -209,6 +234,21 @@ struct NumberRow: View {
     }
 }
 
+struct ThermalTimeConstantRow: View {
+    @EnvironmentObject var m: AppModel
+    let label: String
+    let minutes: Double
+    @State private var text = ""
+    var body: some View {
+        LabeledContent(label) {
+            TextField("", text: $text).frame(width: 120).multilineTextAlignment(.trailing)
+                .onSubmit { if let v = Double(text.replacingOccurrences(of: ",", with: ".")) { m.set("/simulation/thermal_time_constant_min", (v > 0 ? v as Any : NSNull())) } }
+        }
+        .onAppear { text = String(format: "%g", minutes) }
+        .onChange(of: minutes) { _, v in text = String(format: "%g", v) }
+    }
+}
+
 struct IntRow: View {
     @EnvironmentObject var m: AppModel
     let label: String
@@ -312,6 +352,21 @@ struct DesignPage: View {
                     Text(m.t("two_diode_pvsol")).tag("two_diode_pvsol")
                     Text(m.t("pvsol_empirical")).tag("pvsol_empirical")
                 }
+                Picker(m.t("diffuse_model"), selection: Binding(get: { p.simulation.diffuse_model ?? "weather" }, set: { m.set("/simulation/diffuse_model", $0) })) {
+                    Text(m.t("diffuse_weather")).tag("weather"); Text(m.t("diffuse_erbs")).tag("erbs")
+                    Text(m.t("diffuse_orgill_hollands")).tag("orgill_hollands"); Text(m.t("diffuse_reindl")).tag("reindl")
+                    Text(m.t("diffuse_reindl_full")).tag("reindl_full"); Text(m.t("diffuse_boland")).tag("boland")
+                    Text(m.t("diffuse_brl")).tag("brl"); Text(m.t("diffuse_disc")).tag("disc")
+                }
+                Picker(m.t("iam_model"), selection: Binding(get: { p.simulation.iam?.type ?? "physical" }, set: { if $0 != "table" { m.set("/simulation/iam", ["type": $0]) } })) {
+                    Text(m.t("iam_physical")).tag("physical"); Text(m.t("iam_ashrae")).tag("ashrae")
+                    Text(m.t("iam_martin_ruiz")).tag("martin_ruiz"); Text(m.t("iam_table")).tag("table")
+                }
+                Picker(m.t("cell_temp_model"), selection: Binding(get: { p.simulation.cell_temperature?.type ?? "faiman" }, set: { m.set("/simulation/cell_temperature", ["type": $0]) })) {
+                    Text(m.t("temp_faiman")).tag("faiman"); Text(m.t("temp_noct")).tag("noct")
+                    Text(m.t("temp_pvsyst")).tag("pvsyst"); Text(m.t("temp_sandia")).tag("sandia")
+                }
+                ThermalTimeConstantRow(label: m.t("thermal_time_constant"), minutes: p.simulation.thermal_time_constant_min ?? 0)
                 if p.mode == "detailed" {
                     IntRow(label: m.t("modules_per_string"), field: a.modules_per_string, pointer: arrayPath + "/modules_per_string").id(arrayPath + "/modules_per_string")
                     IntRow(label: m.t("strings"), field: a.strings, pointer: arrayPath + "/strings").id(arrayPath + "/strings")

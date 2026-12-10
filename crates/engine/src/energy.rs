@@ -20,13 +20,16 @@
 use crate::wiring::{Delivery, Routed};
 use serde::{Deserialize, Serialize};
 use solarcraft_model::equipment::{BatteryInverterSpec, BatterySpec, InverterSpec};
-use solarcraft_model::plant::{BatteryModel, Coupling, EnergyUse, FeedIn, GridService, Storage, TimedBatteryOperation};
+use solarcraft_model::plant::{BatteryModel, Coupling, EnergyUse, FeedIn, GridService, MaintenanceKind, Storage, TimedBatteryOperation};
 use solarcraft_model::Project;
 
 mod battery_fleet;
 mod dc_fleet;
+mod optimizer;
 use battery_fleet::{AcFleet, HybridTransfers};
 use dc_fleet::{DcFleet, DcHour};
+pub use optimizer::DispatchPrices;
+use optimizer::{Limits, Planner};
 
 /// One inverter's hourly DC input after DC losses.
 #[derive(Clone)]
@@ -109,6 +112,34 @@ pub struct Flows {
     pub outage: Vec<bool>,
     /// Hourly balance residual (should be ~0), Wh.
     pub residual: Vec<f32>,
+    /// Energy that entered the battery in hours of a maintenance charge (Wh); empty without maintenance charging.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maintenance_charge: Vec<f32>,
+    /// Hours in which grid import exceeded the configured peak-shaving limit, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peak_infeasible: Vec<PeakFlag>,
+}
+
+/// Why peak shaving could not hold the import limit in an hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakReason {
+    /// The grid-services allocation is empty.
+    AllocationEmpty,
+    /// Battery or converter discharge power is exhausted.
+    PowerLimit,
+    /// A timed or maintenance operation took precedence.
+    TimedOperation,
+    /// Another import (for example backup recharging) exceeded the limit.
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeakFlag {
+    /// Hour index of the simulation.
+    pub hour: u32,
+    pub excess_wh: f32,
+    pub reason: PeakReason,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -208,7 +239,21 @@ pub struct Balance {
     /// Remaining capacity after this year's throughput, % (detailed model).
     pub battery_capacity_after_pct: f64,
     pub max_abs_residual_wh: f64,
+    /// Energy that entered the battery during maintenance charges (PV and grid), kWh.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub maintenance_charge_kwh: f64,
+    /// Share of it that came from the grid, kWh.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub maintenance_charge_grid_kwh: f64,
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub maintenance_cycles: u32,
+    /// Hours with grid import above the peak-shaving limit (see `Flows::peak_infeasible`).
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub peak_infeasible_hours: u32,
 }
+
+fn is_zero(v: &f64) -> bool { *v == 0.0 }
+fn is_zero_count(v: &u32) -> bool { *v == 0 }
 
 /// Stored energy above the hardware floor, split into allocations.
 struct Accounts { cap: [f64; 3], e: [f64; 3] }
@@ -340,8 +385,21 @@ pub fn dispatch_with_delivery(p: &Project, units: &[UnitInput], load_w: &[f64], 
     dispatch_bus(p, units, load_w, local_hour, ac, VehiclePower::default(), &routed)
 }
 
+/// As [`dispatch`], with the hourly prices that optimised dispatch needs.
+pub fn dispatch_priced(p: &Project, units: &[UnitInput], load_w: &[f64], local_hour: &[u32], f_ac: f64, prices: &DispatchPrices) -> Result<EnergyResult, String> {
+    let ac = Delivery { fixed_pct: 100.0 * (1.0 - f_ac), hourly_pct: None, availability: 1.0 };
+    let routed = if p.hourly_cables.routed.is_empty() { Routed::default() } else { Routed::new(p, &solarcraft_model::derive::electrical(p))? };
+    dispatch_bus(p, units, load_w, local_hour, ac, VehiclePower { prices: Some(prices), ..Default::default() }, &routed)
+}
+
 #[derive(Default)]
-pub(crate) struct VehiclePower<'a> { pub site: &'a [f32], pub grid: &'a [f32] }
+pub(crate) struct VehiclePower<'a> { pub site: &'a [f32], pub grid: &'a [f32], pub prices: Option<&'a DispatchPrices> }
+
+/// Maintenance-charge cycle state.
+#[derive(Default)]
+struct Maintenance { phase: u8, hold_left: u32, last_day: i64 }
+/// A maintenance charge counts as complete within this SOC distance of its target (self-discharge keeps topping up otherwise).
+const FULL_TOLERANCE_PCT: f64 = 0.25;
 
 pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], local_hour: &[u32], ac: Delivery, ev: VehiclePower, routed: &Routed) -> Result<EnergyResult, String> {
     let n = local_hour.len();
@@ -422,6 +480,33 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
     let mut charge_latched = false;
     let mut pv_curtailed_kwh = 0.0;
     const SOC_MARGIN: f64 = 1e-9;
+    // Charge strategies of the single battery (delayed, maintenance, optimised).
+    let strategy = batt.as_ref().map(|bt| &bt.st.strategy);
+    let delayed = strategy.and_then(|s| s.delayed_charge.as_ref());
+    let maintenance = strategy.and_then(|s| s.maintenance.as_ref());
+    let mut maint = Maintenance::default();
+    let peak_limit_w = batt.as_ref().and_then(|bt| match bt.st.grid_service { GridService::PeakShaving { import_limit_kw } => Some(import_limit_kw * 1000.0), _ => None });
+    let mut planner = match (strategy.and_then(|s| s.optimized.as_ref()).filter(|_| !islanded && !full_feed_in), batt.as_ref()) {
+        (Some(cfg), Some(bt)) => {
+            let prices = ev.prices.ok_or("Optimised dispatch needs hourly prices (use the simulation entry points or dispatch_priced).")?;
+            let conv = if batinv.is_some() { bi_eta(batinv.map_or(0.0, |b| b.p_ac_max_w) * 0.5, bt.st.model) }
+                else { let w = port_ch.min(bt.p_ch) * 0.5; port_eta(w, bt.st.model) * hybrid_unit.map_or(1.0, |i| units[i].spec.efficiency(w)) }.max(0.05);
+            let net: Vec<f64> = (0..n).map(|k| {
+                let mut pv = f64::from(ev.site.get(k).copied().unwrap_or(0.0));
+                let mut idle = batinv.map_or(0.0, |b| b.standby_w);
+                for (i, u) in units.iter().enumerate() {
+                    let (out, _) = inverter_ac(u.spec, u.dc_w[k].max(0.0), u.v(k));
+                    pv += ac_modes[i].delivered(out, u.spec.pac_max_w);
+                    if u.dc_w[k] <= 0.0 && !hybrid_input[i] { idle += u.spec.night_w; }
+                }
+                pv - load_w.get(k).copied().unwrap_or(0.0) - idle
+            }).collect();
+            let lim = Limits { window_wh: bt.acc.cap[1], eta_c: conv * bt.eta_cell, eta_d: conv * bt.eta_cell,
+                p_charge: port_ch.min(ac_charge_limit).min(bt.p_ch / conv), p_discharge: port_dis.min(ac_discharge_limit).min(bt.p_dis * conv), export_limit: grid_limit };
+            (lim.window_wh > 0.0 && lim.p_charge > 0.0).then(|| Planner::new(cfg, prices, net, lim))
+        }
+        _ => None,
+    };
     for k in 0..n {
         if let (Some(plan), Some(bt)) = (control.filter(|p| p.charge_battery), batt.as_ref()) {
             let soc = bt.soc() * 100.0;
@@ -465,7 +550,46 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         );
         // PV*SOL samples each saved period at the start of the local hour.
         // When both requests are active its controller keeps ordinary dispatch.
-        let (timed_ch, timed_dis) = batt.as_ref().map_or((None, None), |bt| bt.timed(lh, outage));
+        let (user_ch, user_dis) = batt.as_ref().map_or((None, None), |bt| bt.timed(lh, outage));
+        // Strategy overrides reuse the timed-operation paths: a charge or discharge power and a target.
+        let (mut synth_ch, mut synth_dis): (Option<TimedBatteryOperation>, Option<TimedBatteryOperation>) = (None, None);
+        let (mut maint_hour, mut pv_only) = (false, false);
+        if let (Some(m), Some(bt), false) = (maintenance, batt.as_ref(), outage) {
+            let soc = bt.soc() * 100.0;
+            let target = if m.kind == MaintenanceKind::Boost { m.target_soc_pct } else { bt.st.soc_max_pct };
+            let day = i64::from(lh / 24);
+            if maint.phase == 0 {
+                // A full charge reached in normal operation also counts as a maintenance charge.
+                if m.kind != MaintenanceKind::Equalize && soc >= target - FULL_TOLERANCE_PCT { maint.last_day = day; }
+                if lh % 24 == m.start_hour && day - maint.last_day >= i64::from(m.interval_days) { maint.phase = 1; }
+            }
+            if maint.phase == 1 && soc >= target - FULL_TOLERANCE_PCT {
+                if m.kind == MaintenanceKind::Equalize && m.hold_hours > 0 { maint.phase = 2; maint.hold_left = m.hold_hours; }
+                else { maint.phase = 0; maint.last_day = day; b.maintenance_cycles += 1; }
+            }
+            if maint.phase > 0 {
+                let power_kw = if maint.phase == 1 { m.power_kw } else { 0.0 };
+                synth_ch = Some(TimedBatteryOperation { target_soc_pct: target, power_kw, periods: vec![] });
+                maint_hour = true;
+                pv_only = !m.allow_grid;
+                if maint.phase == 2 {
+                    maint.hold_left -= 1;
+                    if maint.hold_left == 0 { maint.phase = 0; maint.last_day = day; b.maintenance_cycles += 1; }
+                }
+            }
+        }
+        let mut plan_hour = false;
+        if let (false, true, true, false, Some(pl), Some(bt)) = (maint_hour, user_ch.is_none(), user_dis.is_none(), outage, planner.as_mut(), batt.as_ref()) {
+            if k % 24 == 0 || !pl.covers(k) { pl.replan(k); }
+            let x = pl.setpoint(k, bt.acc.e[1]);
+            let st = bt.st;
+            plan_hour = true;
+            if x < -1e-6 { synth_dis = Some(TimedBatteryOperation { target_soc_pct: st.soc_min_pct, power_kw: -x / 1000.0, periods: vec![] }); }
+            else { synth_ch = Some(TimedBatteryOperation { target_soc_pct: st.soc_max_pct, power_kw: x.max(0.0) / 1000.0, periods: vec![] }); }
+        }
+        let (timed_ch, timed_dis) = if maint_hour { (synth_ch.as_ref(), None) } else if plan_hour { (synth_ch.as_ref(), synth_dis.as_ref()) } else { (user_ch, user_dis) };
+        let delay_w = delayed.filter(|d| !outage && timed_ch.is_none() && timed_dis.is_none() && lh % 24 < d.fallback_hour)
+            .map_or(0.0, |d| d.threshold_w(grid_limit));
         if let (Some(t), Some(bt)) = (timed_ch, batt.as_ref()) {
             charge.terminal = charge.terminal.min(t.power_kw * 1000.0);
             charge.cells = charge.cells.min(((t.target_soc_pct / 100.0 - bt.soc()) * bt.e_cap).max(0.0));
@@ -505,7 +629,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             let mut pv_to_batt_dc = 0.0;
             if ac_pv >= target_inv - 1e-9 && timed_dis.is_none() {
                 let dc_target = dc_for_ac(u.spec, target_inv, u.v(k)).min(pv_h);
-                let surplus_dc = pv_h - dc_target;
+                let surplus_dc = (pv_h - dc_target - delay_w).max(0.0);
                 let terminal = surplus_dc.min(charge.terminal);
                 let eta = port_eta(terminal, bt.st.model) * bt.eta_at(terminal);
                 let want_cell = (terminal * eta).min(charge.cells);
@@ -549,7 +673,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         let net = supply - demand;
         if let (Some(_), Some(bt)) = (batinv, batt.as_mut()) {
             if net > 0.0 && timed_dis.is_none() {
-                let ac_in = net.min(charge.terminal);
+                let ac_in = (net - delay_w).max(0.0).min(charge.terminal);
                 let eta = bi_eta(ac_in, bt.st.model) * bt.eta_at(ac_in);
                 let want_cell = (ac_in * eta).min(charge.cells);
                 let got = bt.acc.charge(want_cell, &bt.st.charge_priority);
@@ -593,7 +717,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         if let Some(bt) = batt.as_mut() {
             if let Some(t) = timed_ch {
                 // The hybrid cannot simultaneously invert PV and draw reverse AC.
-                if hybrid_unit.is_none() || hy_ac <= 1e-9 {
+                if (hybrid_unit.is_none() || hy_ac <= 1e-9) && !pv_only {
                     let lim = charge.terminal.min(t.power_kw * 1000.0)
                         .min(hybrid_unit.map_or(f64::INFINITY, |i| units[i].spec.pac_max_w));
                     let eta = if batinv.is_some() { bi_eta(lim, bt.st.model) } else { port_eta(lim, bt.st.model) * hybrid_unit.map_or(1.0, |i| units[i].spec.efficiency(lim)) } * bt.eta_at(lim);
@@ -641,7 +765,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
                 if bt.backup_recharging && dis_out == 0.0 && charge.terminal > 0.0
                     && (hybrid_meter.is_none() || hy_ac <= 1e-9)
                 {
-                    let lim_ac = charge.terminal.min(
+                    // Under peak shaving the recharge may not push the grid import over the limit.
+                    let headroom = peak_limit_w.map_or(f64::INFINITY, |limit| (limit - (-balance).max(0.0)).max(0.0));
+                    let lim_ac = charge.terminal.min(headroom).min(
                         hybrid_unit.map_or(f64::INFINITY, |i| units[i].spec.pac_max_w),
                     );
                     let eta = if batinv.is_some() { bi_eta(lim_ac, bt.st.model) } else { port_eta(lim_ac, bt.st.model) * hybrid_unit.map_or(1.0, |i| units[i].spec.efficiency(lim_ac)) } * bt.eta_at(lim_ac);
@@ -740,6 +866,16 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         import -= vehicle_offset;
         export += ev_to_grid;
         if full_feed_in && !outage { import += served_target; }
+        if let (Some(limit), false, false) = (peak_limit_w, outage, full_feed_in) {
+            if import > limit + 1e-6 {
+                let reason = if timed_ch.is_some() || timed_dis.is_some() { PeakReason::TimedOperation }
+                    else if batt.as_ref().is_some_and(|bt| bt.acc.e[2] <= 1.0) { PeakReason::AllocationEmpty }
+                    else if discharge.terminal <= 1e-6 || discharge.cells <= 1e-6 { PeakReason::PowerLimit }
+                    else { PeakReason::Other };
+                f.peak_infeasible.push(PeakFlag { hour: k as u32, excess_wh: (import - limit) as f32, reason });
+                b.peak_infeasible_hours += 1;
+            }
+        }
         let served = if outage { (served_target - unserved).max(0.0) } else { served_target };
         let unserved_standby = if outage { (unserved - served_target).max(0.0) } else { 0.0 };
         let standby = (standby - unserved_standby).max(0.0);
@@ -812,6 +948,12 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         b.batt_conversion_loss_kwh += conv_loss * kw; b.self_discharge_kwh += sd * kw; b.stored_delta_kwh += (e_after - e_before) * kw;
         b.import_kwh += import * kw; b.export_kwh += export * kw; b.unserved_kwh += unserved * kw; b.generator_kwh += gen_out * kw; b.generator_charge_kwh += gen_charge * kw; b.shed_noncritical_kwh += shed * kw;
         b.outage_hours += u32::from(outage);
+        if maintenance.is_some() {
+            let entered = if maint_hour { ch_in + ch_grid } else { 0.0 };
+            push(&mut f.maintenance_charge, entered);
+            b.maintenance_charge_kwh += entered * kw;
+            if maint_hour { b.maintenance_charge_grid_kwh += ch_grid * kw; }
+        }
         b.max_abs_residual_wh = b.max_abs_residual_wh.max(resid.abs());
     }
     b.pv_generation_kwh = b.pv_ac_kwh + b.pv_to_battery_dc_kwh;

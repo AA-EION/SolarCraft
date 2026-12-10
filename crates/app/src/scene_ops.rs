@@ -271,7 +271,7 @@ pub fn shading(path: &Path) -> Result<Value> {
 /// Export the scene to a file; the format comes from `format` or the extension.
 pub fn export(path: &Path, dest: &Path, format: Option<&str>) -> Result<Value> {
     use solarcraft_scene::io::{self, Format};
-    let f = format.and_then(Format::from_name).or_else(|| Format::from_path(dest)).ok_or_else(|| e("INVALID_ARGUMENT", format!("unknown export format for {}; use glb, gltf, obj, dxf, ifc, igz or json", dest.display())))?;
+    let f = format.and_then(Format::from_name).or_else(|| Format::from_path(dest)).ok_or_else(|| e("INVALID_ARGUMENT", format!("unknown export format for {}; use glb, gltf, obj, dxf, ifc, igz, dae or json", dest.display())))?;
     let (_, p) = open(path)?;
     let (bytes, fid) = io::export(&scene_of(&p), f).map_err(|x| e("SCENE_EXPORT", x))?;
     std::fs::write(dest, &bytes).map_err(|x| e("SCENE_EXPORT", x))?;

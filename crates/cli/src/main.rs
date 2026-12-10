@@ -39,6 +39,18 @@ enum Cmd {
     New { file: PathBuf, #[arg(long)] name: String, #[arg(long, allow_hyphen_values = true)] lat: f64, #[arg(long, allow_hyphen_values = true)] lon: f64, #[arg(long)] kwp: Option<f64> },
     /// Show the project.
     Show { file: PathBuf },
+    /// Off-grid sizing sweep: PV kWp x battery kWh (x generator kVA); lists autonomy, LOLP, generator hours and cost.
+    Sizing {
+        file: PathBuf,
+        /// Comma-separated PV sizes, kWp.
+        #[arg(long, value_delimiter = ',', required = true)] pv: Vec<f64>,
+        /// Comma-separated battery energies, kWh.
+        #[arg(long, value_delimiter = ',', required = true)] battery: Vec<f64>,
+        /// Comma-separated generator sizes, kVA (off_grid_generator workflow).
+        #[arg(long, value_delimiter = ',')] generator: Vec<f64>,
+        /// Largest acceptable loss of load probability (fraction).
+        #[arg(long, default_value_t = 0.01)] lolp: f64,
+    },
     /// Set fields: `/json/pointer=value` (value is JSON; bare words are strings).
     Set { file: PathBuf, #[arg(required = true)] assignments: Vec<String> },
     /// Switch design mode (never loses data).
@@ -55,10 +67,32 @@ enum Cmd {
     /// Explain the latest results (loss waterfall and monthly table).
     Explain { file: PathBuf },
     /// Generate the customer report (PDF or editable DOCX).
-    Report { file: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long, default_value = "en")] lang: String, #[arg(long, value_enum, default_value_t = Format::Pdf)] format: Format, #[arg(long, default_value = "")] designer: String,
+    Report { file: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long)] lang: Option<String>, #[arg(long, value_enum, default_value_t = Format::Pdf)] format: Format, #[arg(long, default_value = "")] designer: String,
         #[arg(long, value_enum, default_value_t = ReportLayout::CustomerExtended)] report_type: ReportLayout },
     /// Undo the last change.
     Undo { file: PathBuf },
+    /// Redo the last undone change (any new edit clears what can be redone).
+    Redo { file: PathBuf },
+    /// Restore a project from a backup made with `export` (refuses newer schemas; keeps an existing destination unless --overwrite).
+    Restore { backup: PathBuf, dest: PathBuf, #[arg(long)] overwrite: bool },
+    /// Import PVsyst .PAN (module) and .OND (inverter) files, or a folder of them, into a project (--file) and/or the user library (--library).
+    ImportEquipment { source: PathBuf, #[arg(long)] kind: Option<String>, #[arg(long)] file: Option<PathBuf>, #[arg(long)] library: Option<PathBuf> },
+    /// User equipment library: export, import (CSV/JSON with header mapping and duplicate detection).
+    #[command(subcommand)]
+    Library(LibraryCmd),
+    /// Catalog revisions newer than the ones pinned in the project, with a field-by-field diff.
+    EquipmentUpdates { file: PathBuf, #[arg(long)] catalog: Option<PathBuf> },
+    /// Update a pinned equipment record to a newer catalog revision.
+    UpdateEquipment { file: PathBuf, kind: String, id: String, #[arg(long)] to_version: Option<i64>, #[arg(long)] force: bool, #[arg(long)] catalog: Option<PathBuf> },
+    /// Project templates (design without results, weather or customer data).
+    #[command(subcommand)]
+    Template(TemplateCmd),
+    /// Defaults for new projects: `defaults` shows them, `defaults '{"albedo": 0.25}'` merges (null removes a key).
+    Defaults { value: Option<String>, #[arg(long)] replace: bool },
+    /// Recently opened or created projects.
+    Recent { #[arg(long, default_value_t = 10)] limit: usize, #[arg(long)] prune: bool },
+    /// List SolarCraft's example projects, or create them in a folder.
+    Examples { dir: Option<PathBuf>, #[arg(long)] overwrite: bool },
     /// Show the change history.
     History { file: PathBuf, #[arg(long, default_value_t = 20)] limit: usize },
     /// Write a compact portable copy.
@@ -71,6 +105,10 @@ enum Cmd {
     Load { file: PathBuf, source: PathBuf, #[arg(long, default_value = "kwh")] unit: String },
     /// Show the inverter/MPPT stringing and its checks.
     Stringing { file: PathBuf },
+    /// Bill of materials: modules, inverters, optimizers, batteries, cables, connectors, mounting and protection devices.
+    Bom { file: PathBuf },
+    /// Suggested protection devices (string fuses, DC isolators, AC breakers, RCDs, SPDs) with the rule behind each.
+    Protection { file: PathBuf },
     /// Energy balance, battery and grid totals of the latest run.
     Balance { file: PathBuf },
     /// Hours behind the totals: --day 172, --top import, or --start/--count.
@@ -108,6 +146,26 @@ enum Cmd {
     Scene { #[command(subcommand)] cmd: SceneCmd },
     /// Call any API method with JSON parameters (the same contract as the shells and MCP).
     Call { method: String, #[arg(default_value = "{}")] params: String },
+}
+
+#[derive(Subcommand)]
+enum LibraryCmd {
+    /// Write the library (or one kind) to JSON or CSV. --all-revisions makes a lossless JSON backup.
+    Export { output: PathBuf, #[arg(long, default_value = "json")] format: String, #[arg(long)] kind: Option<String>, #[arg(long)] all_revisions: bool, #[arg(long)] library: Option<PathBuf> },
+    /// Import a JSON or CSV file. --mapping '{"Voc [V]": "v_oc"}' maps headers; --restore puts a full JSON backup back.
+    Import { source: PathBuf, #[arg(long)] kind: Option<String>, #[arg(long)] mapping: Option<String>, #[arg(long, default_value = "skip")] on_duplicate: String, #[arg(long)] dry_run: bool, #[arg(long)] restore: bool, #[arg(long)] library: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum TemplateCmd {
+    /// Save the project's design as a template.
+    Save { file: PathBuf, name: String, #[arg(long, default_value = "")] description: String, #[arg(long)] dir: Option<PathBuf>, #[arg(long)] include_scene: bool, #[arg(long)] overwrite: bool },
+    /// List templates.
+    List { #[arg(long)] dir: Option<PathBuf> },
+    /// Create a new project from a template (id or file).
+    New { template: String, file: PathBuf, #[arg(long)] name: String, #[arg(long, allow_hyphen_values = true)] lat: f64, #[arg(long, allow_hyphen_values = true)] lon: f64, #[arg(long)] dir: Option<PathBuf> },
+    /// Delete a template.
+    Delete { id: String, #[arg(long)] dir: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -177,6 +235,21 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                 for w in &r.warnings { println!("note: {}", w.text); }
             });
         }
+        Cmd::Sizing { file, pv, battery, generator, lolp } => {
+            let r = app::sizing_ops::offgrid_sizing(&file, &serde_json::json!({"pv_kwp": pv, "battery_kwh": battery, "generator_kva": generator, "target_lolp": lolp}),
+                |f| { if !j { eprint!("\rSweeping… {:>3.0} %", f * 100.0); } true })?;
+            if !j { eprintln!(); }
+            print(j, &r, || {
+                let rows = r["candidates"].as_array().cloned().unwrap_or_default();
+                for (i, c) in rows.iter().enumerate() {
+                    let n = |k: &str| c[k].as_f64().unwrap_or(0.0);
+                    println!("{}{:>7.2} kWp {:>7.1} kWh{}  autonomy {:>6.2} %  LOLP {:.4}  generator {:>5} h  lifetime cost {:>10.0}",
+                        if r["recommended"].as_u64() == Some(i as u64) { "* " } else { "  " }, n("pv_kwp"), n("battery_kwh"),
+                        c["generator_kva"].as_f64().map_or(String::new(), |g| format!(" {g:>5.1} kVA")), n("autonomy_pct"), n("lolp"), n("generator_hours"), n("lifetime_cost"));
+                }
+                match r["recommended"].as_u64() { Some(_) => println!("* smallest design meeting LOLP <= {lolp}"), None => println!("No candidate meets LOLP <= {lolp}.") }
+            });
+        }
         Cmd::Explain { file } => {
             let r = app::latest_results(&file)?.ok_or_else(|| app::AppError { code: "NO_RESULTS", message: "No results yet. Run `solarcraft simulate` first.".into() })?;
             print(j, &serde_json::json!({"irradiance": r.irradiance_ledger, "energy": r.energy_ledger, "monthly": r.monthly, "manifest": r.manifest}), || explain(&r));
@@ -188,8 +261,94 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                 ReportLayout::CustomerExtended => app::ReportType::CustomerExtended,
                 ReportLayout::SystemPlanner => app::ReportType::SystemPlanner,
             };
+            let lang = lang.unwrap_or_else(app::projects_ops::default_report_language);
             let r = app::generate_report_for(&file, &out, f, &lang, &designer, report_type)?;
             print(j, &r, || println!("Wrote {} ({} kB, {})", r.path, r.bytes / 1024, r.lang));
+        }
+        Cmd::Redo { file } => { match app::redo(&file)? { Some(_) => println!("Redone."), None => println!("Nothing to redo.") } }
+        Cmd::Restore { backup, dest, overwrite } => {
+            let r = api("restore_backup", json!({"source": backup, "file": dest, "overwrite": overwrite}))?;
+            print(j, &r, || println!("Restored {} ({} blobs, {} changes)", dest.display(), r["blobs"], r["changes"]));
+        }
+        Cmd::ImportEquipment { source, kind, file, library } => {
+            let mut p = json!({"source": source, "kind": kind});
+            if let Some(f) = file { p["file"] = json!(f); }
+            if let Some(l) = library { p["library"] = json!(l); }
+            let r = api("import_equipment_file", p)?;
+            print(j, &r, || {
+                for i in r["items"].as_array().into_iter().flatten() {
+                    println!("{:<8} {} ({} {}), {}", i["kind"].as_str().unwrap_or(""), i["record"]["id"].as_str().unwrap_or(""), i["record"]["manufacturer"].as_str().unwrap_or(""), i["record"]["model"].as_str().unwrap_or(""), i["encoding"].as_str().unwrap_or(""));
+                    for w in i["warnings"].as_array().into_iter().flatten() { println!("    warning: {}", w.as_str().unwrap_or("")); }
+                    let ig = i["ignored_keys"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                    if !ig.is_empty() { println!("    not imported: {ig}"); }
+                }
+                for x in r["errors"].as_array().into_iter().flatten() { println!("ERROR    {}: {}", x["file"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or("")); }
+            });
+        }
+        Cmd::Library(cmd) => match cmd {
+            LibraryCmd::Export { output, format, kind, all_revisions, library } => {
+                let mut p = json!({"output": output, "format": format, "kind": kind, "all_revisions": all_revisions});
+                if let Some(l) = library { p["library"] = json!(l); }
+                let r = api("library_export", p)?;
+                print(j, &r, || println!("Wrote {} ({} records, {} bytes)", output.display(), r["records"], r["bytes"]));
+            }
+            LibraryCmd::Import { source, kind, mapping, on_duplicate, dry_run, restore, library } => {
+                let mut p = json!({"source": source, "kind": kind, "on_duplicate": on_duplicate, "dry_run": dry_run});
+                if let Some(m) = mapping { p["mapping"] = serde_json::from_str(&m).map_err(|x| app::AppError { code: "INVALID_ARGUMENT", message: format!("mapping: {x}") })?; }
+                if restore { p["mode"] = json!("restore"); }
+                if let Some(l) = library { p["library"] = json!(l); }
+                let r = api("library_import_data", p)?;
+                print(j, &r, || {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                });
+            }
+        },
+        Cmd::EquipmentUpdates { file, catalog } => {
+            let r = api("equipment_updates", json!({"file": file, "catalog": catalog}))?;
+            print(j, &r, || {
+                for u in r["updates"].as_array().into_iter().flatten() {
+                    println!("{} {} [{}]: catalog revision {} -> {} ({} fields){}", u["kind"].as_str().unwrap_or(""), u["name"].as_str().unwrap_or(""), u["id"].as_str().unwrap_or(""), u["pinned_version"], u["latest_version"], u["changed_fields"], if u["locally_modified"] == Value::Bool(true) { "  [edited in this project]" } else { "" });
+                    for c in u["changes"].as_array().into_iter().flatten() { println!("    {:<28} {} -> {}", c["path"].as_str().unwrap_or(""), c["old"], c["new"]); }
+                }
+                println!("{} update(s), {} up to date", r["updates"].as_array().map_or(0, Vec::len), r["up_to_date"]);
+            });
+        }
+        Cmd::UpdateEquipment { file, kind, id, to_version, force, catalog } => {
+            let r = api("apply_equipment_update", json!({"file": file, "kind": kind, "id": id, "to_version": to_version, "force": force, "catalog": catalog}))?;
+            print(j, &r, || println!("Updated {} {} to revision {} ({} fields changed). Re-run the simulation.", kind, r["new_id"].as_str().unwrap_or(""), r["to_version"], r["changes"].as_array().map_or(0, Vec::len)));
+        }
+        Cmd::Template(cmd) => match cmd {
+            TemplateCmd::Save { file, name, description, dir, include_scene, overwrite } => {
+                let r = api("save_template", json!({"file": file, "name": name, "description": description, "dir": dir, "include_scene": include_scene, "overwrite": overwrite}))?;
+                print(j, &r, || println!("Saved template {} ({})", r["name"].as_str().unwrap_or(""), r["file"].as_str().unwrap_or("")));
+            }
+            TemplateCmd::List { dir } => {
+                let r = api("list_templates", json!({"dir": dir}))?;
+                print(j, &r, || for t in r["templates"].as_array().into_iter().flatten() { println!("{:<28} {}{}", t["id"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""), if t["usable"] == Value::Bool(false) { "  (needs a newer SolarCraft)" } else { "" }); });
+            }
+            TemplateCmd::New { template, file, name, lat, lon, dir } => {
+                let r = api("create_from_template", json!({"template": template, "file": file, "name": name, "latitude": lat, "longitude": lon, "dir": dir}))?;
+                print(j, &r, || println!("Created {} from template {}", file.display(), r["template"].as_str().unwrap_or("")));
+            }
+            TemplateCmd::Delete { id, dir } => { let r = api("delete_template", json!({"id": id, "dir": dir}))?; print(j, &r, || println!("Deleted template {id}")); }
+        },
+        Cmd::Defaults { value, replace } => {
+            let r = match value {
+                Some(v) => api("set_user_defaults", json!({"defaults": serde_json::from_str::<Value>(&v).map_err(|x| app::AppError { code: "INVALID_ARGUMENT", message: format!("defaults: {x}") })?, "replace": replace}))?,
+                None => api("user_defaults", json!({}))?,
+            };
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+        }
+        Cmd::Recent { limit, prune } => {
+            let r = api("recent_projects", json!({"limit": limit, "prune": prune}))?;
+            print(j, &r, || for p in r["projects"].as_array().into_iter().flatten() { println!("{}  {}{}", p["name"].as_str().unwrap_or(""), p["path"].as_str().unwrap_or(""), if p["exists"] == Value::Bool(false) { "  (missing)" } else { "" }); });
+        }
+        Cmd::Examples { dir, overwrite } => {
+            let r = api("example_projects", json!({"dir": dir, "overwrite": overwrite}))?;
+            print(j, &r, || {
+                for x in r["examples"].as_array().into_iter().flatten() { println!("{:<30} {}", x["id"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or("")); }
+                for x in r["created"].as_array().into_iter().flatten() { println!("Created {}", x["file"].as_str().unwrap_or("")); }
+            });
         }
         Cmd::Undo { file } => { match app::undo(&file)? { Some(_) => println!("Undone."), None => println!("Nothing to undo.") } }
         Cmd::History { file, limit } => { for (seq, op, at) in app::history(&file, limit)? { println!("{seq:>5}  {at}  {op}"); } }
@@ -219,6 +378,25 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                     }
                 }
                 issues(&r["issues"]);
+            });
+        }
+        Cmd::Bom { file } => {
+            let r = app::bom_ops::bill_of_materials(&file)?;
+            print(j, &r, || {
+                println!("{:<18} {:<14} {:<42} {:>9} {:<4} Source", "Category", "Manufacturer", "Model", "Quantity", "Unit");
+                for l in r["lines"].as_array().into_iter().flatten() {
+                    println!("{:<18} {:<14} {:<42} {:>9} {:<4} {}", l["category"].as_str().unwrap_or(""), l["manufacturer"].as_str().unwrap_or(""),
+                        l["model"].as_str().unwrap_or(""), l["quantity"], l["unit"].as_str().unwrap_or(""), l["source"].as_str().unwrap_or(""));
+                }
+            });
+        }
+        Cmd::Protection { file } => {
+            let r = app::bom_ops::protection_devices(&file)?;
+            print(j, &r, || {
+                for d in r["devices"].as_array().into_iter().flatten() {
+                    println!("{:<12} {:<28} x{:<3} {}{}", d["kind"].as_str().unwrap_or(""), d["unit_name"].as_str().unwrap_or(""), d["quantity"],
+                        d["designation"].as_str().unwrap_or(""), d["note"].as_str().filter(|n| !n.is_empty()).map(|n| format!("  [{n}]")).unwrap_or_default());
+                }
             });
         }
         Cmd::Balance { file } => {
@@ -300,7 +478,7 @@ enum SceneCmd {
     View { file: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long, default_value = "material")] color_by: String, #[arg(long, default_value_t = 25.0)] yaw: f64, #[arg(long, default_value_t = 35.0)] pitch: f64 },
     /// Per-module shading of the latest run.
     Shading { file: PathBuf },
-    /// Export: glb, gltf, obj, dxf, ifc, igz or json (from the extension or --format).
+    /// Export: glb, gltf, obj, dxf, ifc, igz, dae (COLLADA) or json (from the extension or --format).
     Export { file: PathBuf, out: PathBuf, #[arg(long)] format: Option<String> },
     /// Import a CAD/BIM/mesh file (--relink updates objects from the same file).
     Import { file: PathBuf, source: PathBuf, #[arg(long)] relink: bool, #[arg(long)] preview: bool, #[arg(long, default_value = "{}")] options: String },

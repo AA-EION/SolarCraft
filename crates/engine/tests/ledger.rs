@@ -138,7 +138,7 @@ fn dispatch_fixture(coupling: solarcraft_model::plant::Coupling) -> Project {
         charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
         grid_charge_backup: false,
         grid_service: GridService::ExportWindow { start_hour: 0, end_hour: 24, power_kw: 4.0 },
-        outages: vec![], generator_id: None, timed_charge: None, timed_discharge: None,
+        outages: vec![], generator_id: None, timed_charge: None, timed_discharge: None, strategy: Default::default(),
     });
     project
 }
