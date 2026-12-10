@@ -6,6 +6,9 @@
 //! midpoint for hourly means. Importers convert their source conventions.
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod import;
+pub use import::{detect_format, parse_generic_csv, parse_generic_csv_years, parse_tmy3, weather_year, CsvOptions, Stamp, TextFormat};
+
 /// JSON has no NaN: missing values serialise as `null`; read them back as NaN.
 fn f64_or_nan<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))

@@ -35,10 +35,12 @@ fn v<T: serde::Serialize>(x: &T) -> Value { serde_json::to_value(x).unwrap_or(Va
 
 pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
-    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather",
+    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "import_horizon", "set_horizon", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
-    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "stringing", "set_stringing", "results_summary", "results_hours",
+    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "results_summary", "results_hours",
     "cash_flow", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
+    "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
+    "report_picture_add", "report_picture_update", "report_picture_remove", "report_picture_list",
     "report_preview", "catalog_audit", "catalog_import", "catalog_search", "catalog_details", "catalog_history", "catalog_pin", "catalog_apply_tariff", "catalog_coverage", "library_list", "library_get", "library_save", "library_delete", "library_history", "library_pin", "library_import", "library_import_workbook", "library_count",
 ];
 
@@ -87,7 +89,35 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             if params.get("confirm_network").and_then(Value::as_bool) != Some(true) { return Err(AppError { code: "CONSENT_REQUIRED", message: "confirm_network must be true: sends the site coordinates to PVGIS".into() }); }
             Ok(v(&app::fetch_weather_pvgis(&path(params, "file")?)?))
         }
-        "import_weather" => Ok(v(&app::import_weather(&path(params, "file")?, &path(params, "source")?)?)),
+        "import_weather" => {
+            // {file, source, format?: auto|epw|pvgis|tmy3|csv|wbv, utc_offset_h?, timestamp?: start|mid|end, year?} — options matter for generic CSV.
+            let options = app::climate_ops::WeatherImportOptions::from_params(params)?;
+            Ok(v(&app::climate_ops::import_weather_with(&path(params, "file")?, &path(params, "source")?, &options)?))
+        }
+        "import_weather_years" => {
+            // {file, sources: [paths], replace?: false, years?: [labels], + the import_weather options}
+            let sources: Vec<PathBuf> = arg(params, "sources")?.as_array().ok_or_else(|| bad("'sources' must be an array of paths"))?
+                .iter().map(|x| x.as_str().map(PathBuf::from).ok_or_else(|| bad("'sources' must be an array of paths"))).collect::<Result<_, _>>()?;
+            let options = app::climate_ops::WeatherImportOptions::from_params(params)?;
+            app::climate_ops::import_weather_years(&path(params, "file")?, &sources, &options, params.get("replace").and_then(Value::as_bool).unwrap_or(false))
+        }
+        "simulate_years" => Ok(v(&app::climate_ops::simulate_years(&path(params, "file")?, params.get("include_primary").and_then(Value::as_bool).unwrap_or(false), progress)?)),
+        "yield_uncertainty" => app::climate_ops::yield_uncertainty(&path(params, "file")?, params),
+        "import_horizon" => {
+            // {file, source, format?: auto|csv|pvsyst_hor|two_column, azimuth_convention?: auto|north|south, label?}
+            app::climate_ops::import_horizon(&path(params, "file")?, &path(params, "source")?, params.get("format").and_then(Value::as_str).unwrap_or("auto"),
+                params.get("azimuth_convention").and_then(Value::as_str).unwrap_or("auto"), params.get("label").and_then(Value::as_str))
+        }
+        "set_horizon" => {
+            // {file, points: [[azimuth_deg, elevation_deg], ...] | null, source?}
+            let points = match arg(params, "points")? { Value::Null => None, other => Some(serde_json::from_value(other.clone()).map_err(|x| bad(format!("points: {x}")))?) };
+            app::climate_ops::set_horizon(&path(params, "file")?, points, params.get("source").and_then(Value::as_str).unwrap_or("manual"))
+        }
+        "set_albedo_monthly" => {
+            // {file, values: [12 numbers, January first] | null}
+            let values = match arg(params, "values")? { Value::Null => None, other => Some(serde_json::from_value(other.clone()).map_err(|x| bad(format!("values must be 12 numbers: {x}")))?) };
+            app::climate_ops::set_albedo_monthly(&path(params, "file")?, values)
+        }
         "set_roof" => {
             // {file, array?: 0, outline: [[x,y],...] | null, obstacles?: [[[x,y],...]], params?: {...}}
             let file = path(params, "file")?;
@@ -124,9 +154,18 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             let m: app::ModuleInput = serde_json::from_value(arg(params, "module")?.clone()).map_err(|e| AppError { code: "INVALID_ARGUMENT", message: format!("module: {e}") })?;
             Ok(v(&app::add_module(&path(params, "file")?, m)?))
         }
-        "simulate" => { let r = app::simulate(&path(params, "file")?, progress)?; Ok(summary(&r)) }
-        "results_summary" => match app::latest_results(&path(params, "file")?)? { Some(r) => Ok(summary(&r)), None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }) },
+        "simulate" => { let file = path(params, "file")?; let r = app::simulate(&file, progress)?; Ok(with_environment(&file, &r, summary(&r))) }
+        "results_summary" => match app::latest_results(&path(params, "file")?)? { Some(r) => Ok(with_environment(&path(params, "file")?, &r, summary(&r))), None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }) },
         "results_hours" => app::plant_ops::results_hours(&path(params, "file")?, params),
+        "export_results" => app::results_export::export_results(&path(params, "file")?, params),
+        "results_channels" => app::results_export::channels(&path(params, "file")?),
+        "results_heatmap" => app::results_export::heatmap(&path(params, "file")?, params),
+        "results_environment" => app::results_export::environment(&path(params, "file")?),
+        "iv_curves" => app::curves::iv_curves(&path(params, "file")?, params),
+        "report_picture_add" => app::pictures::add(&path(params, "file")?, params),
+        "report_picture_update" => app::pictures::update(&path(params, "file")?, params),
+        "report_picture_remove" => app::pictures::remove(&path(params, "file")?, params),
+        "report_picture_list" => app::pictures::list(&path(params, "file")?, params),
         "cash_flow" => match app::latest_results(&path(params, "file")?)? { Some(r) => Ok(v(&r.finance)), None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }) },
         "workflow_get" => Ok(app::planning::workflow(&app::get_project(&path(params, "file")?)?)),
         "workflow_set" => {
@@ -183,6 +222,11 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
                 app::plant_ops::import_load_for(&file, &source, unit, island)
             }
         },
+        "import_prices" => {
+            // {file, kind: "import"|"export", source?: csv (omit to remove the series), unit?: "kwh"|"mwh"}
+            let source = params.get("source").and_then(Value::as_str).map(PathBuf::from);
+            app::plant_ops::import_prices(&path(params, "file")?, source.as_deref(), &s(params, "kind")?, params.get("unit").and_then(Value::as_str).unwrap_or("kwh"))
+        }
         "stringing" => app::plant_ops::stringing(&path(params, "file")?),
         "set_stringing" => {
             // {file, manual: bool, inverters?: [...]} — manual=false returns to derived stringing.
@@ -207,7 +251,7 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         "library_count" => Ok(json!({"path": lib_path(params), "kinds": app::userlib::count(&lib_path(params))?.into_iter().map(|(k, n)| json!({"kind": k, "count": n})).collect::<Vec<_>>()})),
         "library_import" => Ok(json!({"items": app::userlib::import_file(&lib_path(params), &path(params, "source")?, params.get("source_kind").and_then(Value::as_str).unwrap_or("imported"))?})),
         "explain" => match app::latest_results(&path(params, "file")?)? {
-            Some(r) => Ok(json!({"annual": r.annual, "irradiance_kwh_m2": r.irradiance_ledger, "energy_kwh": r.energy_ledger, "monthly": r.monthly, "manifest": r.manifest, "warnings": r.warnings, "balance": r.balance, "electrical": r.electrical, "array_irradiation": r.array_irradiation})),
+            Some(r) => Ok(with_environment(&path(params, "file")?, &r, json!({"annual": r.annual, "irradiance_kwh_m2": r.irradiance_ledger, "energy_kwh": r.energy_ledger, "monthly": r.monthly, "manifest": r.manifest, "warnings": r.warnings, "balance": r.balance, "electrical": r.electrical, "array_irradiation": r.array_irradiation}))),
             None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }),
         },
         "export_report" => {
@@ -264,6 +308,12 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         "history" => Ok(json!({"changes": app::history(&path(params, "file")?, 50)?.into_iter().map(|(seq, op, at)| json!({"seq": seq, "op": op, "at_unix": at})).collect::<Vec<_>>()})),
         _ => Err(AppError { code: "UNKNOWN_METHOD", message: format!("unknown method '{method}'") }),
     }
+}
+
+/// Add the environmental outputs (avoided CO2 for the project's emission factor) to a results object.
+fn with_environment(file: &std::path::Path, r: &solarcraft_engine::SimResult, mut out: Value) -> Value {
+    if let Ok(project) = app::get_project(file) { out["environment"] = v(&solarcraft_report::environment::compute(&project, r)); }
+    out
 }
 
 /// Compact result summary (hourly series are fetched with `results_hours`).

@@ -217,3 +217,105 @@ pub fn roof_plan(face: &solarcraft_geometry::layout::RoofFace, modules: &[solarc
     s.push_str("</svg>");
     s
 }
+
+/// First day (0-based) of each month in the 365-day reference year.
+const MONTH_START: [usize; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+/// Sequential single-hue ramp (light to dark teal, matching the report palette).
+const RAMP: [(f64, [f64; 3]); 3] = [(0.0, [241.0, 245.0, 244.0]), (0.5, [74.0, 163.0, 162.0]), (1.0, [11.0, 61.0, 68.0])];
+const RAMP_LEVELS: usize = 32;
+
+fn ramp_color(level: usize) -> String {
+    let t = level as f64 / (RAMP_LEVELS - 1) as f64;
+    let (a, b) = if t <= RAMP[1].0 { (RAMP[0], RAMP[1]) } else { (RAMP[1], RAMP[2]) };
+    let u = ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+    let ch = |i: usize| (a.1[i] + (b.1[i] - a.1[i]) * u).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", ch(0), ch(1), ch(2))
+}
+
+fn legend_decimals(max: f64) -> usize { if max >= 100.0 { 0 } else if max >= 10.0 { 1 } else { 2 } }
+
+/// Carpet plot of one hourly channel: day of the year across, hour of the day down
+/// (hour 0 at the top), colour for the value, with a colour scale on the right.
+/// `grid[day][hour]`. Equal neighbouring colours are merged, so the SVG stays small.
+#[allow(clippy::needless_range_loop)] // the hour indexes every day's row
+pub fn heatmap(grid: &[[f64; 24]], unit: &str, months: [&str; 12], lang: Lang) -> String {
+    let (w, h, left, right, top, bottom) = (640.0, 300.0, 36.0, 88.0, 12.0, 26.0);
+    let days = grid.len().max(1);
+    let (pw, ph) = (w - left - right, h - top - bottom);
+    let cells = || grid.iter().flat_map(|day| day.iter().copied()).filter(|v| v.is_finite());
+    let lo = cells().fold(0.0f64, f64::min);
+    let hi = cells().fold(0.0f64, f64::max);
+    let hi = if hi > lo { hi } else { lo + 1.0 };
+    let level = |v: f64| (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * (RAMP_LEVELS - 1) as f64).round() as usize;
+    let (cw, ch) = (pw / days as f64, ph / 24.0);
+    let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}" shape-rendering="crispEdges">"#);
+    for hour in 0..24 {
+        let y = top + ch * hour as f64;
+        let mut day = 0;
+        while day < days {
+            let current = level(grid[day][hour]);
+            let mut end = day + 1;
+            while end < days && level(grid[end][hour]) == current { end += 1; }
+            let _ = write!(s, r#"<rect x="{:.2}" y="{y:.2}" width="{:.2}" height="{:.2}" fill="{}"/>"#, left + cw * day as f64, cw * (end - day) as f64 + 0.3, ch + 0.3, ramp_color(current));
+            day = end;
+        }
+    }
+    s.push_str(r#"<g shape-rendering="auto">"#);
+    for hour in [0usize, 6, 12, 18, 24] {
+        let y = top + ch * hour as f64;
+        let _ = write!(s, r#"<text x="{}" y="{:.1}" font-size="10" fill="{MUTED}" text-anchor="end">{hour}</text><line x1="{}" x2="{left}" y1="{y:.1}" y2="{y:.1}" stroke="{MUTED}"/>"#, left - 6.0, y + 3.5, left - 3.0);
+    }
+    for (month, name) in months.iter().enumerate() {
+        let start = MONTH_START[month].min(days);
+        let end = MONTH_START.get(month + 1).copied().unwrap_or(days).min(days);
+        let x = left + cw * (start + end) as f64 / 2.0;
+        let _ = write!(s, r#"<text x="{x:.1}" y="{:.1}" font-size="10" fill="{INK}" text-anchor="middle">{}</text>"#, h - bottom + 14.0, esc(name));
+        if month > 0 { let tick = left + cw * start as f64; let _ = write!(s, r#"<line x1="{tick:.1}" x2="{tick:.1}" y1="{:.1}" y2="{:.1}" stroke="{MUTED}"/>"#, h - bottom, h - bottom + 3.0); }
+    }
+    let bar_x = w - right + 22.0;
+    let bar_h = ph;
+    for step in 0..RAMP_LEVELS {
+        let y = top + bar_h * (1.0 - (step + 1) as f64 / RAMP_LEVELS as f64);
+        let _ = write!(s, r#"<rect x="{bar_x}" y="{y:.2}" width="12" height="{:.2}" fill="{}" shape-rendering="crispEdges"/>"#, bar_h / RAMP_LEVELS as f64 + 0.3, ramp_color(step));
+    }
+    let digits = legend_decimals(hi.abs().max(lo.abs()));
+    let _ = write!(s, r#"<text x="{}" y="{:.1}" font-size="10" fill="{INK}">{}</text><text x="{}" y="{:.1}" font-size="10" fill="{INK}">{}</text><text x="{bar_x}" y="{:.1}" font-size="10" fill="{MUTED}">{}</text>"#,
+        bar_x + 16.0, top + 8.0, esc(&lang.num(hi, digits)), bar_x + 16.0, top + bar_h, esc(&lang.num(lo, digits)), top - 2.0, esc(unit));
+    s.push_str("</g></svg>");
+    s
+}
+
+/// Daily totals over the year (one value per day) as lines with a legend. Up to four series.
+pub fn daily_lines(series: &[(String, Vec<f64>)], unit: &str, months: [&str; 12], lang: Lang) -> String {
+    let colors = [BAR, "#2563eb", LOSS, "#a16207"];
+    let (w, h, left, right, top, bottom) = (640.0, 230.0, 56.0, 12.0, 14.0, 52.0);
+    let days = series.iter().map(|(_, values)| values.len()).max().unwrap_or(365).max(2);
+    let max = series.iter().flat_map(|(_, values)| values.iter().copied()).filter(|v| v.is_finite()).fold(0.0f64, f64::max).max(1.0);
+    let step = nice_step(max);
+    let ymax = (max / step).ceil() * step;
+    let x = |day: usize| left + (w - left - right) * day as f64 / (days - 1) as f64;
+    let y = |value: f64| top + (h - top - bottom) * (1.0 - value / ymax);
+    let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}">"#);
+    let mut v = 0.0;
+    while v <= ymax + 1e-9 {
+        let yy = y(v);
+        let _ = write!(s, r#"<line x1="{left}" x2="{}" y1="{yy:.1}" y2="{yy:.1}" stroke="{GRID}"/><text x="{}" y="{:.1}" font-size="10" fill="{MUTED}" text-anchor="end">{}</text>"#, w - right, left - 6.0, yy + 3.5, esc(&lang.num(v, 0)));
+        v += step;
+    }
+    let _ = write!(s, r#"<text x="{}" y="{:.1}" font-size="10" fill="{MUTED}">{}</text>"#, 4, top - 3.0, esc(unit));
+    for (month, name) in months.iter().enumerate() {
+        let start = MONTH_START[month].min(days - 1);
+        let end = MONTH_START.get(month + 1).copied().unwrap_or(days).min(days - 1);
+        let _ = write!(s, r#"<text x="{:.1}" y="{:.1}" font-size="10" fill="{INK}" text-anchor="middle">{}</text>"#, (x(start) + x(end)) / 2.0, h - bottom + 14.0, esc(name));
+    }
+    for (index, (label, values)) in series.iter().enumerate() {
+        let color = colors[index % colors.len()];
+        let _ = write!(s, r#"<polyline fill="none" stroke="{color}" stroke-width="1.4" stroke-linejoin="round" points=""#);
+        for (day, value) in values.iter().enumerate() { let _ = write!(s, "{:.1},{:.1} ", x(day), y(*value)); }
+        s.push_str("\"/>");
+        let lx = left + 150.0 * index as f64;
+        let _ = write!(s, r#"<rect x="{lx}" y="{}" width="9" height="9" fill="{color}"/><text x="{}" y="{}" font-size="11" fill="{INK}">{}</text>"#, h - 14.0, lx + 14.0, h - 6.0, esc(label));
+    }
+    s.push_str("</svg>");
+    s
+}

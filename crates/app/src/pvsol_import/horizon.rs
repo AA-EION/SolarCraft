@@ -23,15 +23,8 @@ pub(super) fn read(area: Node<'_, '_>) -> Result<Option<SiteShade>, &'static str
     points.dedup();
     if points.len() < 2 || points.windows(2).any(|pair| pair[0].0 == pair[1].0) { return Err(invalid); }
 
-    let first = points[0];
-    let last = points[points.len() - 1];
-    let elevation_deg = (0..360).map(|degree| {
-        let az = f64::from(degree);
-        let i = points.partition_point(|p| p.0 <= az);
-        let a = if i == 0 { (last.0 - 360.0, last.1) } else { points[i - 1] };
-        let b = points.get(i).copied().unwrap_or((first.0 + 360.0, first.1));
-        a.1 + (b.1 - a.1) * (az - a.0) / (b.0 - a.0)
-    }).collect();
+    let pairs: Vec<[f64; 2]> = points.iter().map(|p| [p.0, p.1]).collect();
+    let elevation_deg = solarcraft_model::climate::interpolate_horizon_360(&pairs);
     Ok(Some(SiteShade::Horizon { elevation_deg }))
 }
 

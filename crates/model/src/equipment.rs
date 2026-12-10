@@ -113,6 +113,15 @@ impl ModuleSpec {
         }
         Ok(())
     }
+    /// Empirical part-load model from the STC and low-irradiance datasheet points, when both are usable.
+    pub fn empirical(&self) -> Option<solarcraft_pv::empirical::EmpiricalRef> {
+        let ll = self.low_light.as_ref()?;
+        solarcraft_pv::empirical::EmpiricalRef::new(solarcraft_pv::empirical::EmpiricalPoints {
+            v_oc: self.v_oc, i_sc: self.i_sc, v_mp: self.v_mp, i_mp: self.i_mp,
+            g_part: ll.irradiance_w_m2, v_oc_part: ll.v_oc, i_sc_part: ll.i_sc, v_mp_part: ll.v_mp, i_mp_part: ll.i_mp,
+            beta_voc: self.beta_voc, alpha_sc: self.alpha_sc, gamma: self.gamma_pmp / 100.0,
+        }, self.desoto()?)
+    }
     pub fn desoto(&self) -> Option<DeSotoRef> {
         self.model_params.as_ref().map(|m| DeSotoRef { alpha_sc: self.alpha_sc, a_ref: m.a_ref, i_l_ref: m.i_l_ref, i_o_ref: m.i_o_ref, r_sh_ref: m.r_sh_ref, r_s: m.r_s, eg_ref: 1.121, d_eg_dt: -0.0002677, adjust: m.adjust })
     }

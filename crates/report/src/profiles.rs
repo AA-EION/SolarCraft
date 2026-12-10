@@ -60,6 +60,57 @@ pub(crate) fn add_roof_photo(view: &mut View, caption: String, svg: String) {
     view.contents.insert(index, section);
 }
 
+/// Pictures the user attached to the project (extended and planner reports only).
+pub(crate) fn add_picture(view: &mut View, caption: String, svg: String) {
+    if view.report_type == ReportType::CustomerShort { return; }
+    let lang = crate::i18n::Lang::parse(&view.lang).unwrap_or(crate::i18n::Lang::En);
+    let index = view.contents.iter().position(|section| section.id == "pictures");
+    let mut section = index.map(|i| view.contents.remove(i))
+        .unwrap_or_else(|| ContentSection::new("pictures", tr(lang, "Pictures", "Imágenes", "Bilder", "Imagens")));
+    section.figure(svg, caption, view);
+    let index = index.unwrap_or_else(|| view.contents.iter().position(|s| matches!(s.id, "notes" | "run")).unwrap_or(view.contents.len()));
+    view.contents.insert(index, section);
+}
+
+fn mass(l: crate::i18n::Lang, kg: f64) -> String {
+    if kg >= 10_000.0 { format!("{} t", l.num(kg / 1000.0, 1)) } else { format!("{} kg", l.num(kg, 0)) }
+}
+
+/// Avoided CO2 (all report types), with its counting convention and optional equivalents.
+fn environment_section(input: &ReportInput) -> ContentSection {
+    let l = input.lang;
+    let n = |value: f64, digits| l.num(value, digits);
+    let e = crate::environment::compute(input.project, input.result);
+    let mut section = ContentSection::new("environment", tr(l, "Environmental benefit", "Beneficio ambiental", "Umweltnutzen", "Benefício ambiental"));
+    let mut rows = vec![
+        [tr(l, "Grid emission factor", "Factor de emisión de la red", "Emissionsfaktor des Stromnetzes", "Fator de emissão da rede"), format!("{} g CO2/kWh", n(e.grid_co2_g_per_kwh, 0))],
+        [tr(l, "PV energy used on site", "Energía FV usada en el sitio", "Vor Ort genutzte PV-Energie", "Energia FV usada no local"), format!("{} kWh", n(e.used_on_site_kwh, 0))],
+        [tr(l, "PV energy exported", "Energía FV exportada", "Eingespeiste PV-Energie", "Energia FV exportada"), format!("{} kWh", n(e.exported_kwh, 0))],
+        [tr(l, "CO2 avoided per year", "CO2 evitado por año", "Vermiedenes CO2 pro Jahr", "CO2 evitado por ano"), mass(l, e.avoided_kg_per_year)],
+        [format!("{} ({} {})", tr(l, "CO2 avoided over the lifetime", "CO2 evitado durante la vida útil", "Vermiedenes CO2 über die Lebensdauer", "CO2 evitado durante a vida útil"),
+            e.lifetime_years, tr(l, "years", "años", "Jahre", "anos")), mass(l, e.avoided_kg_lifetime)],
+    ];
+    if let Some(q) = &e.equivalents {
+        rows.push([tr(l, "Equivalent car distance per year", "Distancia equivalente en coche por año", "Entsprechende Autofahrstrecke pro Jahr", "Distância equivalente de carro por ano"), format!("{} km", n(q.car_km_per_year, 0))]);
+        rows.push([tr(l, "Trees absorbing the yearly CO2", "Árboles que absorben el CO2 anual", "Bäume, die das jährliche CO2 aufnehmen", "Árvores que absorvem o CO2 anual"), n(q.trees_equivalent, 0)]);
+    }
+    section.table(vec![], rows);
+    let mut note = tr(l,
+        "Counted: PV energy used on site plus exported (generation less curtailment) times the grid emission factor. The lifetime figure repeats the simulated year with the yearly module degradation; emissions from manufacturing the plant are not deducted.",
+        "Se cuenta la energía FV usada en el sitio más la exportada (generación menos recortes) por el factor de emisión de la red. La cifra de vida útil repite el año simulado con la degradación anual de los módulos; no se descuentan las emisiones de fabricación de la planta.",
+        "Gezählt wird die vor Ort genutzte plus die eingespeiste PV-Energie (Erzeugung abzüglich Abregelung) mal Emissionsfaktor. Der Wert über die Lebensdauer wiederholt das simulierte Jahr mit der jährlichen Modulalterung; Emissionen der Anlagenherstellung werden nicht abgezogen.",
+        "Conta-se a energia FV usada no local mais a exportada (geração menos cortes) vezes o fator de emissão da rede. O valor da vida útil repete o ano simulado com a degradação anual dos módulos; as emissões da fabricação da usina não são descontadas.");
+    if let Some(q) = &e.equivalents {
+        note.push(' ');
+        note.push_str(&tr(l, &format!("Equivalents assume {} g CO2/km for a car and {} kg CO2 absorbed per tree and year.", n(q.car_g_co2_per_km, 0), n(q.tree_kg_co2_per_year, 0)),
+            &format!("Las equivalencias suponen {} g CO2/km por coche y {} kg CO2 absorbidos por árbol y año.", n(q.car_g_co2_per_km, 0), n(q.tree_kg_co2_per_year, 0)),
+            &format!("Die Gleichwerte nehmen {} g CO2/km je Auto und {} kg CO2 Aufnahme je Baum und Jahr an.", n(q.car_g_co2_per_km, 0), n(q.tree_kg_co2_per_year, 0)),
+            &format!("As equivalências supõem {} g CO2/km por carro e {} kg CO2 absorvidos por árvore e ano.", n(q.car_g_co2_per_km, 0), n(q.tree_kg_co2_per_year, 0))));
+    }
+    section.text(note);
+    section
+}
+
 pub(crate) fn compose(view: &mut View, input: &ReportInput) {
     use ReportType::*;
     let l = input.lang;
@@ -126,6 +177,7 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
         view.contents.push(content);
     }
 
+    view.contents.push(environment_section(input));
     if !short {
         crate::detail::results(view, input);
         let mut losses = ContentSection::new("losses", view.s["losses"]);

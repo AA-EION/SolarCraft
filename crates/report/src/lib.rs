@@ -2,8 +2,10 @@
 //! Customer reports. A locale-formatted view model ([`View`]) is built once
 //! from the project and results; the PDF renderer (Typst, original template)
 //! and the editable DOCX writer both consume it, so the formats cannot drift.
+pub mod channels;
 pub mod charts;
 pub mod docx;
+pub mod environment;
 pub mod i18n;
 pub mod pdf;
 mod profiles;
@@ -218,6 +220,7 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
             solarcraft_model::PvModel::SingleDiode => s["single_diode"],
             solarcraft_model::PvModel::TwoDiode => s["two_diode"],
             solarcraft_model::PvModel::TwoDiodePvsol => s["two_diode_pvsol"],
+            solarcraft_model::PvModel::PvsolEmpirical => s["pvsol_empirical"],
         }),
         notes: r.warnings.iter().filter(|w| w.code != "HORIZON_IN_WEATHER").map(|w| match w.code.as_str() {
             "NEAR_SHADING" => s["note_shading"].replace("%S%", &w.subject),
@@ -248,6 +251,19 @@ impl View {
     pub fn add_roof_photo(&mut self, caption: String, svg: String) {
         profiles::add_roof_photo(self, caption, svg);
     }
+
+    /// Add an attached picture (see [`picture_svg`]) to the "Pictures" section; ignored in the short report.
+    pub fn add_picture(&mut self, caption: String, svg: String) {
+        profiles::add_picture(self, caption, svg);
+    }
+}
+
+/// An SVG that shows an embedded PNG or JPEG at its aspect ratio (longest side 800 units).
+pub fn picture_svg(mime: &str, bytes: &[u8], width_px: u32, height_px: u32) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let scale = 800.0 / f64::from(width_px.max(height_px).max(1));
+    let (w, h) = ((f64::from(width_px) * scale).round(), (f64::from(height_px) * scale).round());
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><image x="0" y="0" width="{w}" height="{h}" preserveAspectRatio="xMidYMid meet" xlink:href="data:{mime};base64,{}"/></svg>"#, STANDARD.encode(bytes))
 }
 
 /// Plant sections: every value is read from the stored run (traceable via the run's inputs hash).

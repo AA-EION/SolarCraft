@@ -310,6 +310,7 @@ struct DesignPage: View {
                     Text(m.t("single_diode")).tag("single_diode")
                     Text(m.t("two_diode")).tag("two_diode")
                     Text(m.t("two_diode_pvsol")).tag("two_diode_pvsol")
+                    Text(m.t("pvsol_empirical")).tag("pvsol_empirical")
                 }
                 if p.mode == "detailed" {
                     IntRow(label: m.t("modules_per_string"), field: a.modules_per_string, pointer: arrayPath + "/modules_per_string").id(arrayPath + "/modules_per_string")

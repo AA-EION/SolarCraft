@@ -10,8 +10,11 @@ pub mod derive;
 pub mod equipment;
 pub mod tracking;
 pub mod horizon;
+pub mod climate;
+pub mod horizon_import;
 pub mod archived_shading;
 pub mod plant;
+pub mod economics;
 pub mod validate;
 pub mod workflow;
 pub mod cable;
@@ -20,6 +23,7 @@ pub mod fault;
 pub mod fault_network;
 pub mod local_cable;
 pub mod demand;
+pub mod report;
 
 use serde::{Deserialize, Serialize};
 
@@ -78,9 +82,21 @@ pub struct Site {
     /// Local standard time offset from UTC, hours (no daylight saving). Derived from longitude unless set.
     #[serde(default)]
     pub utc_offset_h: Option<Field<f64>>,
+    /// Twelve monthly albedo values (January first). When set they replace the fixed `albedo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo_monthly: Option<[f64; 12]>,
+    /// Far-horizon profile, applied to every array that has no horizon of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<climate::HorizonProfile>,
+    /// Daylight-saving rule that maps civil-time loads and tariff schedules onto standard time.
+    #[serde(default, skip_serializing_if = "climate::DstRule::is_none")]
+    pub dst: climate::DstRule,
 }
 
 impl Site {
+    /// Albedo for each month (January first): the monthly values when set, else the fixed value.
+    pub fn albedo_by_month(&self) -> [f64; 12] { self.albedo_monthly.unwrap_or([self.albedo.value; 12]) }
+
     pub fn utc_offset(&self) -> f64 { self.utc_offset_h.as_ref().map_or((self.longitude.value / 15.0).round(), |f| f.value) }
 }
 
@@ -96,6 +112,9 @@ pub enum PvModel {
     TwoDiode,
     /// Two-diode model with PV*SOL's preferred standard-parameter fit and cell topology.
     TwoDiodePvsol,
+    /// PV*SOL's empirical part-load model, anchored at STC and the datasheet
+    /// low-irradiance point; modules without that point use the one-diode model.
+    PvsolEmpirical,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,6 +309,12 @@ pub struct Project {
     pub losses: Losses,
     pub simulation: SimulationSettings,
     pub weather: Option<WeatherRef>,
+    /// Additional weather years for inter-annual variability (not used by the default run).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weather_years: Vec<climate::WeatherYearRef>,
+    /// Inputs of the P50/P90 yield estimate; defaults apply when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<climate::UncertaintyInputs>,
     /// Equipment pinned into the project (portable, catalog-independent).
     pub library: equipment::Library,
     #[serde(default)]
@@ -344,6 +369,9 @@ pub struct Project {
     pub use_archived_scene_shading: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roof_photos: Vec<RoofPhoto>,
+    /// Report-only settings (emission factor, carpet plots, pictures); not part of the simulation inputs.
+    #[serde(default)]
+    pub report: report::ReportSettings,
 }
 
 impl Project {
@@ -358,7 +386,7 @@ impl Project {
             name: Field::user(name.to_string()),
             customer: Customer::default(),
             mode: DesignMode::Easy,
-            site: Site { name: Field::default(String::new()), latitude: Field::user(latitude), longitude: Field::user(longitude), elevation: Field::default(0.0), albedo: Field::default(0.2), utc_offset_h: None },
+            site: Site { name: Field::default(String::new()), latitude: Field::user(latitude), longitude: Field::user(longitude), elevation: Field::default(0.0), albedo: Field::default(0.2), utc_offset_h: None, albedo_monthly: None, horizon: None, dst: climate::DstRule::None },
             arrays: vec![Array {
                 id: "array-1".into(),
                 name: Field::default("Array 1".into()),
@@ -378,11 +406,11 @@ impl Project {
                 mismatch_pct: Field::default(1.0), dc_wiring_pct: Field::default(1.5), ac_wiring_pct: Field::default(0.5), availability_pct: Field::default(0.0),
             },
             simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84) },
-            weather: None,
+            weather: None, weather_years: vec![], uncertainty: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
             additional_storage: vec![], consumer_loads: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
-            use_archived_scene_shading: false, roof_photos: vec![],
+            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(),
         };
         derive::derive(&mut p);
         p
@@ -395,7 +423,7 @@ impl Project {
     /// The design without variants (what a variant snapshot stores).
     pub fn design_snapshot(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
-        if let Some(o) = v.as_object_mut() { o.remove("variants"); o.remove("customer"); o.remove("id"); o.remove("name"); }
+        if let Some(o) = v.as_object_mut() { o.remove("variants"); o.remove("customer"); o.remove("id"); o.remove("name"); o.remove("report"); }
         v
     }
 
@@ -407,6 +435,7 @@ impl Project {
         o.insert("customer".into(), serde_json::to_value(&self.customer).map_err(|e| e.to_string())?);
         o.insert("id".into(), serde_json::Value::from(self.id.clone()));
         o.insert("name".into(), serde_json::to_value(&self.name).map_err(|e| e.to_string())?);
+        o.insert("report".into(), serde_json::to_value(&self.report).map_err(|e| e.to_string())?);
         let p: Project = serde_json::from_value(v).map_err(|e| format!("invalid variant design: {e}"))?;
         *self = p;
         Ok(())
@@ -449,6 +478,27 @@ impl Project {
         }
         if pointer == "/consumer_loads" && self.consumer_loads.is_empty() {
             doc["consumer_loads"] = serde_json::json!([]);
+        }
+        // Optional climate sections are omitted from the JSON while unset; allow setting them.
+        match pointer {
+            "/site/albedo_monthly" | "/site/horizon" | "/site/dst" => {
+                if let Some(site) = doc.get_mut("site").and_then(serde_json::Value::as_object_mut) {
+                    site.entry(pointer.rsplit('/').next().unwrap_or_default().to_string()).or_insert(serde_json::Value::Null);
+                }
+            }
+            "/uncertainty" => {
+                if let Some(root) = doc.as_object_mut() { root.entry(pointer[1..].to_string()).or_insert(serde_json::Value::Null); }
+            }
+            _ => {}
+        }
+        // Optional economics sections are omitted while empty; make them addressable.
+        for (parent, key, empty) in [("/economics", "tax", serde_json::to_value(economics::Taxes::default()).unwrap_or_default()),
+            ("/economics", "loans", serde_json::json!([])), ("/economics", "incentives", serde_json::json!([])),
+            ("/tariff", "export_changes", serde_json::json!([])), ("/tariff", "phases", serde_json::json!([])),
+            ("/tariff", "dynamic", serde_json::Value::Null)] {
+            if pointer.strip_prefix(parent).and_then(|rest| rest.strip_prefix('/')).is_some_and(|rest| rest.split('/').next() == Some(key)) {
+                if let Some(section) = doc.pointer_mut(parent).and_then(serde_json::Value::as_object_mut) { section.entry(key).or_insert(empty); }
+            }
         }
         let target = doc.pointer_mut(pointer).ok_or_else(|| format!("no such field: {pointer}"))?;
         let is_field = target.as_object().is_some_and(|o| o.contains_key("value") && o.contains_key("origin"));

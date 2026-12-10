@@ -113,7 +113,25 @@ pub struct IslandPlan {
     pub fuel_price: f64,
     pub fuel_escalation_pct: f64,
     pub generator_investment: f64,
+    /// Replace the generator every this many years inside the analysis period (0 = never).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub generator_replacement_year: u32,
+    /// Cost of one generator replacement; 0 uses `generator_investment`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub generator_replacement_cost: f64,
+    /// Estimate missing battery replacement costs, repeat replacements every life interval and
+    /// credit the remaining life of the last replacement at the end of the period.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimate_replacements: bool,
+    /// Fuel per kWh of generator output for the diesel-only reference, when the simulated
+    /// system has no generator to measure it from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_fuel_per_kwh: Option<f64>,
 }
+
+fn is_zero_u32(v: &u32) -> bool { *v == 0 }
+fn is_zero_f64(v: &f64) -> bool { *v == 0.0 }
+
 impl IslandPlan {
     pub fn valid(&self) -> bool {
         (0.0..=100.0).contains(&self.minimum_generator_pct) && self.minimum_run_hours <= 24
@@ -122,6 +140,8 @@ impl IslandPlan {
             && (!self.charge_battery || self.start_soc_pct < self.stop_soc_pct)
             && (0.0..=1e8).contains(&self.fuel_price) && (-99.0..=100.0).contains(&self.fuel_escalation_pct)
             && (0.0..=1e12).contains(&self.generator_investment)
+            && (0.0..=1e12).contains(&self.generator_replacement_cost) && self.generator_replacement_year <= 100
+            && self.reference_fuel_per_kwh.is_none_or(|v| v.is_finite() && (0.0..=1e6).contains(&v))
     }
 }
 

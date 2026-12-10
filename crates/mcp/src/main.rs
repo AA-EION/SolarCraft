@@ -247,6 +247,95 @@ struct ReportArgs {
 fn default_lang() -> String { "en".into() }
 
 #[derive(Deserialize, JsonSchema)]
+struct ExportResultsArgs {
+    file: String,
+    /// Output file in the workspace (.csv or .json). Omit to receive the data inline.
+    output: Option<String>,
+    /// "csv" (default) or "json".
+    format: Option<String>,
+    /// "hourly" (default), "daily", "monthly" or "annual".
+    aggregation: Option<String>,
+    /// Channel keys (see results_channels) or "all". Default: irradiance, temperatures, PV, consumption, battery and grid flows.
+    channels: Option<Vec<String>>,
+    /// "kwh" (default) or "wh" for energy channels.
+    energy_unit: Option<String>,
+    /// "." (default) or "," for CSV numbers. A decimal comma needs a separator other than a comma (default ";").
+    decimal: Option<String>,
+    /// "," (default), ";", "tab", "|" or "space".
+    separator: Option<String>,
+    /// Digits after the decimal separator, 0 to 12 (default 6).
+    decimals: Option<u32>,
+    /// "units" (default: `pv_ac [kWh]`), "names" or "none".
+    header: Option<String>,
+    /// Start the CSV with `#` comment lines naming the time basis.
+    #[serde(default)]
+    comment_header: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HeatmapArgs {
+    file: String,
+    /// Channel key (default pv_ac); see results_channels.
+    channel: Option<String>,
+    /// "kwh" (default) or "wh" for energy channels.
+    energy_unit: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct IvArgs {
+    file: String,
+    /// Array index or id (default 0).
+    array: Option<Value>,
+    /// "module", "array", "mppt" or "all" (default).
+    scope: Option<String>,
+    /// Irradiance on the cells, W/m² (with t_cell_c: user-given conditions; default 1000 W/m² and 25 °C).
+    g_w_m2: Option<f64>,
+    t_cell_c: Option<f64>,
+    /// Simulation hour index (0 to 8759) of the latest run, or day_of_year (1-365) with hour_of_day (0-23) in local standard time.
+    hour: Option<u32>,
+    day_of_year: Option<u32>,
+    hour_of_day: Option<u32>,
+    /// Points per curve, 10 to 2000 (default 100).
+    points: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PictureAddArgs {
+    file: String,
+    /// PNG or JPEG file in the workspace.
+    source: String,
+    caption: Option<String>,
+    /// Position in the Pictures section (default: last).
+    position: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PictureEditArgs {
+    file: String,
+    /// Picture id, such as pic-1.
+    id: String,
+    caption: Option<String>,
+    position: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FileIdArgs {
+    file: String,
+    /// Picture id, such as pic-1.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct PictureListArgs {
+    file: String,
+    /// Include each image as base64.
+    #[serde(default)]
+    include_images: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ResultsArgs {
     file: String,
     /// Include hourly series (paged).
@@ -556,6 +645,73 @@ impl SolarCraftMcp {
     async fn results_hours(&self, Parameters(a): Parameters<HoursArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         self.api("results_hours", json!({"file": f, "day_of_year": a.day_of_year, "top": a.top, "start": a.start, "count": a.count}))
+    }
+
+    #[tool(description = "Export the latest results as CSV or JSON at hourly, daily, monthly or annual resolution with a chosen list of data points (irradiance, temperatures, PV DC/AC, consumption, battery, grid, curtailment and more; see results_channels). Timestamps are local standard time of a 365-day reference year; numbers are locale independent. Side effect: creates a file when output is given.")]
+    async fn export_results(&self, Parameters(a): Parameters<ExportResultsArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        let mut params = json!({"file": f, "format": a.format, "aggregation": a.aggregation, "channels": a.channels, "energy_unit": a.energy_unit,
+            "decimal": a.decimal, "separator": a.separator, "decimals": a.decimals, "header": a.header, "comment_header": a.comment_header});
+        if let Some(output) = &a.output {
+            let ext = if a.format.as_deref() == Some("json") { "json" } else { "csv" };
+            if !output.ends_with(&format!(".{ext}")) { return Err(ErrorData::invalid_params(format!("output must end in .{ext}"), None)); }
+            let out = self.path(output, false, false)?;
+            if out.exists() && !a.overwrite { return Err(ErrorData::invalid_params("output exists; set overwrite=true to replace it", None)); }
+            params["output"] = json!(out);
+        }
+        match tokio::task::spawn_blocking(move || app::api::dispatch("export_results", &params, &mut |_| true)).await {
+            Ok(Ok(v)) => ok(v), Ok(Err(e)) => app_err(e), Err(e) => Err(ErrorData::internal_error(e.to_string(), None)),
+        }
+    }
+
+    #[tool(description = "List the hourly channels of the latest run (key, label, unit, how they aggregate) for export_results and results_heatmap.")]
+    async fn results_channels(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("results_channels", json!({"file": f}))
+    }
+
+    #[tool(description = "The 365 × 24 matrix (grid[day][hour], local standard time) of one hourly channel, for carpet plots.")]
+    async fn results_heatmap(&self, Parameters(a): Parameters<HeatmapArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("results_heatmap", json!({"file": f, "channel": a.channel, "energy_unit": a.energy_unit}))
+    }
+
+    #[tool(description = "CO2 emissions avoided per year and over the lifetime: PV energy used on site plus exported times the grid emission factor (/report/grid_co2_g_per_kwh, g CO2/kWh), with optional car-kilometre and tree equivalents.")]
+    async fn results_environment(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("results_environment", json!({"file": f}))
+    }
+
+    #[tool(description = "I–V and P–V curve points (V, I, P) with the maximum power point for a module, an array's strings and each inverter MPPT input, with the project's PV model. Conditions: STC, given g_w_m2/t_cell_c, or an hour of the latest run (hour, or day_of_year + hour_of_day).")]
+    async fn iv_curves(&self, Parameters(a): Parameters<IvArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("iv_curves", json!({"file": f, "array": a.array, "scope": a.scope, "g_w_m2": a.g_w_m2, "t_cell_c": a.t_cell_c,
+            "hour": a.hour, "day_of_year": a.day_of_year, "hour_of_day": a.hour_of_day, "points": a.points}))
+    }
+
+    #[tool(description = "Attach a PNG or JPEG from the workspace to the project (stored in the project file) with a caption. Printed in the Pictures section of the extended and planner reports. Up to 24 pictures.")]
+    async fn report_picture_add(&self, Parameters(a): Parameters<PictureAddArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        let source = self.path(&a.source, false, true)?;
+        self.api("report_picture_add", json!({"file": f, "source": source, "caption": a.caption, "position": a.position}))
+    }
+
+    #[tool(description = "Change the caption or the position of an attached report picture.")]
+    async fn report_picture_update(&self, Parameters(a): Parameters<PictureEditArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("report_picture_update", json!({"file": f, "id": a.id, "caption": a.caption, "position": a.position}))
+    }
+
+    #[tool(description = "Remove an attached report picture.")]
+    async fn report_picture_remove(&self, Parameters(a): Parameters<FileIdArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("report_picture_remove", json!({"file": f, "id": a.id}))
+    }
+
+    #[tool(description = "List the attached report pictures (id, caption, size), optionally with the images as base64.")]
+    async fn report_picture_list(&self, Parameters(a): Parameters<PictureListArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("report_picture_list", json!({"file": f, "include_images": a.include_images}))
     }
 
     #[tool(description = "Year-1 bills with and without the plant and the cash flow (savings, export revenue, O&M, replacements, loan, cumulative) with NPV, IRR, payback and LCOE from the latest run.")]

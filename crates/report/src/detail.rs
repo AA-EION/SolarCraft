@@ -99,6 +99,7 @@ pub(crate) fn results(view: &mut View, input: &ReportInput) {
         perf.figure(charts::time_lines(&[(String::new(), temp)], &ticks, "°C", l), tr(l, "Mean module temperature in illuminated hours", "Temperatura media del módulo con irradiación", "Mittlere Modultemperatur bei Einstrahlung", "Temperatura média do módulo com irradiância"), view);
     }
     view.contents.push(perf);
+    daily_and_carpet(view, input);
 
     if all_details && !r.electrical.is_empty() {
         let mut units = ContentSection::new("monthly_inverters", tr(l, "Monthly net AC energy by inverter", "Energía CA neta mensual por inversor", "Monatliche AC-Nettoenergie je Wechselrichter", "Energia CA líquida mensal por inversor"));
@@ -315,5 +316,41 @@ pub(crate) fn planner(view: &mut View, input: &ReportInput) {
             }
         }
         if !hardware.blocks.is_empty() { view.contents.push(hardware); }
+    }
+}
+
+/// Daily energy balance lines and carpet plots (day of year × hour) of the chosen hourly channels.
+fn daily_and_carpet(view: &mut View, input: &ReportInput) {
+    use solarcraft_engine::series;
+    let (l, r) = (input.lang, input.result);
+    let names = crate::i18n::month_abbr(l);
+    let mut daily: Vec<(String, Vec<f64>)> = vec![];
+    for (key, label) in [("pv_ac", crate::channels::label(l, "pv_ac", "")), ("load", crate::channels::label(l, "load", "")),
+        ("import", crate::channels::label(l, "import", "")), ("export", crate::channels::label(l, "export", ""))] {
+        let Some(hours) = series::values(r, None, key) else { continue };
+        let by_day: Vec<f64> = series::grid(r, &hours, 1e-3).iter().map(|day| day.iter().sum()).collect();
+        if by_day.iter().sum::<f64>() > 1e-6 { daily.push((label, by_day)); }
+    }
+    if !daily.is_empty() {
+        let mut section = ContentSection::new("daily_balance", tr(l, "Daily energy balance", "Balance energético diario", "Tägliche Energiebilanz", "Balanço energético diário"));
+        section.text(tr(l, "Energy per day in local standard time (kWh per day).", "Energía por día en hora estándar local (kWh por día).",
+            "Energie je Tag in lokaler Normalzeit (kWh pro Tag).", "Energia por dia em horário padrão local (kWh por dia)."));
+        section.figure(charts::daily_lines(&daily, "kWh", names, l), "", view);
+        view.contents.push(section);
+    }
+    let mut carpet = ContentSection::new("carpet_plots", tr(l, "Hourly profiles over the year", "Perfiles horarios a lo largo del año", "Stundenprofile über das Jahr", "Perfis horários ao longo do ano"));
+    for key in &input.project.report.heatmap_channels {
+        let (Some(channel), Some(hours)) = (series::channel(r, key), series::values(r, None, key)) else { continue };
+        let (scale, unit) = if channel.unit == "Wh" { (1e-3, "kWh") } else { (1.0, channel.unit) };
+        let caption = format!("{} · {unit}", crate::channels::label(l, key, &channel.label));
+        carpet.figure(charts::heatmap(&series::grid(r, &hours, scale), unit, names, l), caption, view);
+    }
+    if !carpet.blocks.is_empty() {
+        let intro = tr(l, "Each column is a day of the year, each row an hour of the day in local standard time (hour 0 at the top).",
+            "Cada columna es un día del año y cada fila una hora del día en hora estándar local (la hora 0 arriba).",
+            "Jede Spalte ist ein Tag des Jahres, jede Zeile eine Stunde in lokaler Normalzeit (Stunde 0 oben).",
+            "Cada coluna é um dia do ano e cada linha uma hora do dia em horário padrão local (hora 0 no topo).");
+        carpet.blocks.insert(0, crate::ContentBlock::Text { text: intro });
+        view.contents.push(carpet);
     }
 }

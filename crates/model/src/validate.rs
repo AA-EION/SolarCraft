@@ -23,6 +23,17 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
     if !(-90.0..=90.0).contains(&p.site.latitude.value) { push("SITE_LAT_RANGE", Severity::Error, "/site/latitude".into(), "Latitude must be between −90 and 90°.".into()); }
     if !(-180.0..=180.0).contains(&p.site.longitude.value) { push("SITE_LON_RANGE", Severity::Error, "/site/longitude".into(), "Longitude must be between −180 and 180°.".into()); }
     if !(0.0..=1.0).contains(&p.site.albedo.value) { push("SITE_ALBEDO_RANGE", Severity::Error, "/site/albedo".into(), "Albedo must be between 0 and 1.".into()); }
+    if p.site.albedo_monthly.is_some_and(|m| m.iter().any(|v| !(0.0..=1.0).contains(v))) {
+        push("SITE_ALBEDO_MONTHLY_RANGE", Severity::Error, "/site/albedo_monthly".into(), "Every monthly albedo must be between 0 and 1.".into());
+    }
+    if let Some(h) = &p.site.horizon {
+        if let Err(m) = crate::climate::HorizonProfile::validate_points(&h.points) {
+            push("SITE_HORIZON_INVALID", Severity::Error, "/site/horizon".into(), m);
+        }
+    }
+    if p.uncertainty.as_ref().is_some_and(|u| !u.valid()) {
+        push("UNCERTAINTY_RANGE", Severity::Error, "/uncertainty".into(), "Uncertainty components must be between 0 and 100 % and the number of averaged years at least 1.".into());
+    }
     if p.weather.is_none() { push("WEATHER_MISSING", Severity::Error, "/weather".into(), "No weather data. Fetch PVGIS data or import a weather file.".into()); }
     if p.simulation.spectral_loss_fraction.is_some_and(|loss| !(0.0..1.0).contains(&loss)) {
         push("SPECTRAL_LOSS", Severity::Error, "/simulation/spectral_loss_fraction".into(),
@@ -527,5 +538,6 @@ fn plant_issues(p: &Project, push: &mut Push) {
         push("CONSUMER_EXPORT_SHARES", Severity::Error, "/tariff/consumer_rates".into(),
             "Consumer export shares must add up to at most 100%.".into());
     }
+    crate::economics::validate(p, push);
     if p.economics.horizon_years == 0 || p.economics.horizon_years > 50 { push("ECON_HORIZON", Severity::Error, "/economics/horizon_years".into(), "Analysis period must be 1–50 years.".into()); }
 }

@@ -4,7 +4,7 @@ use solarcraft_model::demand::{BuildingHeatGains, HeatStore, Heating, HotWaterWe
 use solarcraft_pv::{irradiance as irr, spa::SolarPosition};
 use solarcraft_weather::Weather;
 
-pub(crate) fn facade_irradiance(weather: &Weather, sun: &[SolarPosition], local_hour: &[u32], albedo: f64) -> Vec<[f64; 4]> {
+pub(crate) fn facade_irradiance(weather: &Weather, sun: &[SolarPosition], local_hour: &[u32], albedo: &[f64; 12]) -> Vec<[f64; 4]> {
     weather.hours.iter().zip(sun).zip(local_hour).map(|((hour, sun), local_hour)| {
         let components = irr::Components {
             ghi: hour.ghi.max(0.0), dni: hour.dni.max(0.0), dhi: hour.dhi.max(0.0),
@@ -12,7 +12,7 @@ pub(crate) fn facade_irradiance(weather: &Weather, sun: &[SolarPosition], local_
         };
         [0.0, 90.0, 180.0, 270.0].map(|surface_azimuth| {
             let geometry = irr::Geometry { tilt: 90.0, surface_azimuth, zenith: sun.zenith, sun_azimuth: sun.azimuth };
-            irr::poa(irr::SkyModel::HayDavies, &geometry, &components, albedo).global
+            irr::poa(irr::SkyModel::HayDavies, &geometry, &components, albedo[calendar::local_time(*local_hour).month as usize - 1]).global
         })
     }).collect()
 }

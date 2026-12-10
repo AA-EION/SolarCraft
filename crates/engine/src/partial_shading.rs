@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub(crate) enum ModuleCurve {
     Single(diode::DeSotoRef),
     Two(diode::TwoDiodeRef),
+    Empirical(solarcraft_pv::empirical::EmpiricalRef),
 }
 
 impl ModuleCurve {
@@ -17,6 +18,7 @@ impl ModuleCurve {
         match self {
             Self::Single(reference) => diode::calcparams_desoto(irradiance, temperature, &reference),
             Self::Two(reference) => reference.at(irradiance, temperature),
+            Self::Empirical(reference) => reference.at(irradiance, temperature),
         }
     }
 }

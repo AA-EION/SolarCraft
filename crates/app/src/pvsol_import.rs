@@ -350,6 +350,9 @@ fn read(source: &Path) -> Result<Imported> {
     if !project.library.modules.is_empty() && project.library.modules.iter().all(|m| standard_part_load(m) && m.declared_cells() > 10) {
         project.simulation.pv_model = solarcraft_model::PvModel::TwoDiodePvsol;
         warnings.push("Modules with standard part-load operation use the two-diode model with PV*SOL's preferred parameter fit.".into());
+    } else if !project.library.modules.is_empty() && project.library.modules.iter().all(|m| !standard_part_load(m) && m.empirical().is_some()) {
+        project.simulation.pv_model = solarcraft_model::PvModel::PvsolEmpirical;
+        warnings.push("Modules with a datasheet part-load point use PV*SOL's empirical part-load model.".into());
     }
     // Non-storage designs can still contain a populated BatSys template.
     let has_ev = system.starts_with("OnGridPVWithEMobility");
@@ -735,6 +738,21 @@ fn read_weather(bytes: &[u8], label: &str, diffuse: Option<&[f64]>, spectral: f6
     let provenance = Provenance { provider: "PV*SOL embedded WBV".into(), dataset: label.into(),
         url: String::new(), retrieved_unix: 0, licence: "Imported from the supplied local project.".into(), notes: vec![basis.into(), position.into()] };
     Ok((Weather { latitude: lat, longitude: lon, elevation, horizon_applied: false, provenance, hours }, tz, basis.into()))
+}
+
+/// Standalone PV*SOL weather file (.wbv): the project importer's reader, with the Erbs diffuse split
+/// because a bare file carries no saved diffuse series.
+pub(crate) fn read_standalone_wbv(bytes: &[u8], label: &str) -> Result<Weather> {
+    let (mut weather, timezone, _) = read_weather(bytes, label, None, 0.0, diffuse::Model::Erbs, true)?;
+    weather.provenance.provider = "PV*SOL weather file (WBV)".into();
+    weather.provenance.licence = "As supplied by the user; check the file's source licence.".into();
+    weather.provenance.notes.push(format!("Time zone {timezone:+} h (standard time); DHI and DNI derived from GHI with the Erbs model"));
+    Ok(weather)
+}
+
+/// True when the bytes have the WBV layout this reader supports.
+pub(crate) fn looks_like_wbv(bytes: &[u8]) -> bool {
+    bytes.len() == 2517 + HOURS * 12 && bytes.get(513..520) == Some(b"T;G;WGS") && bytes[512] == 7
 }
 
 type SavedXml = (BTreeMap<String, Channel>, Option<[f64; 12]>, bool);

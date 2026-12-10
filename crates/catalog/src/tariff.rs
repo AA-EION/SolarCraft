@@ -159,7 +159,10 @@ pub fn apply(t: &mut Tariff, family: TariffFamily, rec: &Value, ctx: TariffConte
     if !minimum.is_null() && minimum.as_f64() != Some(0.0) {
         if let Some(annual_charge) = minimum.as_f64().filter(|&x| (0.0..=1e12).contains(&x) && family == TariffFamily::Demand
             && (rec["minimumPriceUnitId"].is_null() || rec["minimumPriceUnitId"].as_i64() == Some(0))) {
-            t.demand_minimum = Some(solarcraft_model::plant::DemandMinimum { annual_charge, shared_contract: None });
+            // Consumers on the same catalog contract share one floor (same identity the archive importer builds).
+            let shared_contract = t.catalog_ref.as_ref().filter(|r| !r.id.is_empty() && r.id.len() <= 100)
+                .map(|r| format!("{}/{}/{annual_charge}", r.id.to_ascii_lowercase(), r.version));
+            t.demand_minimum = Some(solarcraft_model::plant::DemandMinimum { annual_charge, shared_contract });
             cv.notes.push(format!("annual minimum energy charge {annual_charge}"));
         } else {
             cv.unsupported.push(format!("minimum price rule ({minimum}) requires a supported annual demand unit"));
@@ -200,6 +203,20 @@ mod tests {
         // Slot = month0 × 24 + hour: December 23:00 is the last slot.
         assert_eq!(z.zone(1, 11, 23), Some(1));
         assert!(decode_htnt("@@").is_err());
+    }
+    #[test]
+    fn a_catalog_demand_minimum_names_its_shared_contract() {
+        let rec = json!({"name": "Demand", "minimumPrice": 120.0, "minimumPriceUnitId": 0, "zoning": false, "htNtJson": null});
+        let cref = |id: &str, version: i64| CatalogRef { family: "tariff".into(), id: id.into(), version, source_sha256: String::new(), dataset: String::new() };
+        let ctx = || TariffContext { annual_consumption_kwh: 1000.0, installed_kwp: 5.0 };
+        let (mut a, mut b, mut c) = (Tariff::default(), Tariff::default(), Tariff::default());
+        apply(&mut a, TariffFamily::Demand, &rec, ctx(), cref("ABC-1", 3));
+        apply(&mut b, TariffFamily::Demand, &rec, ctx(), cref("abc-1", 3));
+        apply(&mut c, TariffFamily::Demand, &rec, ctx(), cref("abc-1", 4));
+        let id = |t: &Tariff| t.demand_minimum.as_ref().unwrap().shared_contract.clone();
+        assert_eq!(id(&a).as_deref(), Some("abc-1/3/120"));
+        assert_eq!(id(&a), id(&b));
+        assert_ne!(id(&a), id(&c));
     }
     #[test]
     fn tiers() {

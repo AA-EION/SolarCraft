@@ -25,6 +25,12 @@ enum Mode { Easy, Detailed }
 enum Format { Pdf, Docx }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ResultsFormat { Csv, Json }
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Aggregation { Hourly, Daily, Monthly, Annual }
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ReportLayout { CustomerShort, CustomerExtended, SystemPlanner }
 
 #[derive(Subcommand)]
@@ -71,6 +77,29 @@ enum Cmd {
     Hours { file: PathBuf, #[arg(long)] day: Option<u32>, #[arg(long)] top: Option<String>, #[arg(long, default_value_t = 0)] start: u32, #[arg(long, default_value_t = 24)] count: u32 },
     /// Cash flow of the latest run.
     Cashflow { file: PathBuf },
+    /// Export the latest results as CSV or JSON (hourly, daily, monthly or annual) with chosen data points.
+    /// (`export` writes a portable copy of the project; this writes the results.)
+    ExportResults {
+        file: PathBuf,
+        /// Output file; without it the data is printed.
+        #[arg(short, long)] out: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = ResultsFormat::Csv)] format: ResultsFormat,
+        #[arg(long, value_enum, default_value_t = Aggregation::Hourly)] aggregation: Aggregation,
+        /// Comma-separated channel keys, or `all`. Default: irradiance, temperatures, PV, load, battery and grid flows. See --list.
+        #[arg(long)] channels: Option<String>,
+        /// Print the available channels with units and exit.
+        #[arg(long)] list: bool,
+        /// Energy in Wh instead of kWh.
+        #[arg(long)] wh: bool,
+        /// Decimal comma (the separator becomes `;` unless --separator is given).
+        #[arg(long)] decimal_comma: bool,
+        /// Column separator: comma, semicolon, tab, pipe or space.
+        #[arg(long)] separator: Option<String>,
+        /// Digits after the decimal separator (0 to 12).
+        #[arg(long)] decimals: Option<u32>,
+        /// Header: units (default), names or none.
+        #[arg(long)] header: Option<String>,
+    },
     /// Save the current design as a named variant.
     Variant { file: PathBuf, name: String },
     /// Simulate the current design and all variants side by side.
@@ -217,6 +246,25 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                 for y in &f.years { println!("{:>4} {:>12.0} {:>12.0} {:>10.0} {:>12.0} {:>10.0} {:>12.0} {:>13.0}", y.year, y.savings, y.export_revenue, y.om, y.replacements, y.loan, y.cash_flow, y.cumulative); }
                 println!("Investment {:.0} · NPV {:.0} · IRR {} · payback {} · LCOE {:.3}/kWh", f.investment, f.npv, f.irr_pct.map_or("—".into(), |x| format!("{x:.1} %")), f.payback_years.map_or("—".into(), |x| format!("{x:.1} y")), f.lcoe_per_kwh);
             });
+        }
+        Cmd::ExportResults { file, out, format, aggregation, channels, list, wh, decimal_comma, separator, decimals, header } => {
+            if list {
+                let r = api("results_channels", json!({"file": file}))?;
+                print(j, &r, || { for c in r["channels"].as_array().into_iter().flatten() { println!("{:<24} {:<8} {:<5} {}", c["key"].as_str().unwrap_or(""), c["unit"].as_str().unwrap_or(""), c["aggregation"].as_str().unwrap_or(""), c["label"].as_str().unwrap_or("")); } });
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut p = json!({"file": file, "format": match format { ResultsFormat::Csv => "csv", ResultsFormat::Json => "json" },
+                "aggregation": match aggregation { Aggregation::Hourly => "hourly", Aggregation::Daily => "daily", Aggregation::Monthly => "monthly", Aggregation::Annual => "annual" },
+                "energy_unit": if wh { "wh" } else { "kwh" }, "decimal": if decimal_comma { "," } else { "." }});
+            for (key, value) in [("channels", channels), ("separator", separator), ("header", header)] { if let Some(value) = value { p[key] = json!(value); } }
+            if let Some(d) = decimals { p["decimals"] = json!(d); }
+            if let Some(out) = &out { p["output"] = json!(out); }
+            let r = api("export_results", p)?;
+            match (&out, j) {
+                (Some(out), false) => println!("Wrote {} ({} rows, {} columns, {} bytes)", out.display(), r["rows"], r["columns"].as_array().map_or(0, Vec::len), r["bytes"]),
+                (Some(_), true) => println!("{}", serde_json::to_string_pretty(&r).unwrap()),
+                (None, _) => print!("{}", r["content"].as_str().unwrap_or("")),
+            }
         }
         Cmd::Variant { file, name } => { let v = app::plant_ops::create_variant(&file, &name)?; print(j, &v, || println!("Saved variant {} ({})", v.name, v.id)); }
         Cmd::Compare { file } => {

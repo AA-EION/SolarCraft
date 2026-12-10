@@ -5,6 +5,7 @@
 //!
 //! Every section is optional on disk (`#[serde(default)]`), so schema-1
 //! projects open unchanged and behave exactly as before.
+use crate::economics::{DynamicPrices, ExportPriceChange, Incentive, LoanTerms, SpotSeries, TariffPhase, Taxes};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------- stringing
@@ -491,6 +492,18 @@ pub struct Tariff {
     pub catalog_base_charge: Option<CatalogTierRate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_export_rate: Option<CatalogTierRate>,
+    /// Fixed export price changes over the analysis period (e.g. the end of a guaranteed term).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_changes: Vec<ExportPriceChange>,
+    /// Replacement tariffs for later years of the analysis period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<TariffPhase>,
+    /// Hourly import and/or export price series stored in the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<DynamicPrices>,
+    /// Hourly prices loaded for a run; never stored.
+    #[serde(skip)]
+    pub spot: Option<std::sync::Arc<SpotSeries>>,
 }
 
 /// A pinned rate table and the value originally written to the editable tariff.
@@ -610,7 +623,8 @@ impl ZoneSchedule {
 impl Default for Tariff {
     fn default() -> Self {
         Tariff { name: "Flat tariff".into(), currency: "EUR".into(), import_price: 0.30, tou: vec![], export: ExportCompensation::Fixed { price: 0.08 }, net_metering: None,
-                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, demand_minimum: None, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None }
+                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, demand_minimum: None, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None,
+                 export_changes: vec![], phases: vec![], dynamic: None, spot: None }
     }
 }
 
@@ -636,14 +650,25 @@ pub struct Economics {
     /// PV output degradation per year, %.
     pub degradation_pct_per_year: f64,
     pub subsidy: f64,
+    /// Single annuity loan (kept for older projects); financed together with `loans`.
     pub loan: Option<Loan>,
+    /// Further loans: annuity, equal principal or bullet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loans: Vec<LoanTerms>,
+    /// Grants and production bonuses over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incentives: Vec<Incentive>,
+    /// VAT, income tax and depreciation (disabled by default).
+    #[serde(default, skip_serializing_if = "Taxes::is_default")]
+    pub tax: Taxes,
 }
 
 impl Default for Economics {
     fn default() -> Self {
         Economics { horizon_years: 20, discount_rate_pct: 4.0, cost_fixed: 1500.0, cost_per_kwp: 1100.0, cost_per_battery_kwh: 450.0,
                     om_pct_of_investment: 1.0, om_escalation_pct: 2.0, inverter_replacement_year: 13, inverter_replacement_cost: 0.0,
-                    battery_replacement_year: 12, battery_replacement_cost: 0.0, degradation_pct_per_year: 0.4, subsidy: 0.0, loan: None }
+                    battery_replacement_year: 12, battery_replacement_cost: 0.0, degradation_pct_per_year: 0.4, subsidy: 0.0, loan: None,
+                    loans: vec![], incentives: vec![], tax: Taxes::default() }
     }
 }
 

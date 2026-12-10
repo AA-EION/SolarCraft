@@ -16,11 +16,15 @@ use std::path::Path;
 
 pub mod api;
 pub mod catalog_ops;
+pub mod climate_ops;
+pub mod curves;
 mod load_import;
 pub mod photo;
+pub mod pictures;
 pub mod plant_ops;
 pub mod planning;
 pub mod pvsol_import;
+pub mod results_export;
 pub mod scene_ops;
 pub mod ui_strings;
 pub mod userlib;
@@ -71,7 +75,7 @@ pub fn validate_project(path: &Path) -> Result<Vec<Issue>> { Ok(validate(&open(p
 #[derive(Debug, Clone, Serialize)]
 pub struct WeatherSummary { pub weather_ref: WeatherRef, pub qc: QcReport, pub latitude: f64, pub longitude: f64, pub elevation: f64, pub notes: Vec<String>, pub licence: String }
 
-fn attach_weather(path: &Path, w: Weather) -> Result<WeatherSummary> {
+pub(crate) fn attach_weather(path: &Path, w: Weather) -> Result<WeatherSummary> {
     let (mut s, mut p) = open(path)?;
     let qc = solarcraft_weather::quality_check(&w);
     let bytes = serde_json::to_vec(&w).map_err(|x| e("WEATHER_ENCODE", x))?;
@@ -90,13 +94,9 @@ pub fn fetch_weather_pvgis(path: &Path) -> Result<WeatherSummary> {
     attach_weather(path, w)
 }
 
-/// Import an EPW file or a saved PVGIS TMY JSON file.
+/// Import a weather file (EPW, saved PVGIS JSON, TMY3/NSRDB CSV, hourly CSV or PV*SOL WBV; detected from the content).
 pub fn import_weather(path: &Path, file: &Path) -> Result<WeatherSummary> {
-    let text = std::fs::read_to_string(file).map_err(|x| e("FILE_READ", format!("{}: {x}", file.display())))?;
-    let name = file.display().to_string();
-    let w = if text.trim_start().starts_with('{') { solarcraft_weather::parse_pvgis_tmy(&text, &name) } else { solarcraft_weather::parse_epw(&text, &name) }
-        .map_err(|x| e("WEATHER_PARSE", x))?;
-    attach_weather(path, w)
+    climate_ops::import_weather_with(path, file, &climate_ops::WeatherImportOptions::default())
 }
 
 /// Attach offline clear-sky demonstration weather (no network; clearly labelled).
@@ -116,8 +116,9 @@ pub fn simulate(path: &Path, progress: impl FnMut(f64) -> bool) -> Result<SimRes
     let (mut s, p) = open(path)?;
     let (w, hash) = load_weather(&s, &p)?;
     let series = plant_ops::load_series(&s, &solarcraft_model::workflow::Workflow::active(&p))?;
-    let r = solarcraft_engine::simulate_with_load_profiles(&p, &w, &hash, series.base.as_deref(),
-        &series.islands, &series.consumers, progress).map_err(|x| if x.0 == "cancelled" { e("CANCELLED", x) } else { e("SIMULATION", x) })?;
+    let prices = plant_ops::load_prices(&s, &p)?;
+    let r = solarcraft_engine::simulate_with_prices(&p, &w, &hash, series.base.as_deref(),
+        &series.islands, &series.consumers, prices, progress).map_err(|x| if x.0 == "cancelled" { e("CANCELLED", x) } else { e("SIMULATION", x) })?;
     let bytes = serde_json::to_vec(&r).map_err(|x| e("RESULT_ENCODE", x))?;
     let kind = format!("results:{}", r.manifest.inputs_hash);
     s.put_blob(&kind, "application/vnd.solarcraft.results+json", &bytes).map_err(|x| e("PROJECT_SAVE", x))?;
@@ -130,7 +131,7 @@ pub fn latest_results(path: &Path) -> Result<Option<SimResult>> {
     current_results(&s, &p)
 }
 
-fn current_results(s: &Store, p: &Project) -> Result<Option<SimResult>> {
+pub(crate) fn current_results(s: &Store, p: &Project) -> Result<Option<SimResult>> {
     let Some(weather) = &p.weather else { return Ok(None) };
     let current_hash = solarcraft_engine::inputs_hash(p, &weather.hash);
     let Some((_, bytes)) = s.latest_blob(&format!("results:{current_hash}")).map_err(|x| e("PROJECT_LOAD", x))? else {
@@ -219,6 +220,7 @@ pub fn report_view_selected(path: &Path, lang: &str, report_type: ReportType, de
         weather: solarcraft_report::WeatherInfo { provider: w.provenance.provider.clone(), dataset: w.provenance.dataset.clone(), licence: w.provenance.licence.clone(), horizon_applied: w.horizon_applied } };
     let mut view = solarcraft_report::build_view_for(&input, report_type);
     photo::report_figures(&s, &p, &mut view)?;
+    pictures::report_figures(&s, &p, &mut view)?;
     view.contents.retain(|section| !exclude_sections.iter().any(|id| id == section.id));
     Ok(view)
 }

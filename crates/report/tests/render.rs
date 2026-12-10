@@ -81,3 +81,82 @@ fn each_report_uses_distinct_sections_in_both_formats() {
     }
     assert!(section_counts.windows(2).all(|pair| pair[0] < pair[1]));
 }
+
+fn input<'a>(p: &'a Project, r: &'a solarcraft_engine::SimResult, lang: Lang) -> ReportInput<'a> {
+    ReportInput { project: p, result: r, weather: WeatherInfo { provider: "test".into(), dataset: "synthetic".into(), licence: "fixture".into(), horizon_applied: false }, lang, date: (2026, 1, 2), designer: String::new() }
+}
+
+#[test]
+fn environmental_section_uses_the_emission_factor_in_every_profile_and_language() {
+    let (mut p, r) = fixture();
+    p.report.grid_co2_g_per_kwh = 250.0;
+    let env = solarcraft_report::environment::compute(&p, &r);
+    assert_eq!(env.grid_co2_g_per_kwh, 250.0);
+    assert!((env.avoided_kg_per_year - env.pv_energy_kwh * 0.25).abs() < 1e-9);
+    assert!(env.lifetime_years == 20 && env.avoided_kg_lifetime < env.avoided_kg_per_year * 20.0 && env.avoided_kg_lifetime > env.avoided_kg_per_year * 18.0);
+    assert!((env.used_on_site_kwh + env.exported_kwh - env.pv_energy_kwh).abs() < 1e-9);
+    for (lang, title, per_year) in [(Lang::En, "Environmental benefit", "CO2 avoided per year"), (Lang::Es, "Beneficio ambiental", "CO2 evitado por año"),
+        (Lang::De, "Umweltnutzen", "Vermiedenes CO2 pro Jahr"), (Lang::PtBr, "Benefício ambiental", "CO2 evitado por ano")] {
+        for kind in [ReportType::CustomerShort, ReportType::CustomerExtended, ReportType::SystemPlanner] {
+            let v = build_view_for(&input(&p, &r, lang), kind);
+            let section = v.contents.iter().find(|s| s.id == "environment").unwrap();
+            assert_eq!(section.title, title);
+            let text = serde_json::to_string(section).unwrap();
+            assert!(text.contains(per_year) && text.contains("250 g CO2/kWh"), "{lang:?} {kind:?}: {text}");
+            assert!(pdf::render(&v, (2026, 1, 2)).unwrap().starts_with(b"%PDF-"));
+        }
+    }
+    // Without equivalents, no car or tree rows.
+    p.report.show_co2_equivalents = false;
+    let v = build_view_for(&input(&p, &r, Lang::En), ReportType::CustomerShort);
+    assert!(!serde_json::to_string(v.contents.iter().find(|s| s.id == "environment").unwrap()).unwrap().contains("car distance"));
+}
+
+#[test]
+fn carpet_plot_and_daily_balance_belong_to_the_extended_and_planner_reports() {
+    let (mut p, r) = fixture();
+    p.report.heatmap_channels = vec!["pv_ac".into(), "poa_w_m2".into(), "not_a_channel".into()];
+    for (kind, expected) in [(ReportType::CustomerShort, false), (ReportType::CustomerExtended, true), (ReportType::SystemPlanner, true)] {
+        let v = build_view_for(&input(&p, &r, Lang::De), kind);
+        assert_eq!(v.contents.iter().any(|s| s.id == "carpet_plots"), expected);
+        assert_eq!(v.contents.iter().any(|s| s.id == "daily_balance"), expected);
+        if expected {
+            let carpet = v.contents.iter().find(|s| s.id == "carpet_plots").unwrap();
+            let figures = carpet.blocks.iter().filter(|b| matches!(b, solarcraft_report::ContentBlock::Figure { .. })).count();
+            assert_eq!(figures, 2, "unknown channels are skipped");
+            assert!(serde_json::to_string(carpet).unwrap().contains("PV-AC-Energie"));
+            assert!(docx::render(&v).unwrap().starts_with(b"PK"));
+        }
+    }
+    // The chart stays small: equal neighbouring colours are merged.
+    let grid: Vec<[f64; 24]> = (0..365).map(|d| std::array::from_fn(|h| if (7..17).contains(&h) { 1.0 + (d % 7) as f64 } else { 0.0 })).collect();
+    let svg = solarcraft_report::charts::heatmap(&grid, "kWh", solarcraft_report::i18n::month_abbr(Lang::En), Lang::En);
+    assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.matches("<rect").count() < 5000, "{}", svg.matches("<rect").count());
+    // Quiet channels (all zero) still draw a valid chart.
+    let flat = solarcraft_report::charts::heatmap(&vec![[0.0; 24]; 365], "kWh", solarcraft_report::i18n::month_abbr(Lang::En), Lang::En);
+    assert!(flat.contains("<rect"));
+}
+
+#[test]
+fn attached_pictures_print_in_extended_and_planner_reports_only() {
+    let (p, r) = fixture();
+    // 1×1 PNG.
+    let png: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+        0, 0, 0, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0, 0x05, 0, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
+    for (lang, title) in [(Lang::En, "Pictures"), (Lang::Es, "Imágenes"), (Lang::De, "Bilder"), (Lang::PtBr, "Imagens")] {
+        for kind in [ReportType::CustomerShort, ReportType::CustomerExtended, ReportType::SystemPlanner] {
+            let mut v = build_view_for(&input(&p, &r, lang), kind);
+            v.add_picture("Entrance <north> & garden".into(), solarcraft_report::picture_svg("image/png", png, 1, 1));
+            v.add_picture("Second".into(), solarcraft_report::picture_svg("image/png", png, 1, 1));
+            let section = v.contents.iter().find(|s| s.id == "pictures");
+            if kind == ReportType::CustomerShort { assert!(section.is_none()); continue; }
+            let section = section.unwrap();
+            assert_eq!(section.title, title);
+            assert_eq!(section.blocks.len(), 2);
+            let last_ids: Vec<_> = v.contents.iter().rev().take(2).map(|s| s.id).collect();
+            assert!(last_ids.contains(&"run"), "pictures come before the calculation record: {last_ids:?}");
+            assert!(pdf::render(&v, (2026, 1, 2)).unwrap().starts_with(b"%PDF-"));
+            assert!(docx::render(&v).unwrap().starts_with(b"PK"));
+        }
+    }
+}

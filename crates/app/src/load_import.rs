@@ -27,6 +27,11 @@ fn stamp(raw: &str, offset: TimeDelta) -> Option<(NaiveDateTime, bool)> {
 }
 
 pub(crate) fn parse(text: &str, unit: &str, utc_offset_h: f64) -> Result<Series> {
+    parse_values(text, unit, utc_offset_h, false)
+}
+
+/// As [`parse`]; with `signed` negative values are accepted (price series).
+pub(crate) fn parse_values(text: &str, unit: &str, utc_offset_h: f64, signed: bool) -> Result<Series> {
     let in_kw = match unit.trim().to_ascii_lowercase().as_str() {
         "kw" => true,
         "kwh" => false,
@@ -59,7 +64,7 @@ pub(crate) fn parse(text: &str, unit: &str, utc_offset_h: f64) -> Result<Series>
             }
             return Err(parse_error("Expected a nonnegative value, optionally preceded by an ISO date and time."));
         };
-        if !value.is_finite() || value < 0.0 { return Err(parse_error("Load must be finite and nonnegative.")); }
+        if !value.is_finite() || (value < 0.0 && !signed) { return Err(parse_error("Load must be finite and nonnegative.")); }
         if !values.is_empty() && time.is_some() == times.is_empty() {
             return Err(parse_error("Supply timestamps on every row or omit them on every row."));
         }

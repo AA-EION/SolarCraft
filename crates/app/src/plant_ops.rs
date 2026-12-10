@@ -160,6 +160,52 @@ fn import_profile(path: &Path, file: &Path, unit: &str, island: Option<&str>, co
     Ok(serde_json::json!({"name": name, "values": series.values.len(), "step_minutes": series.step_minutes, "annual_kwh": total, "local_year": series.local_year}))
 }
 
+/// Import an hourly (or finer) price series: one value per line, or `timestamp,value` rows
+/// covering a full year in the site's standard time. Sub-hourly values are averaged to hours and
+/// negative values are accepted. `kind` is `import` or `export`; `unit` is `kwh` (price per kWh)
+/// or `mwh` (price per MWh). `kind` with `clear` removes the stored series.
+pub fn import_prices(path: &Path, file: Option<&Path>, kind: &str, unit: &str) -> Result<Value> {
+    if !matches!(kind, "import" | "export") { return Err(e("INVALID_ARGUMENT", "kind must be import or export")); }
+    let scale = match unit.trim().to_ascii_lowercase().as_str() {
+        "kwh" | "per_kwh" => 1.0, "mwh" | "per_mwh" => 0.001,
+        _ => return Err(e("PRICE_UNIT", format!("Expected kwh or mwh, received '{unit}'."))),
+    };
+    let (mut s, mut p) = open(path)?;
+    let Some(file) = file else {
+        if let Some(dynamic) = &mut p.tariff.dynamic { if kind == "import" { dynamic.import = None } else { dynamic.export = None } }
+        if p.tariff.dynamic.as_ref().is_some_and(|d| d.import.is_none() && d.export.is_none()) { p.tariff.dynamic = None; }
+        save(&mut s, &p, &format!("remove hourly {kind} prices"))?;
+        return Ok(serde_json::json!({"kind": kind, "removed": true}));
+    };
+    let text = std::fs::read_to_string(file).map_err(|x| e("FILE_READ", format!("{}: {x}", file.display())))?;
+    let series = crate::load_import::parse_values(&text, "kwh", p.site.utc_offset(), true)
+        .map_err(|x| e("PRICE_PARSE", x.message))?;
+    let per_hour = (60 / series.step_minutes) as usize;
+    let hourly: Vec<f64> = series.values.chunks(per_hour).map(|c| c.iter().sum::<f64>() / c.len() as f64 * scale).collect();
+    let bytes = serde_json::to_vec(&hourly).map_err(|x| e("ENCODE", x))?;
+    let hash = s.put_blob("prices", "application/vnd.solarcraft.prices+json", &bytes).map_err(|x| e("PROJECT_SAVE", x))?;
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let reference = solarcraft_model::economics::PriceSeriesRef { blob: hash, name: name.clone(), values: hourly.len() };
+    let dynamic = p.tariff.dynamic.get_or_insert_with(Default::default);
+    if kind == "import" { dynamic.import = Some(reference) } else { dynamic.export = Some(reference) }
+    save(&mut s, &p, &format!("hourly {kind} prices {name}"))?;
+    let mean = hourly.iter().sum::<f64>() / hourly.len() as f64;
+    Ok(serde_json::json!({"kind": kind, "name": name, "values": hourly.len(), "source_step_minutes": series.step_minutes,
+        "min": hourly.iter().copied().fold(f64::INFINITY, f64::min), "max": hourly.iter().copied().fold(f64::NEG_INFINITY, f64::max), "mean": mean,
+        "negative_hours": hourly.iter().filter(|&&v| v < 0.0).count()}))
+}
+
+/// The hourly price series that the tariff refers to, loaded from the project file.
+pub(crate) fn load_prices(s: &Store, p: &Project) -> Result<Option<std::sync::Arc<solarcraft_model::economics::SpotSeries>>> {
+    let Some(dynamic) = &p.tariff.dynamic else { return Ok(None) };
+    let read = |reference: &Option<solarcraft_model::economics::PriceSeriesRef>| -> Result<Option<Vec<f64>>> {
+        let Some(reference) = reference else { return Ok(None) };
+        let bytes = s.get_blob(&reference.blob).map_err(|x| e("PROJECT_LOAD", x))?.ok_or_else(|| e("PRICES_MISSING", "price series blob missing"))?;
+        Ok(Some(serde_json::from_slice(&bytes).map_err(|x| e("PRICES_DECODE", x))?))
+    };
+    Ok(Some(std::sync::Arc::new(solarcraft_model::economics::SpotSeries { import: read(&dynamic.import)?, export: read(&dynamic.export)? })))
+}
+
 /// The project's consumption series and one optional series per island cluster.
 pub(crate) struct LoadSeries {
     pub base: Option<Vec<f64>>,
@@ -300,8 +346,9 @@ pub fn compare_variants(path: &Path) -> Result<Vec<VariantMetrics>> {
         let res = (|| -> Result<SimResult> {
             let (w, hash) = crate::load_weather(&s, &q)?;
             let series = load_series(&s, &solarcraft_model::workflow::Workflow::active(&q))?;
-            solarcraft_engine::simulate_with_load_profiles(&q, &w, &hash, series.base.as_deref(),
-                &series.islands, &series.consumers, |_| true).map_err(|x| e("SIMULATION", x))
+            let prices = load_prices(&s, &q)?;
+            solarcraft_engine::simulate_with_prices(&q, &w, &hash, series.base.as_deref(),
+                &series.islands, &series.consumers, prices, |_| true).map_err(|x| e("SIMULATION", x))
         })();
         let active = solarcraft_model::workflow::Workflow::active(&q);
         let bkwh = active.storage_banks().filter_map(|st| q.library.battery(&st.battery_id)

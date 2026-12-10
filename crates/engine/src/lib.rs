@@ -23,6 +23,8 @@ pub mod demand;
 pub mod wiring;
 pub mod flexible;
 pub mod islands;
+pub mod series;
+pub mod uncertainty;
 mod partial_shading;
 mod archived_shading;
 mod tracking;
@@ -204,6 +206,16 @@ pub fn simulate_with_island_profiles(p: &Project, w: &Weather, weather_hash: &st
 
 pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str, load_series: Option<&[f64]>,
     island_series: &[Option<Vec<f64>>], consumer_series: &[Option<Vec<f64>>],
+    progress: impl FnMut(f64) -> bool) -> Result<SimResult, SimError> {
+    simulate_with_prices(p, w, weather_hash, load_series, island_series, consumer_series, None, progress)
+}
+
+/// As [`simulate_with_load_profiles`], with the hourly import/export price series that the
+/// project's `tariff.dynamic` refers to.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_series: Option<&[f64]>,
+    island_series: &[Option<Vec<f64>>], consumer_series: &[Option<Vec<f64>>],
+    prices: Option<std::sync::Arc<solarcraft_model::economics::SpotSeries>>,
     mut progress: impl FnMut(f64) -> bool) -> Result<SimResult, SimError> {
     let inputs_hash = inputs_hash(p, weather_hash);
     let active = solarcraft_model::workflow::Workflow::active(p);
@@ -211,6 +223,14 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
     let errors: Vec<_> = solarcraft_model::validate::validate_active(p).into_iter().filter(|i| i.severity == Severity::Error).collect();
     if !errors.is_empty() {
         return Err(SimError(format!("project has errors: {}", errors.iter().map(|e| format!("{} ({})", e.message, e.code)).collect::<Vec<_>>().join("; "))));
+    }
+    if let Some(dynamic) = p.tariff.dynamic.as_ref().filter(|_| !p.workflow.system.islanded()) {
+        let loaded = prices.as_deref();
+        for (wanted, got, which) in [(&dynamic.import, loaded.and_then(|x| x.import.as_ref()), "import"), (&dynamic.export, loaded.and_then(|x| x.export.as_ref()), "export")] {
+            if wanted.is_some() && got.is_none_or(|series| series.len() != 8760) {
+                return Err(SimError(format!("The hourly {which} price series is missing or does not have 8760 values.")));
+            }
+        }
     }
     let n = w.hours.len();
     if n != 8760 {
@@ -242,6 +262,10 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
     let mut area_tot = 0.0;
     let mut monthly = vec![Month::default(); 12];
     for (i, m) in monthly.iter_mut().enumerate() { m.month = i as u32 + 1; }
+    let albedo_by_month = p.site.albedo_by_month();
+    let site_horizon = p.site.horizon.as_ref().map(solarcraft_model::climate::HorizonProfile::to_site_shade);
+    // Civil-clock hour of each simulated hour: loads and tariff schedules are written in civil time.
+    let schedule_hour: Vec<u32> = local_hour.iter().map(|&h| calendar::civil_hour(p.site.dst, p.site.utc_offset(), h)).collect();
     let month_of: Vec<usize> = local_hour.iter().map(|&hour| calendar::local_time(hour).month as usize - 1).collect();
     let mut hourly = Hourly { unix_mid: w.hours.iter().map(|h| h.unix_mid).collect(), poa_w_m2: vec![0.0; n], t_cell_c: vec![0.0; n], dc_w: vec![0.0; n], ac_w: vec![0.0; n], ev_wh: vec![], heating_wh: vec![], consumer_loads: vec![], dc_cable_wh: vec![0.0; n], ev_discharge_wh: vec![], fleet_soc_pct: vec![], heat_store_kwh: vec![], tank_top_c: vec![], tank_bottom_c: vec![], cluster_unserved_wh: vec![], cluster_load_wh: vec![], cluster_soc_pct: vec![], routed_cable_wh: vec![] };
     let mut warnings: Vec<Note> = vec![];
@@ -284,6 +308,10 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
                     Err(_) => ModuleCurve::Single(module.desoto().ok_or_else(|| SimError("module not fitted".into()))?),
                 }
             }
+            solarcraft_model::PvModel::PvsolEmpirical => match module.empirical() {
+                Some(reference) => ModuleCurve::Empirical(reference),
+                None => ModuleCurve::Single(module.desoto().ok_or_else(|| SimError("module not fitted".into()))?),
+            },
         };
         let area = n_mod * module.area();
         let mut archived_temperature = a.archived_module_mounting.filter(|_| !user_temperature).and_then(|mounting| {
@@ -309,7 +337,7 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
         let bifaciality = module.bifaciality.filter(|f| *f > 0.0 && f.is_finite());
         let rear_profile = archive.and_then(|saved| saved.rear.as_ref()).filter(|rear| {
             bifaciality.is_some() && rear.weather_hash == weather_hash
-                && rear.albedo.is_none_or(|albedo| albedo == p.site.albedo.value)
+                && rear.albedo.is_none_or(|albedo| albedo == p.site.albedo.value) && p.site.albedo_monthly.is_none()
                 && !a.bifacial_rows.is_some_and(|rows| rows.force_geometry)
         });
         let estimate_rear = bifaciality.is_some() && a.tracking.is_none() && rear_profile.is_none();
@@ -394,7 +422,7 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
             warnings.push(Note { code: "ARCHIVED_3D_SHADING".into(), subject: a.name.value.clone(), value: 0.0,
                 text: treatment.into() });
         }
-        let site_shade = a.site_shade.as_ref().filter(|shade| archive.is_none()
+        let site_shade = a.site_shade.as_ref().or(site_horizon.as_ref()).filter(|shade| archive.is_none()
             && (!w.horizon_applied || matches!(shade, solarcraft_model::horizon::SiteShade::Uniform { .. })));
         let fixed_site_diffuse = site_shade.filter(|_| a.tracking.is_none())
             .map(|shade| shade.isotropic_transmission(a.tilt.value, a.azimuth.value));
@@ -413,7 +441,8 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
             let geo = irr::Geometry { tilt, surface_azimuth, zenith: sp.apparent_zenith, sun_azimuth: sp.azimuth };
             let doy = solarcraft_pv::day_of_year_utc(h.unix_mid as f64) as f64;
             let comp = irr::Components { ghi, dni, dhi, dni_extra: irr::dni_extra(doy, 1366.1) };
-            let mut poa = irr::poa(model, &geo, &comp, p.site.albedo.value);
+            let albedo = albedo_by_month[month_of[k]];
+            let mut poa = irr::poa(model, &geo, &comp, albedo);
             let aoi = irr::aoi_projection(geo.tilt, geo.surface_azimuth, geo.zenith, geo.sun_azimuth).clamp(-1.0, 1.0).acos().to_degrees();
             let (beam_f, beam_geo, diff_f) = if let Some(s) = &shade {
                 (1.0 - f64::from(s.beam_shaded[k]), 1.0 - f64::from(s.beam_area_shaded[k]), s.diffuse_factor)
@@ -446,10 +475,10 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
                 let (rear, transmission) = if let Some(rows) = &finite_rows {
                     let beam_horizontal = dni * geo.zenith.to_radians().cos().max(0.0);
                     (solarcraft_pv::bifacial::RearPoa { direct: dni * rows.beam[k], sky: dhi * rows.sky,
-                        reflected: p.site.albedo.value * (dhi * rows.ground_diffuse + beam_horizontal * rows.ground_beam[k]) },
+                        reflected: albedo * (dhi * rows.ground_diffuse + beam_horizontal * rows.ground_beam[k]) },
                         a.bifacial_rows.map_or(1.0, |rows| 1.0 - rows.mounting_shade))
                 } else if let Some((model, transmission)) = &row_model {
-                    (model.irradiance(&geo, &comp, p.site.albedo.value), *transmission)
+                    (model.irradiance(&geo, &comp, albedo), *transmission)
                 } else { unreachable!("modeled rear source must exist") };
                 let incident = transmission * (rear.direct + rear.sky + rear.reflected);
                 let absorbed = transmission * (rear.direct * iam_beam(180.0 - aoi) + rear.sky * sky_iam + rear.reflected * ground_iam);
@@ -768,7 +797,7 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
         (solarcraft_model::plant::LoadProfile::Series { .. }, Some(s)) => loads::hourly_from_series(s).map_err(SimError)?,
         (solarcraft_model::plant::LoadProfile::Series { name, .. }, None) => return Err(SimError(format!("load series '{name}' is missing from the project file"))),
     };
-    let mut load_w: Vec<f64> = local_hour.iter().map(|&h| profile[h as usize % profile.len()]).collect();
+    let mut load_w: Vec<f64> = schedule_hour.iter().map(|&h| profile[h as usize % profile.len()]).collect();
     for (i, consumer) in p.consumer_loads.iter().enumerate() {
         use solarcraft_model::plant::LoadProfile;
         let profile = match &consumer.profile {
@@ -780,7 +809,7 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
                 loads::hourly_from_series(data).map_err(SimError)?
             }
         };
-        let wh = local_hour.iter().map(|&h| profile[h as usize]).zip(&mut load_w).map(|(extra, total)| {
+        let wh = schedule_hour.iter().map(|&h| profile[h as usize]).zip(&mut load_w).map(|(extra, total)| {
             *total += extra;
             extra as f32
         }).collect();
@@ -795,7 +824,7 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
             let temperatures: Vec<_> = w.hours.iter().map(|h| h.temp_air).collect();
             let facades = tank.controls.as_ref().and_then(|controls| controls.space.as_ref())
                 .filter(|schedule| schedule.building_gains.is_some())
-                .map(|_| flexible::facade_irradiance(w, &sun, &local_hour, p.site.albedo.value));
+                .map(|_| flexible::facade_irradiance(w, &sun, &local_hour, &albedo_by_month));
             let run = flexible::thermal_store_with_facades(config, tank, &temperatures, &local_hour, &load_w, &hourly.ac_w, facades.as_deref());
             let reference = flexible::thermal_store_with_facades(config, tank, &temperatures, &local_hour, &reference_load,
                 &vec![0.0; n], facades.as_deref());
@@ -885,26 +914,37 @@ pub fn simulate_with_load_profiles(p: &Project, w: &Weather, weather_hash: &str,
             + heating.as_ref().map_or(0.0, |r| r.pump_electric_kwh + r.backup_kwh)
             + fleet.as_ref().map_or(0.0, |r| r.charge_kwh)
             + hourly.consumer_loads.iter().flat_map(|c| &c.wh).map(|&wh| f64::from(wh) / 1000.0).sum::<f64>();
-        let tariff = p.tariff.for_run(annual_load_kwh, dc_kwp);
-        let (without, with, consumers) = if tariff.consumer_rates.is_empty() {
-            let zero = vec![0.0; n];
-            (finance::bill(&tariff, &load_f32, &zero, &local_hour),
-             finance::bill_with_meter_basis(&tariff, &en.flows.import, &en.flows.export, &local_hour,
-                 finance::consumers::production(&tariff, &en.flows), &en.flows.load), vec![])
-        } else {
-            use finance::consumers::Demand;
-            use solarcraft_model::plant::Consumer;
-            let demands: Vec<_> = [
-                Demand { consumer: Consumer::Heating, actual: &hourly.heating_wh, reference: &reference_heating },
-                Demand { consumer: Consumer::ElectricVehicles, actual: &hourly.ev_wh, reference: &reference_ev },
-            ].into_iter().chain(hourly.consumer_loads.iter().map(|load| Demand {
-                consumer: Consumer::Custom(load.id.clone()), actual: &load.wh, reference: &load.wh,
-            })).collect();
-            finance::consumers::bills(&tariff, &demands, &en.flows, &load_f32, &local_hour)
+        let price = |tariff: &solarcraft_model::plant::Tariff| {
+            if tariff.consumer_rates.is_empty() {
+                let zero = vec![0.0; n];
+                (finance::bill(tariff, &load_f32, &zero, &schedule_hour),
+                 finance::bill_with_meter_basis(tariff, &en.flows.import, &en.flows.export, &schedule_hour,
+                     finance::consumers::production(tariff, &en.flows), &en.flows.load), vec![])
+            } else {
+                use finance::consumers::Demand;
+                use solarcraft_model::plant::Consumer;
+                let demands: Vec<_> = [
+                    Demand { consumer: Consumer::Heating, actual: &hourly.heating_wh, reference: &reference_heating },
+                    Demand { consumer: Consumer::ElectricVehicles, actual: &hourly.ev_wh, reference: &reference_ev },
+                ].into_iter().chain(hourly.consumer_loads.iter().map(|load| Demand {
+                    consumer: Consumer::Custom(load.id.clone()), actual: &load.wh, reference: &load.wh,
+                })).collect();
+                finance::consumers::bills(tariff, &demands, &en.flows, &load_f32, &schedule_hour)
+            }
         };
-        Some(finance::cash_flow_with_consumers(&tariff, &p.economics, &finance::Plant {
+        let mut tariff = p.tariff.for_run(annual_load_kwh, dc_kwp);
+        tariff.phases.clear();
+        if p.tariff.dynamic.is_some() { tariff.spot = prices.clone(); }
+        let (without, with, consumers) = price(&tariff);
+        let later: Vec<_> = p.tariff.phases.iter().map(|phase| {
+            let mut phase_tariff = phase.tariff.for_run(annual_load_kwh, dc_kwp);
+            phase_tariff.phases.clear();
+            let (without, with, consumers) = price(&phase_tariff);
+            finance::PhaseBills { from_year: phase.from_year, tariff: phase_tariff, without, with, consumers }
+        }).collect();
+        Some(finance::cash_flow_phased(&tariff, &p.economics, &finance::Plant {
             dc_kwp, ac_kw, battery_kwh, pv_ac_kwh: en.balance.pv_generation_kwh,
-        }, without, with, consumers))
+        }, without, with, consumers, later))
     };
     progress(1.0);
     if en.balance.pv_to_battery_dc_kwh > 0.0 {
@@ -953,6 +993,8 @@ pub fn inputs_hash(p: &Project, weather_hash: &str) -> String {
     if let Some(fields) = design.as_object_mut() {
         fields.remove("cable_plan"); // The simulation reads only applied loss percentages.
         fields.remove("network_fault_studies"); // Independent design study, reported with the current cable plan.
+        fields.remove("weather_years"); // Extra years feed the multi-year run only.
+        fields.remove("uncertainty"); // Post-processing inputs; the hourly simulation does not read them.
         if p.workflow.system == solarcraft_model::workflow::SystemType::Custom {
             fields.remove("workflow");
         } else if let Some(workflow) = fields.get_mut("workflow").and_then(serde_json::Value::as_object_mut) {

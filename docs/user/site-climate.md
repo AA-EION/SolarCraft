@@ -1,0 +1,61 @@
+# Weather files, horizon, albedo, multi-year yield and P50/P90
+
+All methods below are JSON API methods (`app::api::dispatch`, also the C ABI). `import_weather` is also
+used unchanged by the CLI (`weather import`) and the MCP tool, which auto-detect the format.
+
+## Weather import (`import_weather`)
+
+`{file, source, format?, utc_offset_h?, timestamp?, year?}`. `format` is `auto` (default, from content),
+`epw`, `pvgis`, `tmy3`, `csv` or `wbv`. Every import runs the quality checks (`qc` in the result).
+
+* **TMY3**: classic NREL layout (one values line, then column names; hour-ending, local standard time) and
+  NSRDB CSV (two header lines: names, values; then columns). NSRDB rows stamped `:30` are interval midpoints, `:00` interval starts.
+* **Generic hourly CSV**: header-mapped, case-insensitive columns: `timestamp`/`time`/`datetime` or `month`+`day`+`hour`
+  (optional `year`, `minute`); `ghi`; optional `dhi`, `dni` (missing components are derived from GHI with Erbs and noted);
+  `temperature`/`temp_air`/`tamb`; `wind_speed`/`ws` (if absent 1 m/s is assumed and noted). Units: W/m², °C, m/s.
+  Timestamps are local standard time at `utc_offset_h` (default: the site offset) and mean the start of the hour
+  unless `timestamp` is `mid` or `end` (hour 1–24). Exactly 8760 rows per year; a 29 February is dropped with a warning
+  in `notes`. Delimiter: comma, semicolon or tab.
+* **PV*SOL `.wbv`**: read with the same reader as the PV*SOL project importer (GHI, temperature, wind; DHI/DNI by Erbs).
+
+## Monthly albedo
+
+`set_albedo_monthly {file, values: [12 numbers 0–1, January first] | null}` (or `/site/albedo_monthly`). The fixed
+`/site/albedo` stays the default and is used when no monthly values are set. The engine uses the month's value hour by hour
+for ground-reflected and bifacial rear irradiance. Saved PV*SOL rear-irradiance series do not apply when monthly values are set.
+The PDF/DOCX report still prints the fixed value.
+
+## Horizon
+
+* `import_horizon {file, source, format?: auto|csv|pvsyst_hor|two_column, azimuth_convention?: auto|north|south, label?}`
+* `set_horizon {file, points: [[azimuth_deg, elevation_deg], ...] | null, source?}` (null clears it)
+
+Stored as `/site/horizon` `{source, points}` (compass azimuth, 0° = north, clockwise; strictly increasing; elevation 0–90°).
+The engine interpolates linearly, wrapping through north, and applies it to every array without its own horizon.
+Formats: CSV `azimuth,elevation` (one header line allowed); PVsyst `.hor` text (header text then azimuth/height pairs,
+0° = south, east negative); Meteonorm/Horicatcher-style two-column text (non-numeric lines ignored).
+`auto` reads negative azimuths as 0° = south. If the weather file already includes horizon shading, no extra horizon is applied (warning).
+
+## Multi-year weather
+
+* `import_weather_years {file, sources: [paths], replace?, years?: [labels], + import_weather options}`: attaches each file
+  (or each year of a multi-year CSV) as `/weather_years`. Years are labelled from the data; pass `years` when files share a year.
+* `simulate_years {file, include_primary?}`: simulates every year with the current design and returns per-year annual energy,
+  specific yield, GHI and POA plus mean, sample standard deviation, min and max. The default `simulate` is unchanged.
+
+## P50 / P90 / P99 (`yield_uncertainty`)
+
+`{file, exceedance_pct?: [50, 90, 99], basis?: auto|primary|multi_year, iav_sigma_pct?, years_averaged?, weather_data_pct?,
+transposition_pct?, pv_model_pct?, soiling_pct?, other_pct?}`. Defaults come from the project's `/uncertainty` section, then these values:
+weather data 3.0 %, transposition 1.5 %, PV model 1.5 %, soiling 1.0 %, other 1.0 %, inter-annual σ 2.5 % (only when no multi-year data
+and none entered), years averaged 1. These are generic planning values; replace them.
+
+`σ_total = sqrt((σ_iav/√N)² + Σ components²)`, `Pxx = P50 · (1 − z · σ_total)` with z90 = 1.2816, z99 = 2.3263 (normal quantile, 4 decimals).
+With two or more weather years, σ_iav is the measured sample deviation of the yearly energy and P50 is their mean; otherwise P50 is the primary run
+(simulate first). Results are deterministic.
+
+## Daylight saving
+
+The simulation runs in standard time. Set `/site/dst` to `eu` or `us` when load profiles and time-of-use tariff hours are written in civil (wall-clock)
+time: during the DST period they are read one hour later (EU: last Sunday of March to last Sunday of October; US: second Sunday of March
+to first Sunday of November). Default `none`. Applies to base and consumer load profiles and tariff pricing; EV, heating and battery-window schedules stay in standard time.
