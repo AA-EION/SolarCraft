@@ -128,7 +128,7 @@ pub fn set_user_defaults(patch: &Value, replace: bool) -> Result<Value> {
             "albedo" if !v.is_number() => return Err(e("INVALID_ARGUMENT", "albedo must be a number")),
             "losses" | "economics" | "tariff" | "simulation" | "grid" | "fields" if !v.is_object() => return Err(e("INVALID_ARGUMENT", format!("{k} must be an object"))),
             "mode" if !matches!(v.as_str(), Some("easy" | "detailed")) => return Err(e("INVALID_ARGUMENT", "mode must be easy or detailed")),
-            "report_language" if solarcraft_report::i18n::Lang::parse(v.as_str().unwrap_or("")).is_none() => return Err(e("INVALID_ARGUMENT", "report_language must be en, es, de or pt-BR")),
+            "report_language" if solarcraft_report::i18n::Lang::parse(v.as_str().unwrap_or("")).is_none() => return Err(e("INVALID_ARGUMENT", "report_language must be en, es, de, pt-BR, fr, it, pl, cs or tr")),
             "templates_dir" if !v.is_string() => return Err(e("INVALID_ARGUMENT", "templates_dir must be a path")),
             _ => {}
         }

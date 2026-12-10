@@ -155,7 +155,7 @@ fn network_fault_example() -> Value {
 pub fn cable_plan(path: &Path, edits: Option<Vec<Circuit>>, mode: &str) -> Result<Value> {
     let (mut store, mut project) = open(path)?;
     let mut circuits = edits.unwrap_or_else(|| project.cable_plan.clone());
-    if mode == "import_routes" { import_routes(&project, &mut circuits); }
+    if matches!(mode, "import_routes" | "sync_routes") { import_routes(&project, &mut circuits, mode == "sync_routes"); }
     if circuits.len() > 2000 { return Err(e("CABLE_PLAN", "Use at most 2000 circuits.")); }
     let electrical = derive::electrical(&project);
     let assigned = derive::modules_by_array(&electrical);
@@ -176,7 +176,7 @@ pub fn cable_plan(path: &Path, edits: Option<Vec<Circuit>>, mode: &str) -> Resul
                 rows.push(Some(estimate));
                 errors.push(None);
             }
-            Err(error) if matches!(mode, "preview" | "import_routes" | "save") => {
+            Err(error) if matches!(mode, "preview" | "import_routes" | "sync_routes" | "save") => {
                 rows.push(None);
                 errors.push(Some(error));
             }
@@ -231,7 +231,33 @@ pub fn cable_plan(path: &Path, edits: Option<Vec<Circuit>>, mode: &str) -> Resul
         "hourly": project.hourly_cables, "applied_dc_pct": project.losses.dc_wiring_pct.value, "applied_ac_pct": project.losses.ac_wiring_pct.value}))
 }
 
-fn import_routes(project: &Project, circuits: &mut Vec<Circuit>) {
+/// 3D routes into the cable plan. String home runs use the string's home-run length (the linked 3D cable route when
+/// there is one); AC routes become feeders bound to their inverter unit. With `refresh`, circuits already imported
+/// take the current 3D lengths.
+fn import_routes(project: &Project, circuits: &mut Vec<Circuit>, refresh: bool) {
+    use solarcraft_model::cable::Binding;
+    use solarcraft_scene::cables::CableKind;
+    if let Some(scene) = &project.scene {
+        if refresh {
+            for c in circuits.iter_mut() {
+                let Some(src) = c.source_route.as_deref() else { continue };
+                if let Some(route) = scene.cable(src) { c.length_m = route.length_m(); }
+                else if let Some(r) = scene.fields.iter().flat_map(|f| &f.strings).find(|r| r.id == src) {
+                    if scene.cables.iter().any(|x| x.string.as_deref() == Some(src)) { c.length_m = r.home_run_m / 2.0; c.extra_m = r.jumper_m; }
+                }
+            }
+        }
+        let electrical = derive::electrical(project);
+        for route in scene.cables.iter().filter(|c| c.kind == CableKind::Ac) {
+            if circuits.iter().any(|c| c.source_route.as_deref() == Some(route.id.as_str())) || route.length_m() <= 0.0 { continue; }
+            let Some(unit) = route.unit.as_ref().or_else(|| electrical.inverters.first().map(|u| &u.id)) else { continue };
+            let three = route.phases == 3;
+            circuits.push(Circuit { label: format!("{} ({})", route.name, route.id), kind: if three { Kind::AcThree } else { Kind::AcSingle }, metal: Metal::Copper,
+                length_m: route.length_m(), extra_m: 0.0, area_mm2: 10.0, temperature_c: 40.0, voltage_v: if three { 400.0 } else { 230.0 }, current_a: 16.0, circuits: 1,
+                target_drop_pct: 1.0, source_route: Some(route.id.clone()), ampacity_a: None, derating: 1.0, candidates: vec![],
+                binding: Some(Binding::InverterAc { unit_id: unit.clone() }), sizing_factor: 1.0, protection_a: None, design_current_a: None, code_protection: None, local_rule: None });
+        }
+    }
     for field in project.scene.iter().flat_map(|s| &s.fields) {
         if field.inverter_at.is_none() { continue; }
         let Some(array) = project.arrays.iter().find(|a| Some(&a.id) == field.array_id.as_ref()) else { continue };

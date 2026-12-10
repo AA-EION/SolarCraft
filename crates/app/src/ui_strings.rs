@@ -2,14 +2,23 @@
 //! UI strings for the native shells (single source for Windows and macOS).
 use std::collections::BTreeMap;
 
+/// Languages of the UI and the reports: (tag, name in its own language).
+pub const LANGUAGES: [(&str, &str); 9] = [("en", "English"), ("es", "Español"), ("de", "Deutsch"), ("pt-BR", "Português (BR)"),
+    ("fr", "Français"), ("it", "Italiano"), ("pl", "Polski"), ("cs", "Čeština"), ("tr", "Türkçe")];
+
 macro_rules! ui {
     ($($k:ident => [$en:expr, $es:expr, $de:expr, $pt:expr]),* $(,)?) => {
         pub fn strings(lang: &str) -> BTreeMap<&'static str, &'static str> {
-            let i = match lang.to_ascii_lowercase().get(..2) { Some("es") => 1, Some("de") => 2, Some("pt") => 3, _ => 0 };
+            let i = match lang.to_ascii_lowercase().get(..2) { Some("es") => 1, Some("de") => 2, Some("pt") => 3, Some("fr") => 4, Some("it") => 5, Some("pl") => 6, Some("cs") => 7, Some("tr") => 8, _ => 0 };
             let mut m = BTreeMap::new();
-            $( m.insert(stringify!($k), [$en, $es, $de, $pt][i]); )*
+            // The first four languages live in this table; French, Italian, Polish, Czech and
+            // Turkish are in `ui_strings_extra` and fall back to English for a missing key.
+            $( m.insert(stringify!($k), if i < 4 { [$en, $es, $de, $pt][i] } else { $en }); )*
+            if i >= 4 { for (key, row) in crate::ui_strings_extra::EXTRA { if let Some(slot) = m.get_mut(key) { *slot = row[i - 4]; } } }
             m
         }
+        /// Every key of the table.
+        pub fn keys() -> Vec<&'static str> { vec![$(stringify!($k)),*] }
     };
 }
 
@@ -616,6 +625,7 @@ ui! {
     customer_short => ["Customer Short", "Cliente breve", "Kundenkurzbericht", "Cliente breve"],
     customer_extended => ["Customer Extended", "Cliente detallado", "Kundenlangbericht", "Cliente detalhado"],
     system_planner => ["System Planner", "Diseño del sistema", "Anlagenplaner", "Projeto do sistema"],
+    presentation => ["Presentation", "Presentación", "Präsentation", "Apresentação"],
     app_title => ["SolarCraft", "SolarCraft", "SolarCraft", "SolarCraft"],
     new_project => ["New project…", "Nuevo proyecto…", "Neues Projekt…", "Novo projeto…"],
     open_project => ["Open project…", "Abrir proyecto…", "Projekt öffnen…", "Abrir projeto…"],
@@ -752,4 +762,39 @@ ui! {
     rcd_type_b => ["RCD type B required (inverter does not exclude DC fault currents)", "Diferencial tipo B necesario (el inversor no excluye corrientes de falla CC)", "FI Typ B erforderlich (Wechselrichter schließt DC-Fehlerströme nicht aus)", "DR tipo B necessário (o inversor não exclui correntes de falta CC)"],
     bill_of_materials => ["Bill of materials", "Lista de materiales", "Stückliste", "Lista de materiais"],
     protection_devices => ["Protection devices", "Dispositivos de protección", "Schutzeinrichtungen", "Dispositivos de proteção"],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values that are written the same in English: names, symbols, acronyms, loan words.
+    const SAME_AS_ENGLISH: &[&str] = &["SolarCraft", "SOC", "Erbs", "Boland", "Reindl", "Orgill–Hollands", "DISC (Maxwell)", "BRL (Boland–Ridley–Lauret)",
+        "PVsyst (Uc, Uv)", "Sandia (a, b, ΔT)", "Model", "Format", "Material", "Catalog", "Maximum (kA)", "Min / max (kA)", "Boost", "Backtracking",
+        "Module", "Project", "Error", "Simulation", "Transparency", "Cash flow", "Net metering", "Cable", "Fuse", "Status", "Modules", "Generator", "Rotation (°)", "Phases", "Constant", "Aluminium", "Rectangle",
+        "Latitude (°N)", "Longitude (°E)", "Irradiance (W/m²)", "Min / max (kA)", "Inverter"];
+
+    #[test]
+    fn every_key_in_every_language() {
+        let en = strings("en");
+        let keys = keys();
+        assert_eq!(en.len(), keys.len(), "duplicate keys in the English table");
+        let extra: std::collections::HashSet<&str> = crate::ui_strings_extra::EXTRA.iter().map(|(k, _)| *k).collect();
+        for key in &keys { assert!(extra.contains(key), "{key} has no fr/it/pl/cs/tr row"); }
+        for key in &extra { assert!(en.contains_key(key), "{key} is not a UI key"); }
+        let placeholders = |t: &str| t.matches("{}").count();
+        for (tag, _) in LANGUAGES {
+            let t = strings(tag);
+            assert_eq!(t.len(), keys.len(), "{tag}");
+            for key in &keys {
+                let v = t[key];
+                assert!(!v.trim().is_empty(), "{tag}/{key} is empty");
+                assert_eq!(placeholders(v), placeholders(en[key]), "{tag}/{key} placeholders");
+                if !matches!(tag, "en" | "es" | "de" | "pt-BR") {
+                    assert!(v != en[key] || SAME_AS_ENGLISH.contains(&v) || en[key].chars().count() <= 4 || !en[key].chars().any(|c| c.is_ascii_lowercase()),
+                        "{tag}/{key} is still English: {v}");
+                }
+            }
+        }
+    }
 }

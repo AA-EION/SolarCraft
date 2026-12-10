@@ -132,7 +132,7 @@ fn modules_fill_a_roof_face_around_openings_and_chimneys_and_route_into_strings(
 }
 
 fn ground(rows: u32, tables: u32, across: u32, up: u32, pitch: f64, tilt: f64) -> Edit {
-    Edit::AddField { id: None, name: "Rows".into(), array_id: None, mount: Mount::Ground { origin: [0.0, 0.0], azimuth_deg: 180.0, tilt_deg: tilt, rows, tables_per_row: tables, modules_across: across, modules_up: up, row_pitch: pitch, table_gap: 0.5, clearance: 0.5, terrain: None }, module: ModuleDims { length: 2.0, width: 1.0, bypass_diodes: 3 }, layout: FieldLayout { orientation: Orientation::Portrait, gap_x: 0.0, gap_y: 0.0, setback: 0.0, obstacle_clearance: 0.0 }, source: None }
+    Edit::AddField { id: None, name: "Rows".into(), array_id: None, mount: Mount::Ground { origin: [0.0, 0.0], azimuth_deg: 180.0, tilt_deg: tilt, rows, tables_per_row: tables, modules_across: across, modules_up: up, row_pitch: pitch, table_gap: 0.5, clearance: 0.5, terrain: None }, module: ModuleDims { length: 2.0, width: 1.0, bypass_diodes: 3 }, layout: FieldLayout { orientation: Orientation::Portrait, gap_x: 0.0, gap_y: 0.0, setback: 0.0, obstacle_clearance: 0.0, rules: None }, source: None }
 }
 
 fn wall(y: f64, h: f64) -> Edit {

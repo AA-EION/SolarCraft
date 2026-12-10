@@ -865,6 +865,8 @@ public sealed partial class MainWindow
                         F(N(b?["bill_without"], "total"), 2), F(N(b?["bill_with"], "total"), 2),
                     }), 8));
             p.Children.Add(Note($"{T("npv")} {F(N(c, "npv"))} {S(c, "currency")} · {T("irr")} {(c["irr_pct"] is null ? "–" : F(N(c, "irr_pct"), 1) + " %")} · {T("payback")} {(c["payback_years"] is null ? "–" : F(N(c, "payback_years"), 1))} · LCOE {F(N(c, "lcoe_per_kwh"), 3)}"));
+            if (c["bankability"] is JsonObject bk)
+                p.Children.Add(Note($"DSCR min {F(N(bk, "min_dscr"), 2)} · avg {F(N(bk, "avg_dscr"), 2)} · LLCR {F(N(bk, "llcr"), 2)} · PLCR {F(N(bk, "plcr"), 2)}"));
             var years = Arr(c["years"]);
             var max = Math.Max(1, years.Max(y => Math.Abs(N(y, "cumulative"))));
             var bars = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, Height = 140 };

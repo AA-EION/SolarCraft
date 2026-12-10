@@ -451,8 +451,9 @@ struct ReportPage: View {
                 Text(m.t("customer_short")).tag("customer_short")
                 Text(m.t("customer_extended")).tag("customer_extended")
                 Text(m.t("system_planner")).tag("system_planner")
+                Text(m.t("presentation")).tag("presentation")
             }
-            Picker(m.t("language"), selection: $lang) { Text("English").tag("en"); Text("Español").tag("es"); Text("Deutsch").tag("de"); Text("Português (BR)").tag("pt") }
+            Picker(m.t("language"), selection: $lang) { Text("English").tag("en"); Text("Español").tag("es"); Text("Deutsch").tag("de"); Text("Português (BR)").tag("pt"); Text("Français").tag("fr"); Text("Italiano").tag("it"); Text("Polski").tag("pl"); Text("Čeština").tag("cs"); Text("Türkçe").tag("tr") }
             Picker(m.t("format"), selection: $format) { Text("PDF").tag("pdf"); Text("DOCX").tag("docx") }.pickerStyle(.segmented)
             TextField(m.t("designer"), text: $designer)
             Button(m.t("export_report")) {

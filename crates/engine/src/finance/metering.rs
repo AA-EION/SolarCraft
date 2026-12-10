@@ -109,11 +109,13 @@ pub(super) fn bill(
     let mut peak = [0.0_f64; 12];
     let mut monthly_cost = [0.0; 12];
     let mut bill = Bill { fixed: tariff.fixed_per_month * 12.0, ..Bill::default() };
+    let holiday_flags = tariff.holidays.as_ref().map(|h| h.flags());
     for (k, &hoy) in local_hour.iter().enumerate() {
         let lt = local_time(hoy);
         let month = lt.month as usize - 1;
+        let weekday = super::billing_weekday(tariff, lt.day_of_year, lt.weekday, holiday_flags.as_ref());
         let zone = tariff.zones.as_ref()
-            .and_then(|z| z.zone(lt.weekday, lt.month - 1, lt.hour))
+            .and_then(|z| z.zone(weekday, lt.month - 1, lt.hour))
             .and_then(|code| code.checked_sub(1))
             .map(|i| i as usize)
             .filter(|&i| i < prices.len())
@@ -133,7 +135,8 @@ pub(super) fn bill(
         bill.import_kwh += imported;
         bill.export_kwh += exported;
     }
-    bill.demand = peak.iter().sum::<f64>() * tariff.demand_charge_per_kw_month;
+    if tariff.capacity.is_some() { (bill.demand, bill.capacity) = super::demand_charges(tariff, &peak); }
+    else { bill.demand = peak.iter().sum::<f64>() * tariff.demand_charge_per_kw_month; }
     let mut metering = MeteringBill::default();
     if bill.export_kwh == 0.0 && prices.len() == 1
         && terms.zone_rates.first().is_some_and(|rate| rate.tiers.len() == 1)
@@ -193,7 +196,7 @@ pub(super) fn bill(
     if let Some(NetMeteringMinimum::AnnualCharge { amount }) = terms.minimum {
         bill.minimum_charge = (amount - bill.energy).max(0.0);
     }
-    bill.total = bill.energy + bill.demand + bill.fixed + bill.minimum_charge - bill.export_credit;
+    bill.total = bill.energy + bill.demand + bill.fixed + bill.minimum_charge + bill.capacity - bill.export_credit;
     bill.metering = Some(metering);
     bill
 }

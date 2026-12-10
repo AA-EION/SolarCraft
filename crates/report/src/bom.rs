@@ -59,8 +59,9 @@ pub(crate) fn section(input: &ReportInput) -> ContentSection {
         tr(l, "Unit", "Unidad", "Einheit", "Unidade"),
         tr(l, "Source", "Origen", "Quelle", "Origem"),
     ], bom.lines.iter().map(|line| {
-        let unit = match line.unit { "pcs" => tr(l, "pcs", "uds", "Stk", "un"), other => other.to_string() };
-        let quantity = if line.unit == "m" { l.num(line.quantity, 1) } else { l.num(line.quantity, 0) };
+        let us = crate::units::of(input.project);
+        let unit = match line.unit { "pcs" => tr(l, "pcs", "uds", "Stk", "un"), "m" => crate::units::length_unit(us).to_string(), other => other.to_string() };
+        let quantity = if line.unit == "m" { l.num(crate::units::length(us, line.quantity), 1) } else { l.num(line.quantity, 0) };
         vec![category(l, line.category), if line.manufacturer.is_empty() { "–".into() } else { line.manufacturer.clone() },
             line.model.clone(), quantity, unit, source(l, &line.source)]
     }));

@@ -12,6 +12,9 @@ struct ScenePage: View {
     @State private var pitch = 35.0
     @State private var zoom = 1.0
     @State private var colorBy = "material"
+    @State private var sunOn = false
+    @State private var sunHour = 12.0
+    @State private var sunMonth = 6.0
     @State private var image: NSImage?
     @State private var legend: [(String, Color)] = []
     @State private var scene: JSONDict = [:]
@@ -61,6 +64,7 @@ struct ScenePage: View {
         let angles = (yaw, pitch, zoom)
         let dimensions = (Double(size.width), Double(size.height))
         let color = colorBy
+        let sun: [String: Double]? = sunOn ? ["month": sunMonth, "day": 21, "hour": sunHour] : nil
         let selection = selected
         Task { @MainActor in
             defer {
@@ -76,6 +80,7 @@ struct ScenePage: View {
                                   "width": dimensions.0, "height": dimensions.1]
                     var params: JSONDict = ["file": path, "camera": camera, "color_by": color]
                     if let selection { params["selected"] = selection }
+                    if let sun { params["sun"] = sun }
                     return (try Core.invokeRaw("scene_get", ["file": path]),
                             try Core.invokeRaw("scene_image", params))
                 }.value
@@ -129,6 +134,13 @@ struct ScenePage: View {
                         Button { zoom = min(12, zoom * 1.25); refresh() } label: { Image(systemName: "plus.magnifyingglass") }
                         Button { yaw = 25; pitch = 35; zoom = 1; refresh() } label: { Image(systemName: "scope") }
                         Button { m.undo(); refresh() } label: { Label(m.t("undo"), systemImage: "arrow.uturn.backward") }
+                    }
+                    HStack {
+                        // Shade animation: colours modules by their shaded fraction at the chosen day (21st) and local solar hour.
+                        Toggle("Sun", isOn: $sunOn).onChange(of: sunOn) { refresh() }
+                        Stepper("Month \(Int(sunMonth))", value: $sunMonth, in: 1...12).disabled(!sunOn).onChange(of: sunMonth) { refresh() }
+                        Slider(value: $sunHour, in: 4...20, step: 0.5).frame(width: 240).disabled(!sunOn).onChange(of: sunHour) { refresh() }
+                        Text(String(format: "%02d:%02d", Int(sunHour), Int((sunHour - Double(Int(sunHour))) * 60)))
                     }
                     ZStack(alignment: .topLeading) {
                         Group {

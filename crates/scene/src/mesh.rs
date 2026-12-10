@@ -48,6 +48,7 @@ pub fn normal(ring: &[V3]) -> V3 {
 pub fn area(face: &Face) -> f64 { triangulate(face).iter().map(|t| 0.5 * dot(cross(sub(t[1], t[0]), sub(t[2], t[0])), cross(sub(t[1], t[0]), sub(t[2], t[0]))).sqrt()).sum() }
 
 fn plan_area(p: &[P2]) -> f64 { solarcraft_geometry::poly::ring_area(p) }
+pub(crate) fn ccw_pub(p: &[P2]) -> Vec<P2> { ccw(p) }
 fn ccw(p: &[P2]) -> Vec<P2> { let mut v = p.to_vec(); if plan_area(&v) < 0.0 { v.reverse(); } v }
 
 /// Plane through three non-collinear ring points, as z = f(x, y); None if vertical.
@@ -188,6 +189,8 @@ pub fn faces(o: &Object) -> Vec<Face> {
                 Roof::HipWithSetback { pitch_deg, ridge_setback_m } if fp.len() == 4 => {
                     pitched(id, &fp, base, *eave_height, *pitch_deg, true, Some(*ridge_setback_m), &mut out)
                 }
+                r @ (Roof::Barrel { .. } | Roof::Mansard { .. } | Roof::Gambrel { .. } | Roof::HipUneven { .. } | Roof::Cross { .. })
+                    if crate::roofs::build(id, &fp, base, *eave_height, r, &mut out) => {}
                 _ => prism(id, &fp, base, &|_| top, Role::Wall, Role::Roof, &mut out),
             }
             let extra = cut_openings(id, openings, &mut out);

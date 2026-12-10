@@ -221,11 +221,22 @@ fn color_by(params: &Value) -> ColorBy {
     match params.get("color_by").and_then(Value::as_str) { Some("string") => ColorBy::String, Some("shading") => ColorBy::Shading, _ => ColorBy::Material }
 }
 
+/// Colour mode and module loss map. A `sun: {month, day, hour}` parameter colours the modules by their
+/// shaded fraction at that moment (shade animation); otherwise the latest annual losses for `color_by: shading`.
+fn viewport_colors(path: &Path, p: &Project, params: &Value) -> Result<(ColorBy, Option<HashMap<String, f64>>)> {
+    if let Some(sun) = params.get("sun").filter(|v| v.is_object()) {
+        let g = |k: &str, d: f64| sun.get(k).and_then(Value::as_f64).unwrap_or(d);
+        return Ok((ColorBy::Shading, Some(crate::scene_extras::frame_losses(p, g("month", 6.0) as u32, g("day", 21.0) as u32, g("hour", 12.0)))));
+    }
+    let colors = color_by(params);
+    let map = if matches!(colors, ColorBy::Shading) { Some(shading_map(path)?) } else { None };
+    Ok((colors, map))
+}
+
 /// Projected polygons for the viewport.
 pub fn render(path: &Path, params: &Value) -> Result<view::View> {
     let (_, p) = open(path)?;
-    let colors = color_by(params);
-    let map = if matches!(colors, ColorBy::Shading) { Some(shading_map(path)?) } else { None };
+    let (colors, map) = viewport_colors(path, &p, params)?;
     Ok(view::render(&scene_of(&p), &camera(params)?, colors, map.as_ref(), params.get("selected").and_then(Value::as_str)))
 }
 
@@ -233,8 +244,7 @@ pub fn render(path: &Path, params: &Value) -> Result<view::View> {
 pub fn image(path: &Path, params: &Value) -> Result<Value> {
     use base64::Engine;
     let (_, p) = open(path)?;
-    let colors = color_by(params);
-    let map = if matches!(colors, ColorBy::Shading) { Some(shading_map(path)?) } else { None };
+    let (colors, map) = viewport_colors(path, &p, params)?;
     let r = view::raster(&scene_of(&p), &camera(params)?, colors, map.as_ref(), params.get("selected").and_then(Value::as_str));
     Ok(json!({"width": r.width, "height": r.height, "png_base64": base64::engine::general_purpose::STANDARD.encode(r.png()), "legend": r.legend, "north": r.north}))
 }

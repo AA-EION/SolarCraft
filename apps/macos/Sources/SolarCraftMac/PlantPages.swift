@@ -881,6 +881,9 @@ struct EconomicsPage: View {
                             Kpi(label: m.t("payback"), value: (c["payback_years"] as? NSNumber).map { fmt($0.doubleValue, 1) } ?? "–", unit: "a")
                             Kpi(label: "LCOE", value: fmt(num(c, "lcoe_per_kwh"), 3), unit: str(c, "currency") + "/kWh")
                         }
+                        if let b = c["bankability"] as? [String: Any] {
+                            Text("DSCR min \(fmt(num(b, "min_dscr"), 2)) · avg \(fmt(num(b, "avg_dscr"), 2)) · LLCR \(fmt(num(b, "llcr"), 2)) · PLCR \(fmt(num(b, "plcr"), 2))").font(.caption)
+                        }
                         consumerBills(c)
                         Chart(dicts(c["years"]).indices, id: \.self) { i in
                             let y = dicts(c["years"])[i]

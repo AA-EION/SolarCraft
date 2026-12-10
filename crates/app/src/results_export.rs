@@ -20,7 +20,7 @@ timestamps mark the start of the interval.";
 fn bad(message: impl std::fmt::Display) -> crate::AppError { e("INVALID_ARGUMENT", message) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Resolution { Hourly, Daily, Monthly, Annual }
+pub(crate) enum Resolution { Hourly, Daily, Monthly, Annual }
 
 impl Resolution {
     fn parse(text: &str) -> Result<Self> {
@@ -30,15 +30,15 @@ impl Resolution {
     fn name(self) -> &'static str { match self { Self::Hourly => "hourly", Self::Daily => "daily", Self::Monthly => "monthly", Self::Annual => "annual" } }
 }
 
-struct Run { project: solarcraft_model::Project, result: SimResult, store: solarcraft_store::Store }
+pub(crate) struct Run { pub(crate) project: solarcraft_model::Project, pub(crate) result: SimResult, store: solarcraft_store::Store }
 
-fn load(path: &Path) -> Result<Run> {
+pub(crate) fn load(path: &Path) -> Result<Run> {
     let (store, project) = open(path)?;
     let result = crate::current_results(&store, &project)?.ok_or_else(|| e("NO_RESULTS", "No results yet. Run the simulation first."))?;
     Ok(Run { project, result, store })
 }
 
-fn weather(run: &Run) -> Option<solarcraft_weather::Weather> { crate::load_weather(&run.store, &run.project).ok().map(|(w, _)| w) }
+pub(crate) fn weather(run: &Run) -> Option<solarcraft_weather::Weather> { crate::load_weather(&run.store, &run.project).ok().map(|(w, _)| w) }
 
 /// Month (1-based) and day of month (1-based) of a 0-based day of the reference year.
 fn month_day(day: u32) -> (u32, u32) {
@@ -56,10 +56,10 @@ fn requested(params: &Value, key: &str) -> Result<Option<Vec<String>>> {
     }
 }
 
-struct Column { channel: Channel, unit: String, values: Vec<f64> }
+pub(crate) struct Column { pub(crate) channel: Channel, pub(crate) unit: String, pub(crate) values: Vec<f64> }
 
 /// Aggregate the chosen channels. Returns the timestamps and one column per channel.
-fn table(run: &Run, w: Option<&solarcraft_weather::Weather>, keys: &[String], resolution: Resolution, kwh: bool) -> Result<(Vec<String>, Vec<Column>)> {
+pub(crate) fn table(run: &Run, w: Option<&solarcraft_weather::Weather>, keys: &[String], resolution: Resolution, kwh: bool) -> Result<(Vec<String>, Vec<Column>)> {
     let r = &run.result;
     let order = series::local_order(r);
     let group_of = |hour: u32| -> usize { match resolution {

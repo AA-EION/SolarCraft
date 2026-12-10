@@ -24,6 +24,7 @@ public sealed partial class MainWindow
     private const int SceneW = 900, SceneH = 540;
     private double _yaw = 25, _pitch = 35, _zoom = 1;
     private string _colorBy = "material";
+    private double _sunHour = -1; // shade animation: local solar hour on the 21st of June; below 4 = off
     private JsonNode? _hit;
     private Image? _sceneImage;
     private StackPanel? _sceneInspector, _sceneLegend;
@@ -49,6 +50,9 @@ public sealed partial class MainWindow
             Btn("+", () => { _zoom = Math.Min(12, _zoom * 1.25); RenderScene(); }),
             Btn("⟲", () => { _yaw = 25; _pitch = 35; _zoom = 1; RenderScene(); }),
             Btn(T("undo"), () => { Try(() => Api.Invoke("undo", new { file = _file })); Reload(); })));
+        var sun = new Microsoft.UI.Xaml.Controls.Slider { Minimum = 3.5, Maximum = 20, StepFrequency = 0.5, Width = 260, Value = _sunHour < 0 ? 3.5 : _sunHour };
+        sun.ValueChanged += (_, e) => { _sunHour = e.NewValue < 4 ? -1 : e.NewValue; RenderScene(); };
+        p.Children.Add(Row(new TextBlock { Text = "Sun (hour, 21 June)", VerticalAlignment = VerticalAlignment.Center }, sun));
         _sceneImage = new Image { Width = SceneW, Height = SceneH, Stretch = Stretch.Fill };
         var host = new Grid { Width = SceneW, Height = SceneH, HorizontalAlignment = HorizontalAlignment.Left, BorderThickness = new Thickness(1), BorderBrush = new SolidColorBrush(Colors.Gray), Background = new SolidColorBrush(Colors.WhiteSmoke) };
         host.Children.Add(_sceneImage);
@@ -83,7 +87,8 @@ public sealed partial class MainWindow
         _rendering = true;
         try
         {
-            var request = new { file, camera = SceneCamera(), color_by = _colorBy, selected = SceneSelected() };
+            object? sun = _sunHour >= 4 ? new { month = 6, day = 21, hour = _sunHour } : null;
+            var request = new { file, camera = SceneCamera(), color_by = _colorBy, selected = SceneSelected(), sun };
             var (counts, frame, bytes) = await Task.Run(() =>
             {
                 var scene = Api.Invoke("scene_get", new { file });

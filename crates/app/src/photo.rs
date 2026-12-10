@@ -230,7 +230,7 @@ fn layout_from(project: &Path, path: Option<&Path>, opts: Options, preview: bool
 }
 
 pub(crate) fn report_figures(store: &solarcraft_store::Store, project: &solarcraft_model::Project, view: &mut solarcraft_report::View) -> Result<()> {
-    if view.report_type == solarcraft_report::ReportType::CustomerShort { return Ok(()); }
+    if matches!(view.report_type, solarcraft_report::ReportType::CustomerShort | solarcraft_report::ReportType::Presentation) { return Ok(()); }
     use std::fmt::Write;
     for photo in &project.roof_photos {
         let Some((array, roof)) = project.arrays.iter().find(|a| a.id == photo.array_id)

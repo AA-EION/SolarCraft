@@ -5,7 +5,7 @@
 //!
 //! Every section is optional on disk (`#[serde(default)]`), so schema-1
 //! projects open unchanged and behave exactly as before.
-use crate::economics::{DynamicPrices, ExportPriceChange, Incentive, LoanTerms, SpotSeries, TariffPhase, Taxes};
+use crate::economics::{ComponentOm, DynamicPrices, FollowUpInvestment, ExportPriceChange, Incentive, LoanTerms, SpotSeries, TariffPhase, Taxes};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------- stringing
@@ -527,6 +527,39 @@ impl DemandMinimum {
     }
 }
 
+/// Capacity-price terms. All demand is the hourly import in kW.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CapacityTariff {
+    /// Charge per kW of the year's highest hourly import (billed once a year).
+    #[serde(default)]
+    pub annual_peak_per_kw: f64,
+    /// Contracted capacity, kW; zero means none.
+    #[serde(default)]
+    pub contracted_kw: f64,
+    /// Fixed price per contracted kW and year, charged whatever is imported.
+    #[serde(default)]
+    pub contracted_price_per_kw_year: f64,
+    /// Penalty per kW by which a month's peak exceeds the contracted capacity (charged for each month with an overrun).
+    #[serde(default)]
+    pub overrun_penalty_per_kw: f64,
+    /// Ratchet on the monthly demand charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet: Option<DemandRatchet>,
+}
+
+/// Billing demand = max(month's peak, `pct` % of the highest peak of the previous `months` months).
+/// The year repeats, so January looks back into the preceding months of the same year.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DemandRatchet { pub pct: f64, pub months: u32 }
+
+impl CapacityTariff {
+    pub fn valid(&self) -> bool {
+        [self.annual_peak_per_kw, self.contracted_kw, self.contracted_price_per_kw_year, self.overrun_penalty_per_kw]
+            .iter().all(|v| v.is_finite() && (0.0..=1e9).contains(v))
+            && self.ratchet.is_none_or(|r| r.pct.is_finite() && (0.0..=100.0).contains(&r.pct) && (1..=12).contains(&r.months))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsumerTariff {
     pub consumer: Consumer,
@@ -562,6 +595,12 @@ pub struct Tariff {
     pub demand_charge_per_kw_month: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub demand_minimum: Option<DemandMinimum>,
+    /// Annual-peak, contracted-capacity and ratchet charges on top of the monthly demand charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<CapacityTariff>,
+    /// Holidays billed as a Sunday (or Saturday) in time-of-use periods and zone schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holidays: Option<crate::holidays::HolidayCalendar>,
     /// Annual price escalation, %.
     pub import_escalation_pct: f64,
     pub export_escalation_pct: f64,
@@ -712,7 +751,7 @@ impl ZoneSchedule {
 impl Default for Tariff {
     fn default() -> Self {
         Tariff { name: "Flat tariff".into(), currency: "EUR".into(), import_price: 0.30, tou: vec![], export: ExportCompensation::Fixed { price: 0.08 }, net_metering: None,
-                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, demand_minimum: None, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None,
+                 fixed_per_month: 0.0, demand_charge_per_kw_month: 0.0, demand_minimum: None, capacity: None, holidays: None, import_escalation_pct: 2.0, export_escalation_pct: 0.0, consumer_rates: vec![], zones: None, catalog_ref: None, export_catalog_ref: None, catalog_import_rate: None, catalog_base_charge: None, catalog_export_rate: None,
                  export_changes: vec![], phases: vec![], dynamic: None, spot: None }
     }
 }
@@ -750,6 +789,12 @@ pub struct Economics {
     /// VAT, income tax and depreciation (disabled by default).
     #[serde(default, skip_serializing_if = "Taxes::is_default")]
     pub tax: Taxes,
+    /// Dated follow-up investments and replacements beyond the inverter and battery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_ups: Vec<FollowUpInvestment>,
+    /// Operation and maintenance by component, added to the percentage-of-investment O&M.
+    #[serde(default, skip_serializing_if = "ComponentOm::is_default")]
+    pub component_om: ComponentOm,
 }
 
 impl Default for Economics {
@@ -757,7 +802,7 @@ impl Default for Economics {
         Economics { horizon_years: 20, discount_rate_pct: 4.0, cost_fixed: 1500.0, cost_per_kwp: 1100.0, cost_per_battery_kwh: 450.0,
                     om_pct_of_investment: 1.0, om_escalation_pct: 2.0, inverter_replacement_year: 13, inverter_replacement_cost: 0.0,
                     battery_replacement_year: 12, battery_replacement_cost: 0.0, degradation_pct_per_year: 0.4, subsidy: 0.0, loan: None,
-                    loans: vec![], incentives: vec![], tax: Taxes::default() }
+                    loans: vec![], incentives: vec![], tax: Taxes::default(), follow_ups: vec![], component_om: ComponentOm::default() }
     }
 }
 

@@ -305,6 +305,11 @@ pub fn plan_with_source(scene: &Scene, imp: &Imported, relink: bool, source_key:
                 let new_obj = host_ids.get(obj).map_or(obj, String::as_str);
                 crate::place::Mount::Roof { face: format!("{new_obj}/{rest}"), standoff: *standoff }
             }
+            crate::place::Mount::RoofRack { face, rack } => {
+                let (obj, rest) = face.split_once('/').unwrap_or((face, ""));
+                let new_obj = host_ids.get(obj).map_or(obj, String::as_str);
+                crate::place::Mount::RoofRack { face: format!("{new_obj}/{rest}"), rack: rack.clone() }
+            }
             m => m.clone(),
         };
         let array_id = f.array_id.clone().filter(|array_id| bound_arrays.insert(array_id.clone()));

@@ -2,7 +2,8 @@
 // SolarCraft customer report template (original design).
 #let d = json("data.json")
 #let s = d.s
-#let teal = rgb("#0f5c63")
+#let brand = d.at("brand", default: (:))
+#let teal = if brand.at("primary", default: none) != none { rgb(brand.primary) } else { rgb("#0f5c63") }
 #let ink = rgb("#1f2937")
 #let muted = rgb("#6b7280")
 #let rule = rgb("#e5e7eb")
@@ -32,6 +33,19 @@
     inset: (x: 4pt, y: 4.5pt), align: (x, y) => align-cols.at(x, default: right), ..cells)
 }
 
+// Company identity from a report template
+#if "brand" in d {
+  let name = brand.at("company_name", default: "")
+  let address = brand.at("company_address", default: "")
+  let contact = brand.at("company_contact", default: "")
+  let logo = brand.at("logo_file", default: none)
+  if name != "" or address != "" or contact != "" or logo != none {
+    grid(columns: (1fr, auto), gutter: 12pt,
+      [#text(weight: "semibold", name)#if address != "" [ \ #address]#if contact != "" [ \ #contact]],
+      if logo != none { image(logo, height: 18mm) })
+    v(6pt)
+  }
+}
 // Cover
 #block(width: 100%, inset: (bottom: 6pt))[
   #text(size: 9pt, fill: teal, weight: "semibold", upper("SolarCraft"))

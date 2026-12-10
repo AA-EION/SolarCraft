@@ -89,7 +89,7 @@ public sealed partial class MainWindow : Window
         ReportTypeBox.Header = T("report_type");
         foreach (ComboBoxItem option in ReportTypeBox.Items) option.Content = T((string)option.Tag);
         var two = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
-        LangBox.SelectedIndex = two switch { "es" => 1, "de" => 2, "pt" => 3, _ => 0 };
+        LangBox.SelectedIndex = two switch { "es" => 1, "de" => 2, "pt" => 3, "fr" => 4, "it" => 5, "pl" => 6, "cs" => 7, "tr" => 8, _ => 0 };
     }
 
     private void ShowError(string msg) { Info.Severity = InfoBarSeverity.Error; Info.Title = T("error"); Info.Message = msg; Info.IsOpen = true; }

@@ -182,6 +182,62 @@ impl Incentive {
     }
 }
 
+// ---------------------------------------------------------------- follow-up investments and component O&M
+
+/// A dated investment or replacement. `amount` is stated in today's money and escalates
+/// from year 0 to `year`. With a `life_years`, the share of life left at the end of the
+/// analysis period is credited in the last year (straight-line residual value).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowUpInvestment {
+    pub name: String,
+    /// Project year of the payment, 1..=horizon.
+    pub year: u32,
+    pub amount: f64,
+    #[serde(default)]
+    pub escalation_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life_years: Option<u32>,
+}
+
+impl FollowUpInvestment {
+    pub fn valid(&self) -> bool {
+        self.year >= 1 && self.amount.is_finite() && (-1e12..=1e12).contains(&self.amount)
+            && self.escalation_pct.is_finite() && (-99.0..=100.0).contains(&self.escalation_pct)
+            && self.life_years.is_none_or(|l| (1..=200).contains(&l))
+    }
+    /// Escalated payment in its year.
+    pub fn cost(&self) -> f64 { self.amount * (1.0 + self.escalation_pct / 100.0).powi(self.year as i32) }
+    /// Share of the payment still unused at the end of year `horizon`, credited as residual value.
+    pub fn residual_share(&self, horizon: u32) -> f64 {
+        match self.life_years { Some(life) if self.year + life > horizon => f64::from(self.year + life - horizon).min(f64::from(life)) / f64::from(life), _ => 0.0 }
+    }
+}
+
+/// Annual operation and maintenance by component (currency per year), escalating from year 1 at its own rate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct ComponentOm {
+    #[serde(default)]
+    pub per_kwp: f64,
+    #[serde(default)]
+    pub per_battery_kwh: f64,
+    #[serde(default)]
+    pub fixed: f64,
+    #[serde(default)]
+    pub escalation_pct: f64,
+}
+
+impl ComponentOm {
+    pub fn is_default(&self) -> bool { *self == ComponentOm::default() }
+    pub fn valid(&self) -> bool {
+        [self.per_kwp, self.per_battery_kwh, self.fixed].iter().all(|v| v.is_finite() && (0.0..=1e9).contains(v))
+            && self.escalation_pct.is_finite() && (-99.0..=100.0).contains(&self.escalation_pct)
+    }
+    /// Cost in project year `year` (1 = first year, nominal amounts).
+    pub fn cost(&self, year: u32, dc_kwp: f64, battery_kwh: f64) -> f64 {
+        (self.per_kwp * dc_kwp + self.per_battery_kwh * battery_kwh + self.fixed) * (1.0 + self.escalation_pct / 100.0).powi(year as i32 - 1)
+    }
+}
+
 // ---------------------------------------------------------------- tariff rules over time
 
 /// From the year after `after_year` the fixed export price is `price` (for example when a
@@ -249,6 +305,20 @@ pub(crate) fn validate(p: &Project, push: &mut dyn FnMut(&'static str, Severity,
         if !incentive.valid() {
             push("ECON_INCENTIVE", Severity::Error, format!("/economics/incentives/{i}"), "Check the incentive amount or price, and that the bonus years lie within 1..to_year.".into());
         }
+    }
+    for (i, f) in ec.follow_ups.iter().enumerate() {
+        if !f.valid() || f.year > ec.horizon_years {
+            push("ECON_FOLLOW_UP", Severity::Error, format!("/economics/follow_ups/{i}"), "Follow-up investments need a year within the analysis period, a finite amount, escalation within -99..100 % and a life of 1-200 years.".into());
+        }
+    }
+    if !ec.component_om.valid() {
+        push("ECON_COMPONENT_OM", Severity::Error, "/economics/component_om".into(), "Component O&M needs nonnegative amounts and an escalation within -99..100 %.".into());
+    }
+    if let Some(h) = &t.holidays {
+        if !h.valid() { push("TARIFF_HOLIDAYS", Severity::Error, "/tariff/holidays".into(), "Holiday dates must be real dates of the 365-day reference year (no 29 February).".into()); }
+    }
+    if let Some(c) = &t.capacity {
+        if !c.valid() { push("TARIFF_CAPACITY", Severity::Error, "/tariff/capacity".into(), "Capacity prices and the contracted capacity must be nonnegative; a ratchet needs 0-100 % over 1-12 months.".into()); }
     }
     if ec.loan.is_some() && !ec.loans.is_empty() {
         push("ECON_LOAN_DUPLICATE", Severity::Info, "/economics/loan".into(), "The single legacy loan is financed in addition to the loans list.".into());

@@ -203,12 +203,18 @@
               <ComboBoxItem Tag="customer_short" />
               <ComboBoxItem Tag="customer_extended" />
               <ComboBoxItem Tag="system_planner" />
+              <ComboBoxItem Tag="presentation" />
             </ComboBox>
             <ComboBox x:Name="LangBox" Width="220" SelectionChanged="OnReportLanguageChanged">
               <ComboBoxItem Content="English" Tag="en" />
               <ComboBoxItem Content="Español" Tag="es" />
               <ComboBoxItem Content="Deutsch" Tag="de" />
               <ComboBoxItem Content="Português (BR)" Tag="pt-BR" />
+              <ComboBoxItem Content="Français" Tag="fr" />
+              <ComboBoxItem Content="Italiano" Tag="it" />
+              <ComboBoxItem Content="Polski" Tag="pl" />
+              <ComboBoxItem Content="Čeština" Tag="cs" />
+              <ComboBoxItem Content="Türkçe" Tag="tr" />
             </ComboBox>
             <ComboBox x:Name="FormatBox" Width="220" SelectedIndex="0">
               <ComboBoxItem Content="PDF" Tag="pdf" />

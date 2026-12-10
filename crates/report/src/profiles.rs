@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{charts, tr, ReportInput, View};
+use crate::{charts, tr, units, ReportInput, View};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +10,15 @@ pub enum ReportType {
     #[default]
     CustomerExtended,
     SystemPlanner,
+    /// Landscape slide-style customer presentation.
+    Presentation,
+}
+
+impl ReportType {
+    /// The name used in the API and in report templates.
+    pub fn tag(self) -> &'static str {
+        match self { Self::CustomerShort => "customer_short", Self::CustomerExtended => "customer_extended", Self::SystemPlanner => "system_planner", Self::Presentation => "presentation" }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -18,6 +27,8 @@ pub enum ContentBlock {
     Text { text: String },
     Table { header: Vec<String>, rows: Vec<Vec<String>> },
     Figure { file: String, index: usize, caption: String },
+    /// Large figures with a label and a unit (presentation slides).
+    Kpis { items: Vec<crate::Kpi> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,7 +73,7 @@ pub(crate) fn add_roof_photo(view: &mut View, caption: String, svg: String) {
 
 /// Pictures the user attached to the project (extended and planner reports only).
 pub(crate) fn add_picture(view: &mut View, caption: String, svg: String) {
-    if view.report_type == ReportType::CustomerShort { return; }
+    if matches!(view.report_type, ReportType::CustomerShort | ReportType::Presentation) { return; }
     let lang = crate::i18n::Lang::parse(&view.lang).unwrap_or(crate::i18n::Lang::En);
     let index = view.contents.iter().position(|section| section.id == "pictures");
     let mut section = index.map(|i| view.contents.remove(i))
@@ -72,7 +83,19 @@ pub(crate) fn add_picture(view: &mut View, caption: String, svg: String) {
     view.contents.insert(index, section);
 }
 
-fn mass(l: crate::i18n::Lang, kg: f64) -> String {
+/// A saved custom chart (see `charts::custom_chart`) for the extended and planner reports.
+pub(crate) fn add_custom_chart(view: &mut View, caption: String, svg: String) {
+    if matches!(view.report_type, ReportType::CustomerShort | ReportType::Presentation) { return; }
+    let lang = crate::i18n::Lang::parse(&view.lang).unwrap_or(crate::i18n::Lang::En);
+    let index = view.contents.iter().position(|section| section.id == "custom_charts");
+    let mut section = index.map(|i| view.contents.remove(i))
+        .unwrap_or_else(|| ContentSection::new("custom_charts", tr(lang, "Custom charts", "Gráficos personalizados", "Eigene Diagramme", "Gráficos personalizados")));
+    section.figure(svg, caption, view);
+    let index = index.unwrap_or_else(|| view.contents.iter().position(|s| matches!(s.id, "notes" | "run")).unwrap_or(view.contents.len()));
+    view.contents.insert(index, section);
+}
+
+pub(crate) fn mass(l: crate::i18n::Lang, kg: f64) -> String {
     if kg >= 10_000.0 { format!("{} t", l.num(kg / 1000.0, 1)) } else { format!("{} kg", l.num(kg, 0)) }
 }
 
@@ -116,6 +139,10 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
     let l = input.lang;
     let s = &view.s;
     let r = input.result;
+    if view.report_type == Presentation {
+        crate::presentation::compose(view, input);
+        return;
+    }
     let short = view.report_type == CustomerShort;
     if short {
         view.title = tr(l, "Customer summary", "Resumen para el cliente", "Kundenkurzbericht", "Resumo para o cliente");
@@ -175,6 +202,7 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
             }
         }
         view.contents.push(content);
+        if section.id == "finance" && !short { economics_extras(view, input); }
     }
 
     view.contents.push(environment_section(input));
@@ -240,7 +268,7 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
     view.contents.push(run);
 }
 
-fn equipment_summary(input: &ReportInput) -> ContentSection {
+pub(crate) fn equipment_summary(input: &ReportInput) -> ContentSection {
     let p = input.project;
     let l = input.lang;
     let mut section = ContentSection::new("equipment", tr(l, "System components", "Componentes del sistema", "Anlagenkomponenten", "Componentes do sistema"));
@@ -264,6 +292,7 @@ fn equipment_summary(input: &ReportInput) -> ContentSection {
 
 fn planner_sections(input: &ReportInput) -> Vec<ContentSection> {
     let p = input.project;
+    let us = units::of(p);
     let r = input.result;
     let l = input.lang;
     let n = |value, digits| l.num(value, digits);
@@ -279,7 +308,7 @@ fn planner_sections(input: &ReportInput) -> Vec<ContentSection> {
                 [tr(l, "STC power", "Potencia STC", "STC-Leistung", "Potência STC"), format!("{} W", n(module.pmp_stc(), 1))],
                 ["Voc / Isc".into(), format!("{} V / {} A", n(module.v_oc, 2), n(module.i_sc, 2))],
                 ["Vmp / Imp".into(), format!("{} V / {} A", n(module.v_mp, 2), n(module.i_mp, 2))],
-                [tr(l, "Dimensions", "Dimensiones", "Abmessungen", "Dimensões"), format!("{} × {} m", n(module.length_m, 3), n(module.width_m, 3))],
+                [tr(l, "Dimensions", "Dimensiones", "Abmessungen", "Dimensões"), format!("{} × {} {}", n(units::length(us, module.length_m), 3), n(units::length(us, module.width_m), 3), units::length_unit(us))],
             ]);
         }
     }
@@ -304,10 +333,10 @@ fn planner_sections(input: &ReportInput) -> Vec<ContentSection> {
             "Perda resistiva no ponto indicado. Veja as premissas e as perdas horárias para o modelo aplicado."));
         cables.table(vec![
             tr(l, "Circuit", "Circuito", "Stromkreis", "Circuito"),
-            "mm²".into(), "m".into(), "ΔV (%)".into(), "W".into(),
+            units::cable_section_unit(us).into(), units::length_unit(us).into(), "ΔV (%)".into(), "W".into(),
         ], p.cable_plan.iter().filter_map(|c| {
             let e = c.estimate().ok()?;
-            Some([c.label.clone(), n(c.area_mm2, 2), n(e.conductor_m, 1), n(e.drop_pct, 2), n(e.loss_w, 1)])
+            Some([c.label.clone(), units::cable_section(l, us, c.area_mm2, 2), n(units::length(us, e.conductor_m), 1), n(e.drop_pct, 2), n(e.loss_w, 1)])
         }));
         out.push(cables);
         use solarcraft_model::protection::{Standard, Status};
@@ -370,8 +399,8 @@ fn planner_sections(input: &ReportInput) -> Vec<ContentSection> {
             tr(l, "Jumpers", "Puentes", "Modulverbinder", "Pontes"),
             tr(l, "To inverter", "Al inversor", "Zum Wechselrichter", "Ao inversor"),
         ], scene.fields.iter().flat_map(|field| field.strings.iter().map(move |route| [
-            field.name.clone(), route.id.clone(), route.modules.len().to_string(), format!("{} m", n(route.jumper_m, 1)),
-            field.inverter_at.map_or("–".into(), |_| format!("{} m", n(route.home_run_m, 1))),
+            field.name.clone(), route.id.clone(), route.modules.len().to_string(), format!("{} {}", n(units::length(us, route.jumper_m), 1), units::length_unit(us)),
+            field.inverter_at.map_or("–".into(), |_| format!("{} {}", n(units::length(us, route.home_run_m), 1), units::length_unit(us))),
         ])));
         if !routing.blocks.is_empty() { out.push(routing); }
     }
@@ -480,4 +509,53 @@ fn network_fault_section(input: &ReportInput) -> ContentSection {
         }
     }
     section
+}
+
+/// Bankability ratios and the sensitivity tornado of the economics (Extended and Planner reports).
+fn economics_extras(view: &mut View, input: &ReportInput) {
+    use solarcraft_engine::finance::{self, Plant, SensitivitySpec, Variable};
+    let (l, r, p) = (input.lang, input.result, input.project);
+    let n = |v: f64, d: usize| l.num(v, d);
+    let Some(f) = &r.finance else { return };
+    if let Some(b) = &f.bankability {
+        let mut section = ContentSection::new("bankability", tr(l, "Bankability", "Bancabilidad", "Finanzierbarkeit", "Bancabilidade"));
+        section.text(tr(l, "CFADS is the cash flow before debt service; ratios use the principal-weighted loan rate.", "CFADS es el flujo de caja antes del servicio de la deuda; los ratios usan la tasa de préstamo ponderada.", "CFADS ist der Cashflow vor Schuldendienst; die Kennzahlen nutzen den gewichteten Darlehenszins.", "CFADS é o fluxo de caixa antes do serviço da dívida; os índices usam a taxa de juros ponderada."));
+        section.table(vec![tr(l, "Measure", "Indicador", "Kennzahl", "Indicador"), tr(l, "Value", "Valor", "Wert", "Valor")], [
+            [tr(l, "Debt", "Deuda", "Fremdkapital", "Dívida"), format!("{} {}", n(b.debt, 0), f.currency)],
+            ["DSCR min".to_string(), n(b.min_dscr, 2)], ["DSCR avg".to_string(), n(b.avg_dscr, 2)], ["LLCR".to_string(), n(b.llcr, 2)], ["PLCR".to_string(), n(b.plcr, 2)],
+        ]);
+        section.table(vec![tr(l, "Year", "Año", "Jahr", "Ano"), "CFADS".into(), tr(l, "Debt service", "Servicio de la deuda", "Schuldendienst", "Serviço da dívida"), "DSCR".into()],
+            b.dscr.iter().map(|d| vec![d.year.to_string(), n(d.cfads, 0), n(d.debt_service, 0), n(d.dscr, 2)]));
+        view.contents.push(section);
+    }
+    let battery_kwh = p.storage_banks().filter_map(|bank| p.library.battery(&bank.battery_id).map(|x| x.capacity_kwh * f64::from(bank.units))).sum();
+    let plant = Plant { dc_kwp: r.annual.dc_kwp, ac_kw: r.annual.ac_kw, battery_kwh, pv_ac_kwh: r.balance.pv_generation_kwh };
+    let Ok(inputs) = finance::reconstruct(p, f, plant) else { return };
+    let spec = SensitivitySpec { variables: Variable::ALL.to_vec(), steps: vec![-20.0, 20.0] };
+    let s = finance::sensitivity(&inputs, &f.currency, &spec);
+    let label = |v: Variable| match v {
+        Variable::Investment => tr(l, "Investment", "Inversión", "Investition", "Investimento"),
+        Variable::ElectricityPrice => tr(l, "Electricity price", "Precio de la electricidad", "Strompreis", "Preço da eletricidade"),
+        Variable::FeedInPrice => tr(l, "Feed-in price", "Precio de inyección", "Einspeisevergütung", "Preço de injeção"),
+        Variable::Yield => tr(l, "Yield", "Producción", "Ertrag", "Produção"),
+        Variable::InterestRate => tr(l, "Interest rate (±20 pp)", "Tasa de interés (±20 pp)", "Zinssatz (±20 pp)", "Taxa de juros (±20 pp)"),
+        Variable::Escalation => tr(l, "Price escalation (±20 pp)", "Escalado de precios (±20 pp)", "Preissteigerung (±20 pp)", "Reajuste de preços (±20 pp)"),
+        Variable::Om => "O&M".into(),
+        Variable::DiscountRate => tr(l, "Discount rate (±20 pp)", "Tasa de descuento (±20 pp)", "Kalkulationszins (±20 pp)", "Taxa de desconto (±20 pp)"),
+    };
+    // Rates move by percentage points; ±20 pp would be absurd, so the chart uses ±2 pp for them.
+    let rows: Vec<(String, f64, f64)> = {
+        let spec = SensitivitySpec { variables: vec![Variable::InterestRate, Variable::Escalation, Variable::DiscountRate], steps: vec![-2.0, 2.0] };
+        let rates = finance::sensitivity(&inputs, &f.currency, &spec);
+        let mut all: Vec<_> = s.curves.iter().filter(|c| c.variable.unit() == "pct").chain(rates.curves.iter()).collect();
+        all.sort_by(|a, b| b.npv_swing.total_cmp(&a.npv_swing));
+        all.into_iter().map(|c| (label(c.variable).replace("±20 pp", "±2 pp"), c.npv_low, c.npv_high)).collect()
+    };
+    let mut section = ContentSection::new("sensitivity", tr(l, "Sensitivity of the net present value", "Sensibilidad del valor presente neto", "Sensitivität des Kapitalwerts", "Sensibilidade do valor presente líquido"));
+    section.text(tr(l, "Each input varies alone by ±20 % (rates by ±2 percentage points) on the stored simulation; yield scales the plant's bill reduction proportionally.",
+        "Cada dato varía solo ±20 % (tasas ±2 puntos porcentuales) sobre la simulación guardada; la producción escala proporcionalmente el ahorro de la planta.",
+        "Jede Eingabe variiert einzeln um ±20 % (Zinsen ±2 Prozentpunkte) auf der gespeicherten Simulation; der Ertrag skaliert die Ersparnis der Anlage proportional.",
+        "Cada entrada varia sozinha ±20 % (taxas ±2 pontos percentuais) sobre a simulação salva; a produção escala proporcionalmente a economia da usina."));
+    section.figure(charts::tornado(&rows, s.base.npv, &f.currency, l), tr(l, "Net present value by input", "Valor presente neto por dato", "Kapitalwert je Eingabe", "Valor presente líquido por entrada"), view);
+    view.contents.push(section);
 }

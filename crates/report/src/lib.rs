@@ -7,6 +7,11 @@ pub mod charts;
 pub mod docx;
 pub mod environment;
 pub mod i18n;
+mod i18n_phrases;
+mod i18n_strings;
+mod presentation;
+mod template;
+pub mod units;
 pub mod pdf;
 mod profiles;
 mod detail;
@@ -44,7 +49,7 @@ pub struct ArrayView { pub name: String, pub rows: Vec<[String; 2]> }
 pub struct Section { pub id: &'static str, pub title: String, pub intro: String, pub header: Vec<String>, pub rows: Vec<Vec<String>> }
 
 /// Pick the phrase for the report language (en, es, de, pt-BR).
-fn tr(l: Lang, en: &str, es: &str, de: &str, pt: &str) -> String { match l { Lang::En => en, Lang::Es => es, Lang::De => de, _ => pt }.to_string() }
+fn tr(l: Lang, en: &str, es: &str, de: &str, pt: &str) -> String { match l { Lang::En => en.to_string(), Lang::Es => es.to_string(), Lang::De => de.to_string(), Lang::PtBr => pt.to_string(), _ => i18n::phrase(l, en) } }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CustomerView { pub name: String, pub address: String }
@@ -86,9 +91,29 @@ pub struct View {
     pub report_type: ReportType,
     /// Ordered sections shared by the preview, PDF and DOCX.
     pub contents: Vec<ContentSection>,
+    /// Company identity and colours from a report template (absent without one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand: Option<Brand>,
+    #[serde(skip)]
+    pub(crate) logo: Option<(Vec<u8>, &'static str)>,
     #[serde(skip)]
     pub(crate) figures: Vec<String>,
 }
+
+/// Branding applied from a [`solarcraft_model::report::ReportTemplate`].
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Brand {
+    pub company_name: String,
+    pub company_address: String,
+    pub company_contact: String,
+    pub primary: Option<String>,
+    pub accent: Option<String>,
+    /// Name of the logo file the PDF template reads (`logo.png` or `logo.jpg`).
+    pub logo_file: Option<String>,
+}
+
+/// Rasterize any report SVG (a custom chart, for instance) at `scale` times its size.
+pub fn svg_png(svg: &str, scale: f32) -> Result<Vec<u8>, String> { docx::svg_to_png(svg, scale).map(|(data, _, _)| data) }
 
 /// Rasterize a preview at its designed on-screen dimensions.
 pub fn figure_png(view: &View, index: usize) -> Result<Vec<u8>, String> {
@@ -144,7 +169,7 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
     let p = inp.project;
     let r = inp.result;
     let n = |v: f64, d: usize| l.num(v, d);
-    let date = match l { Lang::En => format!("{:04}-{:02}-{:02}", inp.date.0, inp.date.1, inp.date.2), _ => format!("{:02}/{:02}/{:04}", inp.date.2, inp.date.1, inp.date.0) };
+    let date = l.date(inp.date);
     let kpis = vec![
         Kpi { label: s["kpi_size"].into(), value: n(r.annual.dc_kwp, 2), unit: "kWp".into() },
         Kpi { label: s["kpi_energy"].into(), value: n(r.annual.ac_kwh, 0), unit: "kWh".into() },
@@ -175,7 +200,7 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
     let lon = p.site.longitude.value;
     let site_rows = vec![
         [s["location"].into(), format!("{}° {}, {}° {}", n(lat.abs(), 4), if lat >= 0.0 { "N" } else { "S" }, n(lon.abs(), 4), if lon >= 0.0 { "E" } else { "W" })],
-        [s["elevation"].into(), format!("{} m", n(p.site.elevation.value, 0))],
+        [s["elevation"].into(), units::fmt_length(l, units::of(p), p.site.elevation.value, 0)],
         [s["weather_source"].into(), format!("{} — {}", inp.weather.provider, inp.weather.dataset)],
         [s["ghi"].into(), format!("{} kWh/m²", n(r.annual.ghi_kwh_m2, 0))],
         [s["poa"].into(), format!("{} kWh/m²", n(r.annual.poa_kwh_m2, 0))],
@@ -188,6 +213,7 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
     let step_label = |key: &str, en: &str| -> String {
         match (l, key) {
             (Lang::En, _) => en.to_string(),
+            (_, k) if l.is_extra() && (k != "grid" || !p.workflow.system.islanded()) && i18n::step_english(k).is_some() => i18n::phrase(l, i18n::step_english(k).unwrap_or(en)),
             (_, "nominal") => match l { Lang::Es => "Energía nominal (eficiencia STC)", Lang::De => "Nennenergie (STC-Wirkungsgrad)", _ => "Energia nominal (eficiência STC)" }.into(),
             (_, "irradiance_level") => match l { Lang::Es => "Nivel de irradiancia", Lang::De => "Einstrahlungsniveau", _ => "Nível de irradiância" }.into(),
             (_, "temperature") => match l { Lang::Es => "Temperatura de módulo", Lang::De => "Modultemperatur", _ => "Temperatura do módulo" }.into(),
@@ -233,7 +259,7 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
     };
     let model_name = format!("{:?}", p.simulation.transposition.value).replace("HayDavies", "Hay–Davies").replace("Perez", "Perez et al. (1990)");
     let roof_svgs: Vec<String> = p.arrays.iter().filter_map(|a| a.roof.as_ref().map(|r| {
-        let cap = format!("{} — {}", a.name.value, s["roof_caption"].replace("%N%", &r.modules.len().to_string()).replace("%S%", &n(r.params.setback, 2)));
+        let cap = format!("{} — {}", a.name.value, s["roof_caption"].replace("%S% m", &format!("%S% {}", units::length_unit(units::of(p)))).replace("%N%", &r.modules.len().to_string()).replace("%S%", &n(units::length(units::of(p), r.params.setback), 2)));
         charts::roof_plan(&r.face, &r.modules, &cap, l)
     })).filter(|svg| !svg.is_empty()).collect();
     let mut view = View {
@@ -291,6 +317,8 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
         sections: plant_sections(inp),
         report_type,
         contents: vec![],
+        brand: None,
+        logo: None,
         figures: vec![],
         s,
     };
@@ -306,6 +334,11 @@ impl View {
     /// Add an attached picture (see [`picture_svg`]) to the "Pictures" section; ignored in the short report.
     pub fn add_picture(&mut self, caption: String, svg: String) {
         profiles::add_picture(self, caption, svg);
+    }
+
+    /// Add a saved custom chart to the "Custom charts" section; ignored in the short report and the presentation.
+    pub fn add_custom_chart(&mut self, caption: String, svg: String) {
+        profiles::add_custom_chart(self, caption, svg);
     }
 }
 
@@ -393,7 +426,7 @@ pub fn plant_sections(inp: &ReportInput) -> Vec<Section> {
         }
         if let (Some(top), Some(bottom)) = (store.end_top_c, store.end_bottom_c) {
             rows.push(vec![tr(l,"Final upper / lower layer","Capas superior e inferior al cierre","Obere und untere Schicht am Ende","Camadas superior e inferior no final"),
-                format!("{} / {} °C", n(top,1), n(bottom,1))]);
+                format!("{} / {} {}", n(units::temperature(units::of(p), top),1), n(units::temperature(units::of(p), bottom),1), units::temperature_unit(units::of(p)))]);
             rows.push(vec![tr(l,"Hot water heat from the tank","Calor del tanque para agua caliente","Warmwasserwärme aus dem Speicher","Calor do tanque para água quente"),
                 format!("{} kWh",n(store.tank_to_hot_water_kwh,1))]);
         }

@@ -319,3 +319,134 @@ pub fn daily_lines(series: &[(String, Vec<f64>)], unit: &str, months: [&str; 12]
     s.push_str("</svg>");
     s
 }
+
+/// Tornado chart of the NPV: one bar per variable from its lowest to its highest NPV around the base case.
+/// `rows` = (label, npv_low, npv_high), largest swing first.
+pub fn tornado(rows: &[(String, f64, f64)], base: f64, currency: &str, lang: Lang) -> String {
+    let (w, l, r, t, row) = (640.0, 190.0, 24.0, 22.0, 24.0);
+    let h = t + row * rows.len() as f64 + 26.0;
+    let lo = rows.iter().map(|x| x.1).fold(base, f64::min);
+    let hi = rows.iter().map(|x| x.2).fold(base, f64::max);
+    let x = |v: f64| l + (w - l - r) * (v - lo) / (hi - lo).max(1e-9);
+    let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}">"#);
+    let _ = write!(svg, r#"<text x="{l}" y="12" font-size="11" fill="{MUTED}">{} ({})</text>"#, esc(&lang.num(base, 0)), esc(currency));
+    for (i, (label, low, high)) in rows.iter().enumerate() {
+        let y = t + row * i as f64;
+        let _ = write!(svg, r#"<text x="{}" y="{:.1}" text-anchor="end" font-size="12" fill="{INK}">{}</text>"#, l - 8.0, y + 15.0, esc(label));
+        let _ = write!(svg, r#"<rect x="{:.1}" y="{y:.1}" width="{:.1}" height="18" fill="{LOSS}"/><rect x="{:.1}" y="{y:.1}" width="{:.1}" height="18" fill="{GAIN}"/>"#,
+            x(*low), (x(base) - x(*low)).max(0.0), x(base), (x(*high) - x(base)).max(0.0));
+        let _ = write!(svg, r#"<text x="{:.1}" y="{:.1}" text-anchor="end" font-size="10" fill="{MUTED}">{}</text><text x="{:.1}" y="{:.1}" font-size="10" fill="{MUTED}">{}</text>"#,
+            x(*low) - 3.0, y + 13.0, esc(&lang.num(*low, 0)), x(*high) + 3.0, y + 13.0, esc(&lang.num(*high, 0)));
+    }
+    let _ = write!(svg, r#"<line x1="{0:.1}" x2="{0:.1}" y1="{1}" y2="{2}" stroke="{INK}"/></svg>"#, x(base), t - 4.0, h - 22.0);
+    svg
+}
+
+/// Data of a user-defined chart (RPT-009): the app aggregates the channels, this draws them.
+pub struct CustomChart {
+    pub kind: solarcraft_model::report::ChartKind,
+    pub title: String,
+    pub x_labels: Vec<String>,
+    /// (legend label, one value per x label).
+    pub series: Vec<(String, Vec<f64>)>,
+    pub unit: String,
+    pub y_max: Option<f64>,
+}
+
+/// Most bars a bar chart draws; use a coarser aggregation or a shorter range beyond it.
+pub const MAX_CHART_BARS: usize = 800;
+
+const SERIES_COLORS: [&str; 6] = [BAR, "#2563eb", LOSS, "#a16207", "#7c3aed", GAIN];
+
+/// Line, bar, stacked-bar or area chart of one or more channels on a shared axis.
+pub fn custom_chart(chart: &CustomChart, lang: Lang) -> String {
+    use solarcraft_model::report::ChartKind;
+    let (w, h, left, right, top) = (640.0, 300.0, 60.0, 14.0, if chart.title.is_empty() { 20.0 } else { 34.0 });
+    let legend_rows = chart.series.len().div_ceil(3).max(1);
+    let bottom = 30.0 + 16.0 * legend_rows as f64;
+    let count = chart.x_labels.len().max(1);
+    let stacked = chart.kind == ChartKind::StackedBar;
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let high = if stacked {
+        (0..count).map(|i| chart.series.iter().map(|(_, v)| finite(v.get(i).copied().unwrap_or(0.0)).max(0.0)).sum::<f64>()).fold(0.0, f64::max)
+    } else { chart.series.iter().flat_map(|(_, v)| v.iter().copied()).map(finite).fold(0.0, f64::max) };
+    let low = if stacked || matches!(chart.kind, ChartKind::Bar | ChartKind::Area) { chart.series.iter().flat_map(|(_, v)| v.iter().copied()).map(finite).fold(0.0, f64::min).min(0.0) }
+        else { chart.series.iter().flat_map(|(_, v)| v.iter().copied()).map(finite).fold(f64::INFINITY, f64::min).min(0.0) };
+    let low = if low.is_finite() { low } else { 0.0 };
+    let max = chart.y_max.filter(|m| *m > low).unwrap_or(high).max(low + 1e-9);
+    let step = nice_step((max - low).max(1e-9));
+    let ymin = (low / step).floor() * step;
+    let ymax = if chart.y_max.is_some() { max } else { ((max / step).ceil() * step).max(ymin + step) };
+    let y = |v: f64| top + (h - top - bottom) * (1.0 - (v.clamp(ymin, ymax) - ymin) / (ymax - ymin));
+    let slot = (w - left - right) / count as f64;
+    let x_center = |i: usize| left + slot * (i as f64 + 0.5);
+    let mut s = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}">"#);
+    if !chart.title.is_empty() { let _ = write!(s, r#"<text x="{left}" y="18" font-size="13" font-weight="600" fill="{INK}">{}</text>"#, esc(&chart.title)); }
+    let decimals = if step < 1.0 { 2 } else if step < 10.0 { 1 } else { 0 };
+    let mut v = ymin;
+    while v <= ymax + step * 1e-6 {
+        let yy = y(v);
+        let _ = write!(s, r#"<line x1="{left}" x2="{}" y1="{yy:.1}" y2="{yy:.1}" stroke="{GRID}"/><text x="{}" y="{:.1}" font-size="10" fill="{MUTED}" text-anchor="end">{}</text>"#, w - right, left - 6.0, yy + 3.5, esc(&lang.num(v, decimals)));
+        v += step;
+    }
+    let _ = write!(s, r#"<text x="4" y="{:.1}" font-size="10" fill="{MUTED}">{}</text>"#, top - 6.0, esc(&chart.unit));
+    let every = count.div_ceil(12).max(1);
+    for (i, label) in chart.x_labels.iter().enumerate().filter(|(i, _)| i % every == 0) {
+        let _ = write!(s, r#"<text x="{:.1}" y="{:.1}" font-size="10" fill="{INK}" text-anchor="middle">{}</text>"#, x_center(i), h - bottom + 14.0, esc(label));
+    }
+    let zero = y(0.0);
+    match chart.kind {
+        ChartKind::Line | ChartKind::Area => for (k, (_, values)) in chart.series.iter().enumerate() {
+            let color = SERIES_COLORS[k % SERIES_COLORS.len()];
+            let pts: Vec<(f64, f64)> = values.iter().enumerate().map(|(i, &v)| (x_center(i), y(finite(v)))).collect();
+            if pts.is_empty() { continue; }
+            if chart.kind == ChartKind::Area {
+                let _ = write!(s, r#"<polygon fill="{color}" fill-opacity="0.25" stroke="none" points="{:.1},{zero:.1} "#, pts[0].0);
+                for (px, py) in &pts { let _ = write!(s, "{px:.1},{py:.1} "); }
+                let _ = write!(s, r#"{:.1},{zero:.1}"/>"#, pts[pts.len() - 1].0);
+            }
+            let _ = write!(s, r#"<polyline fill="none" stroke="{color}" stroke-width="1.6" stroke-linejoin="round" points=""#);
+            for (px, py) in &pts { let _ = write!(s, "{px:.1},{py:.1} "); }
+            s.push_str("\"/>");
+        },
+        ChartKind::Bar | ChartKind::StackedBar => {
+            let n = chart.series.len().max(1);
+            let group = slot * 0.8;
+            let bar = if stacked { group } else { group / n as f64 };
+            for i in 0..count {
+                let mut base = 0.0;
+                for (k, (_, values)) in chart.series.iter().enumerate() {
+                    let value = finite(values.get(i).copied().unwrap_or(0.0));
+                    let color = SERIES_COLORS[k % SERIES_COLORS.len()];
+                    let x0 = if stacked { x_center(i) - group / 2.0 } else { x_center(i) - group / 2.0 + bar * k as f64 };
+                    let (from, to) = if stacked { let f = base; base += value; (f, base) } else { (0.0, value) };
+                    let (y1, y2) = (y(from.max(to)), y(from.min(to)));
+                    let _ = write!(s, r#"<rect x="{x0:.2}" y="{y1:.1}" width="{:.2}" height="{:.1}" fill="{color}"/>"#, bar.max(0.3), (y2 - y1).max(0.0));
+                }
+            }
+        }
+    }
+    for (k, (label, _)) in chart.series.iter().enumerate() {
+        let color = SERIES_COLORS[k % SERIES_COLORS.len()];
+        let (lx, ly) = (left + 190.0 * (k % 3) as f64, h - bottom + 28.0 + 16.0 * (k / 3) as f64);
+        let _ = write!(s, r#"<rect x="{lx}" y="{}" width="9" height="9" fill="{color}"/><text x="{}" y="{ly}" font-size="11" fill="{INK}">{}</text>"#, ly - 9.0, lx + 14.0, esc(label));
+    }
+    s.push_str("</svg>");
+    s
+}
+
+#[cfg(test)]
+mod custom_tests {
+    use super::*;
+    use solarcraft_model::report::ChartKind;
+    #[test]
+    fn every_kind_draws_valid_svg() {
+        for kind in [ChartKind::Line, ChartKind::Bar, ChartKind::StackedBar, ChartKind::Area] {
+            let chart = CustomChart { kind, title: "T & U".into(), x_labels: (1..=12).map(|m| m.to_string()).collect(),
+                series: vec![("A".into(), (0..12).map(f64::from).collect()), ("B".into(), vec![3.0; 12])], unit: "kWh".into(), y_max: None };
+            let svg = custom_chart(&chart, Lang::De);
+            assert!(svg.starts_with("<svg") && svg.ends_with("</svg>") && svg.contains("T &amp; U"), "{kind:?}");
+            assert!(resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).is_ok(), "{kind:?}");
+        }
+    }
+}

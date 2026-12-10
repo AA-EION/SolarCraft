@@ -35,13 +35,14 @@ fn v<T: serde::Serialize>(x: &T) -> Value { serde_json::to_value(x).unwrap_or(Va
 
 pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
+    "scene_library", "scene_rules", "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables",
     "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
     "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
-    "cash_flow", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
+    "cash_flow", "sensitivity", "size_debt", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
     "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
     "report_picture_add", "report_picture_update", "report_picture_remove", "report_picture_list",
-    "report_preview", "catalog_audit", "catalog_import", "catalog_search", "catalog_details", "catalog_history", "catalog_pin", "catalog_apply_tariff", "catalog_coverage", "library_list", "library_get", "library_save", "library_delete", "library_history", "library_pin", "library_import", "library_import_workbook", "library_count",
+    "report_preview", "report_template_list", "report_template_save", "report_template_delete", "report_template_apply", "ui_settings", "set_ui_settings", "chart", "chart_save", "chart_list", "chart_delete", "catalog_audit", "catalog_import", "catalog_search", "catalog_details", "catalog_history", "catalog_pin", "catalog_apply_tariff", "catalog_coverage", "library_list", "library_get", "library_save", "library_delete", "library_history", "library_pin", "library_import", "library_import_workbook", "library_count",
     "import_pan", "import_ond", "import_equipment_file", "library_export", "library_import_data", "equipment_updates", "apply_equipment_update",
     "save_template", "list_templates", "delete_template", "create_from_template", "user_defaults", "set_user_defaults",
     "redo", "restore_backup", "recent_projects", "clear_recent_projects", "open_project", "example_projects",
@@ -52,6 +53,13 @@ pub const SECTIONS: &[&str] = &["ev", "fleet", "imported_ev_groups", "heating", 
 
 fn opt_path(p: &Value, k: &str) -> Option<PathBuf> { p.get(k).and_then(Value::as_str).map(PathBuf::from) }
 fn flag(p: &Value, k: &str) -> bool { p.get(k).and_then(Value::as_bool).unwrap_or(false) }
+fn report_opts(p: &Value) -> app::Result<app::report_ops::ReportOpts> {
+    let units = match p.get("units").and_then(Value::as_str) {
+        Some(u) => Some(solarcraft_model::report::UnitSystem::parse(u).ok_or_else(|| app::e("INVALID_ARGUMENT", "units must be metric or imperial"))?),
+        None => None,
+    };
+    Ok(app::report_ops::ReportOpts { template: p.get("template").and_then(Value::as_str).map(str::to_string), units })
+}
 fn report_lang(p: &Value) -> String { p.get("lang").and_then(Value::as_str).map(str::to_string).unwrap_or_else(app::projects_ops::default_report_language) }
 
 fn lib_path(p: &Value) -> PathBuf { p.get("library").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::userlib::default_path) }
@@ -174,6 +182,8 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         "report_picture_update" => app::pictures::update(&path(params, "file")?, params),
         "report_picture_remove" => app::pictures::remove(&path(params, "file")?, params),
         "report_picture_list" => app::pictures::list(&path(params, "file")?, params),
+        "sensitivity" => app::finance_ops::sensitivity(&path(params, "file")?, params),
+        "size_debt" => app::finance_ops::size_debt(&path(params, "file")?, params),
         "cash_flow" => match app::latest_results(&path(params, "file")?)? { Some(r) => Ok(v(&r.finance)), None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }) },
         "workflow_get" => Ok(app::planning::workflow(&app::get_project(&path(params, "file")?)?)),
         "workflow_set" => {
@@ -185,7 +195,7 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             let circuits = params.get("circuits").map(|rows| serde_json::from_value(rows.clone()))
                 .transpose().map_err(|error| bad(format!("circuits: {error}")))?;
             let mode = params.get("mode").and_then(Value::as_str).unwrap_or("preview");
-            if !matches!(mode, "preview" | "import_routes" | "save" | "apply" | "apply_hourly" | "apply_routed") { return Err(bad("unknown cable plan mode")); }
+            if !matches!(mode, "preview" | "import_routes" | "sync_routes" | "save" | "apply" | "apply_hourly" | "apply_routed") { return Err(bad("unknown cable plan mode")); }
             app::planning::cable_plan(&path(params, "file")?, circuits, mode)
         }
         "network_faults" => {
@@ -269,7 +279,7 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             let fmt: ReportFormat = serde_json::from_value(arg(params, "format")?.clone()).map_err(|e| AppError { code: "INVALID_ARGUMENT", message: format!("format: {e}") })?;
             let lang = report_lang(params);
             let designer = params.get("designer").and_then(Value::as_str).unwrap_or("");
-            Ok(v(&app::generate_report_selected(&path(params, "file")?, &path(params, "output")?, fmt, &lang, designer, report_type(params)?, &exclude_sections(params)?)?))
+            Ok(v(&app::generate_report_with(&path(params, "file")?, &path(params, "output")?, fmt, &lang, designer, report_type(params)?, &exclude_sections(params)?, &report_opts(params)?)?))
         }
         "catalog_audit" => app::catalog_ops::audit(&path(params, "source")?),
         "catalog_import" => app::catalog_ops::import(&path(params, "source")?, &cat_path(params)),
@@ -282,9 +292,19 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             app::catalog_ops::apply_tariff(&cat_path(params), &path(params, "file")?, i.as_ref().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)), x.as_ref().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)))
         }
         "catalog_coverage" => app::catalog_ops::coverage(&path(params, "tsv")?, params.get("catalog").and_then(Value::as_str).map(std::path::Path::new), params.get("output").and_then(Value::as_str).map(std::path::Path::new)),
+        "report_template_list" => Ok(app::report_ops::list_templates()),
+        "report_template_save" => app::report_ops::save_template(params),
+        "report_template_delete" => app::report_ops::delete_template(&s(params, "name")?),
+        "report_template_apply" => app::report_ops::apply_template(&path(params, "file")?, params.get("name").and_then(Value::as_str)),
+        "ui_settings" => Ok(app::report_ops::ui_settings()),
+        "set_ui_settings" => app::report_ops::set_ui_settings(params),
+        "chart" => app::chart_ops::chart(&path(params, "file")?, params, &report_lang(params)),
+        "chart_save" => app::chart_ops::save_spec(&path(params, "file")?, params),
+        "chart_list" => app::chart_ops::list(&path(params, "file")?),
+        "chart_delete" => app::chart_ops::delete_spec(&path(params, "file")?, params),
         "report_preview" => {
-            let view = app::report_view_selected(&path(params, "file")?, &report_lang(params),
-                report_type(params)?, params.get("designer").and_then(Value::as_str).unwrap_or(""), &exclude_sections(params)?)?;
+            let view = app::report_view_with(&path(params, "file")?, &report_lang(params),
+                report_type(params)?, params.get("designer").and_then(Value::as_str).unwrap_or(""), &exclude_sections(params)?, &report_opts(params)?)?;
             let mut preview = v(&view);
             if params.get("include_figures").and_then(Value::as_bool).unwrap_or(false) {
                 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -298,6 +318,12 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             }
             Ok(preview)
         }
+        "scene_library" => Ok(app::scene_extras::library()),
+        "scene_rules" => app::scene_extras::rules(&path(params, "file")?),
+        "scene_shade_frames" => app::scene_extras::shade_frames(&path(params, "file")?, params),
+        "scene_shade_frequency" => app::scene_extras::shade_frequency(&path(params, "file")?, params),
+        "scene_heatmap" => app::scene_extras::heatmap(&path(params, "file")?, &path(params, "output")?),
+        "scene_cables" => app::scene_extras::cables(&path(params, "file")?),
         "scene_get" => app::scene_ops::get(&path(params, "file")?),
         "scene_edit" => app::scene_ops::edit(&path(params, "file")?, arg(params, "edits")?, params.get("preview").and_then(Value::as_bool).unwrap_or(false)),
         "scene_place_roof" => app::scene_ops::place_roof(&path(params, "file")?, &s(params, "face")?),

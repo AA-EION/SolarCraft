@@ -15,6 +15,7 @@ pub mod horizon_import;
 pub mod archived_shading;
 pub mod plant;
 pub mod economics;
+pub mod holidays;
 pub mod validate;
 pub mod workflow;
 pub mod cable;

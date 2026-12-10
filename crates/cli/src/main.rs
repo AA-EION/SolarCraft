@@ -31,7 +31,7 @@ enum ResultsFormat { Csv, Json }
 enum Aggregation { Hourly, Daily, Monthly, Annual }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum ReportLayout { CustomerShort, CustomerExtended, SystemPlanner }
+enum ReportLayout { CustomerShort, CustomerExtended, SystemPlanner, Presentation }
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -68,7 +68,15 @@ enum Cmd {
     Explain { file: PathBuf },
     /// Generate the customer report (PDF or editable DOCX).
     Report { file: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long)] lang: Option<String>, #[arg(long, value_enum, default_value_t = Format::Pdf)] format: Format, #[arg(long, default_value = "")] designer: String,
-        #[arg(long, value_enum, default_value_t = ReportLayout::CustomerExtended)] report_type: ReportLayout },
+        #[arg(long, value_enum, default_value_t = ReportLayout::CustomerExtended)] report_type: ReportLayout,
+        /// Saved company template (see `report-template list`).
+        #[arg(long)] template: Option<String>,
+        /// Display units: metric or imperial.
+        #[arg(long)] units: Option<String> },
+    /// Company report templates: list, save from a JSON file, apply to a project, delete.
+    ReportTemplate { action: String, #[arg(long)] name: Option<String>, #[arg(long)] json: Option<PathBuf>, #[arg(long)] file: Option<PathBuf> },
+    /// Render a configurable chart of the latest results from a JSON spec file (SVG or PNG by extension).
+    Chart { file: PathBuf, #[arg(long)] spec: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long)] lang: Option<String> },
     /// Undo the last change.
     Undo { file: PathBuf },
     /// Redo the last undone change (any new edit clears what can be redone).
@@ -115,6 +123,13 @@ enum Cmd {
     Hours { file: PathBuf, #[arg(long)] day: Option<u32>, #[arg(long)] top: Option<String>, #[arg(long, default_value_t = 0)] start: u32, #[arg(long, default_value_t = 24)] count: u32 },
     /// Cash flow of the latest run.
     Cashflow { file: PathBuf },
+    /// One-at-a-time sensitivity of NPV, IRR, payback and LCOE on the stored cash flow (tornado data).
+    Sensitivity { file: PathBuf, /// Variables: investment, electricity_price, feed_in_price, yield, interest_rate, escalation, om, discount_rate (default all).
+        #[arg(long, value_delimiter = ',')] variables: Option<Vec<String>>, /// Steps in percent (percentage points for rates), e.g. -20,-10,10,20.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)] steps: Option<Vec<f64>> },
+    /// Largest loan that keeps the minimum debt service coverage ratio at the target.
+    SizeDebt { file: PathBuf, #[arg(long)] target_dscr: f64, #[arg(long)] rate: f64, #[arg(long)] years: u32,
+        #[arg(long, default_value = "annuity")] repayment: String, #[arg(long, default_value_t = 0)] grace_years: u32 },
     /// Export the latest results as CSV or JSON (hourly, daily, monthly or annual) with chosen data points.
     /// (`export` writes a portable copy of the project; this writes the results.)
     ExportResults {
@@ -254,16 +269,40 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
             let r = app::latest_results(&file)?.ok_or_else(|| app::AppError { code: "NO_RESULTS", message: "No results yet. Run `solarcraft simulate` first.".into() })?;
             print(j, &serde_json::json!({"irradiance": r.irradiance_ledger, "energy": r.energy_ledger, "monthly": r.monthly, "manifest": r.manifest}), || explain(&r));
         }
-        Cmd::Report { file, out, lang, format, designer, report_type } => {
+        Cmd::Report { file, out, lang, format, designer, report_type, template, units } => {
             let f = match format { Format::Pdf => app::ReportFormat::Pdf, Format::Docx => app::ReportFormat::Docx };
             let report_type = match report_type {
                 ReportLayout::CustomerShort => app::ReportType::CustomerShort,
                 ReportLayout::CustomerExtended => app::ReportType::CustomerExtended,
                 ReportLayout::SystemPlanner => app::ReportType::SystemPlanner,
+                ReportLayout::Presentation => app::ReportType::Presentation,
             };
             let lang = lang.unwrap_or_else(app::projects_ops::default_report_language);
-            let r = app::generate_report_for(&file, &out, f, &lang, &designer, report_type)?;
+            let units = match units.as_deref() { Some(u) => Some(solarcraft_model::report::UnitSystem::parse(u).ok_or_else(|| app::AppError { code: "INVALID_ARGUMENT", message: "--units must be metric or imperial".into() })?), None => None };
+            let r = app::generate_report_with(&file, &out, f, &lang, &designer, report_type, &[], &app::report_ops::ReportOpts { template, units })?;
             print(j, &r, || println!("Wrote {} ({} kB, {})", r.path, r.bytes / 1024, r.lang));
+        }
+        Cmd::ReportTemplate { action, name, json: spec, file } => {
+            let need = |o: Option<String>| o.ok_or_else(|| app::AppError { code: "INVALID_ARGUMENT", message: "--name is required".into() });
+            let r = match action.as_str() {
+                "list" => api("report_template_list", json!({}))?,
+                "save" => {
+                    let p = spec.ok_or_else(|| app::AppError { code: "INVALID_ARGUMENT", message: "--json <template file> is required".into() })?;
+                    let t: Value = serde_json::from_str(&std::fs::read_to_string(&p).map_err(|x| app::AppError { code: "FILE_READ", message: format!("{}: {x}", p.display()) })?).map_err(|x| app::AppError { code: "INVALID_ARGUMENT", message: x.to_string() })?;
+                    api("report_template_save", json!({"template": t}))?
+                }
+                "apply" => api("report_template_apply", json!({"file": file, "name": name}))?,
+                "delete" => api("report_template_delete", json!({"name": need(name)?}))?,
+                _ => return Err(app::AppError { code: "INVALID_ARGUMENT", message: "action must be list, save, apply or delete".into() }),
+            };
+            print(j, &r, || println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()));
+        }
+        Cmd::Chart { file, spec, out, lang } => {
+            let s: Value = serde_json::from_str(&std::fs::read_to_string(&spec).map_err(|x| app::AppError { code: "FILE_READ", message: format!("{}: {x}", spec.display()) })?).map_err(|x| app::AppError { code: "INVALID_ARGUMENT", message: x.to_string() })?;
+            let format = if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) { "png" } else { "svg" };
+            let lang = lang.unwrap_or_else(app::projects_ops::default_report_language);
+            let r = api("chart", json!({"file": file, "spec": s, "format": format, "output": out, "lang": lang}))?;
+            print(j, &r, || println!("Wrote {} ({} bytes)", out.display(), r["bytes"]));
         }
         Cmd::Redo { file } => { match app::redo(&file)? { Some(_) => println!("Redone."), None => println!("Nothing to redo.") } }
         Cmd::Restore { backup, dest, overwrite } => {
@@ -425,6 +464,23 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                 println!("Investment {:.0} · NPV {:.0} · IRR {} · payback {} · LCOE {:.3}/kWh", f.investment, f.npv, f.irr_pct.map_or("—".into(), |x| format!("{x:.1} %")), f.payback_years.map_or("—".into(), |x| format!("{x:.1} y")), f.lcoe_per_kwh);
             });
         }
+        Cmd::Sensitivity { file, variables, steps } => {
+            let r = app::finance_ops::sensitivity(&file, &serde_json::json!({"variables": variables, "steps": steps}))?;
+            print(j, &r, || {
+                println!("Base NPV {:.0} {}", r["base"]["npv"].as_f64().unwrap_or(0.0), r["currency"].as_str().unwrap_or(""));
+                for c in r["curves"].as_array().into_iter().flatten() {
+                    println!("{:<18} NPV {:>10.0} … {:>10.0}  swing {:>9.0} ({})", c["variable"].as_str().unwrap_or(""), c["npv_low"].as_f64().unwrap_or(0.0), c["npv_high"].as_f64().unwrap_or(0.0), c["npv_swing"].as_f64().unwrap_or(0.0), c["unit"].as_str().unwrap_or(""));
+                }
+            });
+        }
+        Cmd::SizeDebt { file, target_dscr, rate, years, repayment, grace_years } => {
+            let r = app::finance_ops::size_debt(&file, &serde_json::json!({"target_dscr": target_dscr, "rate_pct": rate, "years": years, "repayment": repayment, "grace_years": grace_years}))?;
+            print(j, &r, || {
+                println!("Maximum loan {:.0} ({:.1} % of the investment){}{}", r["amount"].as_f64().unwrap_or(0.0), r["gearing_pct"].as_f64().unwrap_or(0.0),
+                    if r["capped_by_investment"] == true { " · limited by the investment" } else { "" }, if r["infeasible"] == true { " · target not reachable" } else { "" });
+                if let Some(b) = r.get("bankability").filter(|b| !b.is_null()) { println!("min DSCR {:.2} · avg DSCR {:.2} · LLCR {:.2} · PLCR {:.2}", b["min_dscr"].as_f64().unwrap_or(0.0), b["avg_dscr"].as_f64().unwrap_or(0.0), b["llcr"].as_f64().unwrap_or(0.0), b["plcr"].as_f64().unwrap_or(0.0)); }
+            });
+        }
         Cmd::ExportResults { file, out, format, aggregation, channels, list, wh, decimal_comma, separator, decimals, header } => {
             if list {
                 let r = api("results_channels", json!({"file": file}))?;
@@ -478,6 +534,18 @@ enum SceneCmd {
     View { file: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long, default_value = "material")] color_by: String, #[arg(long, default_value_t = 25.0)] yaw: f64, #[arg(long, default_value_t = 35.0)] pitch: f64 },
     /// Per-module shading of the latest run.
     Shading { file: PathBuf },
+    /// Built-in object library and fire-rule presets.
+    Library,
+    /// Fire-rule compliance of the module fields.
+    Rules { file: PathBuf },
+    /// Shade animation data for one day (JSON).
+    Frames { file: PathBuf, #[arg(long, default_value_t = 6)] month: u32, #[arg(long, default_value_t = 21)] day: u32, #[arg(long, default_value_t = 30.0)] step_minutes: f64 },
+    /// Hours per month each module is shaded (JSON).
+    Frequency { file: PathBuf },
+    /// Annual loss-by-module heat map as .svg or .png.
+    Heatmap { file: PathBuf, #[arg(short, long)] out: PathBuf },
+    /// 3D cable routes and trays with lengths.
+    Cables { file: PathBuf },
     /// Export: glb, gltf, obj, dxf, ifc, igz, dae (COLLADA) or json (from the extension or --format).
     Export { file: PathBuf, out: PathBuf, #[arg(long)] format: Option<String> },
     /// Import a CAD/BIM/mesh file (--relink updates objects from the same file).
@@ -511,6 +579,16 @@ fn scene(j: bool, cmd: SceneCmd) -> Result<(), app::AppError> {
         }
         SceneCmd::Bind { file, field, array, match_array } => { let r = api("scene_bind", json!({"file": f(&file), "field": field, "array_id": array, "match_array": match_array}))?; print(j, &r, || println!("{}", serde_json::to_string_pretty(&r).unwrap())); return Ok(()); }
         SceneCmd::View { file, out, color_by, yaw, pitch } => { let r = api("scene_svg", json!({"file": f(&file), "output": f(&out), "color_by": color_by, "camera": {"yaw_deg": yaw, "pitch_deg": pitch, "width": 1200, "height": 800}}))?; print(j, &r, || println!("wrote {} ({} bytes)", out.display(), r["bytes"])); return Ok(()); }
+        SceneCmd::Library => { let r = api("scene_library", json!({}))?; println!("{}", serde_json::to_string_pretty(&r).unwrap()); return Ok(()); }
+        SceneCmd::Rules { file } => { let r = api("scene_rules", json!({"file": f(&file)}))?; println!("{}", serde_json::to_string_pretty(&r).unwrap()); return Ok(()); }
+        SceneCmd::Frames { file, month, day, step_minutes } => { let r = api("scene_shade_frames", json!({"file": f(&file), "month": month, "day": day, "step_minutes": step_minutes}))?; println!("{}", serde_json::to_string_pretty(&r).unwrap()); return Ok(()); }
+        SceneCmd::Frequency { file } => { let r = api("scene_shade_frequency", json!({"file": f(&file)}))?; println!("{}", serde_json::to_string_pretty(&r).unwrap()); return Ok(()); }
+        SceneCmd::Heatmap { file, out } => { let r = api("scene_heatmap", json!({"file": f(&file), "output": f(&out)}))?; print(j, &r, || println!("wrote {} ({} bytes, {} modules)", out.display(), r["bytes"], r["modules"])); return Ok(()); }
+        SceneCmd::Cables { file } => {
+            let r = api("scene_cables", json!({"file": f(&file)}))?;
+            print(j, &r, || for c in r["routes"].as_array().into_iter().flatten() { println!("{:<8} {:<10} {:>8.2} m  {}", c["id"].as_str().unwrap_or(""), c["kind"].as_str().unwrap_or(""), c["length_m"].as_f64().unwrap_or(0.0), c["name"].as_str().unwrap_or("")); });
+            return Ok(());
+        }
         SceneCmd::Shading { file } => {
             let r = api("scene_shading", json!({"file": f(&file)}))?;
             print(j, &r, || for fl in r["fields"].as_array().into_iter().flatten() {

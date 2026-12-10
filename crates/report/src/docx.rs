@@ -24,8 +24,8 @@ const MUTED: &str = "6B7280";
 const DOC_FONT: &str = "Calibri";
 fn text(t: &str) -> Run { Run::new().add_text(t).fonts(RunFonts::new().ascii(DOC_FONT).hi_ansi(DOC_FONT).cs(DOC_FONT)) }
 fn para(t: &str) -> Paragraph { Paragraph::new().add_run(text(t).size(20)) }
-fn heading(t: &str) -> Paragraph {
-    Paragraph::new().add_run(text(t).size(28).bold().color(TEAL))
+fn heading(t: &str, color: &str) -> Paragraph {
+    Paragraph::new().add_run(text(t).size(28).bold().color(color))
         .line_spacing(LineSpacing::new().before(280).after(100)).keep_next(true).keep_lines(true)
 }
 
@@ -86,8 +86,24 @@ fn table_dyn(header: Option<&Vec<String>>, rows: &[Vec<String>]) -> Table {
 
 pub fn render(v: &View) -> Result<Vec<u8>, String> {
     let s = &v.s;
-    let width = 6_000_000; // ≈ 16.7 cm
-    let mut doc = Docx::new()
+    let slides = v.report_type == crate::ReportType::Presentation;
+    let width = if slides { 7_800_000 } else { 6_000_000 }; // ≈ 16.7 cm, or 21.7 cm on a landscape page
+    let teal = v.brand.as_ref().and_then(|b| b.primary.as_deref()).map_or(TEAL.to_string(), |c| c.trim_start_matches('#').to_uppercase());
+    let mut doc = Docx::new();
+    if slides { doc = doc.page_size(16838, 11906).page_orient(PageOrientationType::Landscape); }
+    if let Some(brand) = &v.brand {
+        if let Some((bytes, _)) = &v.logo {
+            if let Ok(pic) = std::panic::catch_unwind(|| Pic::new(bytes)) {
+                let height = 600_000u32;
+                let (w, h) = (pic.size.0.max(1), pic.size.1.max(1));
+                doc = doc.add_paragraph(Paragraph::new().add_run(Run::new().add_image(pic.size((f64::from(height) * f64::from(w) / f64::from(h)) as u32, height))));
+            }
+        }
+        for line in [&brand.company_name, &brand.company_address, &brand.company_contact].into_iter().filter(|t| !t.is_empty()) {
+            doc = doc.add_paragraph(para(line));
+        }
+    }
+    doc = doc
         .add_paragraph(Paragraph::new().add_run(text("SOLARCRAFT").size(18).bold().color(TEAL)))
         .add_paragraph(Paragraph::new().add_run(text(&v.title).size(44).bold()))
         .add_paragraph(Paragraph::new().add_run(text(&v.project_name).size(28).color(MUTED)))
@@ -95,11 +111,17 @@ pub fn render(v: &View) -> Result<Vec<u8>, String> {
         .add_paragraph(para(&format!("{}: {} · {}", s["date"], v.date, v.designer)));
     let kpis: Vec<[String; 2]> = v.kpis.iter().map(|k| [k.label.clone(), format!("{} {}", k.value, k.unit)]).collect();
     doc = doc.add_table(table_of(None, &kpis));
-    for section in &v.contents {
-        doc = doc.add_paragraph(heading(&section.title));
+    for (position, section) in v.contents.iter().enumerate() {
+        let mut head = heading(&section.title, &teal);
+        if slides && position > 0 { head = head.page_break_before(true); }
+        doc = doc.add_paragraph(head);
         for block in &section.blocks {
             doc = match block {
                 ContentBlock::Text { text } => doc.add_paragraph(para(text)),
+                ContentBlock::Kpis { items } => {
+                    let rows: Vec<[String; 2]> = items.iter().map(|k| [k.label.clone(), format!("{} {}", k.value, k.unit).trim().to_string()]).collect();
+                    doc.add_table(table_of(None, &rows))
+                }
                 ContentBlock::Table { header, rows } =>
                     doc.add_table(table_dyn((!header.is_empty()).then_some(header), rows)),
                 ContentBlock::Figure { index, caption, .. } => {

@@ -160,3 +160,86 @@ fn attached_pictures_print_in_extended_and_planner_reports_only() {
         }
     }
 }
+
+fn inp_for<'a>(p: &'a Project, r: &'a solarcraft_engine::SimResult, lang: Lang) -> ReportInput<'a> {
+    ReportInput { project: p, result: r, weather: WeatherInfo { provider: "PVGIS".into(), dataset: "TMY".into(), licence: "Weather data: test".into(), horizon_applied: true }, lang, date: (2026, 11, 12), designer: "Test".into() }
+}
+
+#[test]
+fn new_languages_render_every_profile() {
+    let (p, r) = fixture();
+    for lang in [Lang::Fr, Lang::It, Lang::Pl, Lang::Cs, Lang::Tr] {
+        for ty in [ReportType::CustomerShort, ReportType::CustomerExtended, ReportType::SystemPlanner, ReportType::Presentation] {
+            let v = build_view_for(&inp_for(&p, &r, lang), ty);
+            assert_ne!(v.title, build_view_for(&inp_for(&p, &r, Lang::En), ty).title, "{lang:?} title is English");
+            let pdf_bytes = pdf::render(&v, (2026, 11, 12)).unwrap_or_else(|e| panic!("{lang:?} {ty:?}: {e}"));
+            assert!(pdf_bytes.starts_with(b"%PDF-"));
+            assert!(docx::render(&v).unwrap().starts_with(b"PK"));
+        }
+    }
+}
+
+#[test]
+fn presentation_profile_has_slides_and_renders_in_every_language() {
+    let (p, r) = fixture();
+    let v = build_view_for(&inp_for(&p, &r, Lang::En), ReportType::Presentation);
+    let ids: Vec<&str> = v.contents.iter().map(|s| s.id).collect();
+    for want in ["cover", "glance", "yield", "environment", "layout", "next_steps"] { assert!(ids.contains(&want), "missing slide {want}: {ids:?}"); }
+    for lang in Lang::ALL {
+        let v = build_view_for(&inp_for(&p, &r, lang), ReportType::Presentation);
+        let pdf_bytes = pdf::render(&v, (2026, 11, 12)).unwrap_or_else(|e| panic!("{lang:?}: {e}"));
+        assert!(pdf_bytes.starts_with(b"%PDF-") && pdf_bytes.len() > 10_000);
+        let d = docx::render(&v).unwrap();
+        let text = String::from_utf8_lossy(&d);
+        assert!(text.contains("word/document.xml"));
+    }
+}
+
+#[test]
+fn existing_profiles_are_unchanged_without_template_or_units() {
+    let (p, r) = fixture();
+    // The default (no unit system, no template) and an explicit metric setting print identically,
+    // and carry no branding data.
+    let mut metric = p.clone();
+    metric.report.unit_system = Some(solarcraft_model::report::UnitSystem::Metric);
+    for lang in [Lang::En, Lang::Es, Lang::De, Lang::PtBr] {
+        for ty in [ReportType::CustomerShort, ReportType::CustomerExtended, ReportType::SystemPlanner] {
+            let a = serde_json::to_value(build_view_for(&inp_for(&p, &r, lang), ty)).unwrap();
+            let b = serde_json::to_value(build_view_for(&inp_for(&metric, &r, lang), ty)).unwrap();
+            assert_eq!(a, b, "{lang:?} {ty:?}");
+            assert!(a.get("brand").is_none());
+        }
+    }
+    let mut imperial = p.clone();
+    imperial.report.unit_system = Some(solarcraft_model::report::UnitSystem::Imperial);
+    let a = serde_json::to_value(build_view_for(&inp_for(&p, &r, Lang::En), ReportType::SystemPlanner)).unwrap();
+    let b = serde_json::to_value(build_view_for(&inp_for(&imperial, &r, Lang::En), ReportType::SystemPlanner)).unwrap();
+    assert_ne!(a, b);
+    let b = b.to_string();
+    assert!(b.contains("AWG") || b.contains("kcmil") || b.contains(" ft"), "imperial units are not printed");
+}
+
+#[test]
+fn template_applies_to_every_profile() {
+    let (p, r) = fixture();
+    let t = solarcraft_model::report::ReportTemplate {
+        name: "Acme".into(), company_name: "Acme Solar".into(), footer_text: "Acme only".into(),
+        primary_color: Some("#aa2200".into()), accent_color: Some("#0033aa".into()),
+        default_sections: [("customer_extended".to_string(), vec!["production".to_string()])].into(),
+        section_names: [("production".to_string(), "Overview".to_string())].into(),
+        ..Default::default()
+    };
+    for ty in [ReportType::CustomerShort, ReportType::CustomerExtended, ReportType::SystemPlanner, ReportType::Presentation] {
+        let mut v = build_view_for(&inp_for(&p, &r, Lang::En), ty);
+        v.apply_template(&t).unwrap();
+        assert_eq!(v.brand.as_ref().unwrap().company_name, "Acme Solar");
+        assert!(v.footer.starts_with("Acme only"));
+        assert!(!serde_json::to_string(&v).unwrap().contains("#0f5c63"), "{ty:?} keeps the default colour");
+        assert!(pdf::render(&v, (2026, 11, 12)).unwrap().starts_with(b"%PDF-"), "{ty:?}");
+        assert!(docx::render(&v).unwrap().starts_with(b"PK"));
+        if ty == ReportType::CustomerExtended {
+            assert_eq!(v.contents.len(), 1);
+            assert_eq!(v.contents[0].title, "Overview");
+        }
+    }
+}

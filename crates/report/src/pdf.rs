@@ -12,8 +12,9 @@ use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 
 const TEMPLATE: &str = include_str!("../templates/customer.typ");
+const PRESENTATION: &str = include_str!("../templates/presentation.typ");
 
-struct ReportWorld { library: LazyHash<Library>, book: LazyHash<FontBook>, fonts: Vec<Font>, main: FileId, files: Vec<(FileId, Bytes)>, today: Datetime }
+struct ReportWorld { template: &'static str, library: LazyHash<Library>, book: LazyHash<FontBook>, fonts: Vec<Font>, main: FileId, files: Vec<(FileId, Bytes)>, today: Datetime }
 
 fn id(path: &str) -> FileId { RootedPath::new(VirtualRoot::Project, VirtualPath::new(path).expect("valid virtual path")).intern() }
 
@@ -22,7 +23,7 @@ impl World for ReportWorld {
     fn book(&self) -> &LazyHash<FontBook> { &self.book }
     fn main(&self) -> FileId { self.main }
     fn source(&self, fid: FileId) -> FileResult<Source> {
-        if fid == self.main { return Ok(Source::new(fid, TEMPLATE.to_string())); }
+        if fid == self.main { return Ok(Source::new(fid, self.template.to_string())); }
         Err(FileError::NotSource)
     }
     fn file(&self, fid: FileId) -> FileResult<Bytes> {
@@ -35,13 +36,15 @@ impl World for ReportWorld {
 pub fn render(view: &View, date: (i32, u8, u8)) -> Result<Vec<u8>, String> {
     let fonts: Vec<Font> = crate::FONTS.iter().flat_map(|b| Font::iter(Bytes::new(b.to_vec()))).collect();
     let data = serde_json::to_vec(view).map_err(|e| e.to_string())?;
+    let logo = view.logo.as_ref().map(|(bytes, ext)| (id(&format!("logo.{ext}")), Bytes::new(bytes.clone())));
     let world = ReportWorld {
+        template: if view.report_type == crate::ReportType::Presentation { PRESENTATION } else { TEMPLATE },
         library: LazyHash::new(Library::default()),
         book: LazyHash::new(FontBook::from_fonts(&fonts)),
         fonts,
         main: id("main.typ"),
         files: view.figures.iter().enumerate().map(|(i, svg)| (id(&format!("figure-{i}.svg")), Bytes::new(svg.clone().into_bytes())))
-            .chain([(id("data.json"), Bytes::new(data))]).collect(),
+            .chain([(id("data.json"), Bytes::new(data))]).chain(logo).collect(),
         today: Datetime::from_ymd(date.0, date.1, date.2).ok_or("invalid date")?,
     };
     let doc: PagedDocument = typst::compile(&world).output.map_err(|errs| errs.iter().map(|e| e.message.to_string()).collect::<Vec<_>>().join("; "))?;

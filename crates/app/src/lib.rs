@@ -16,22 +16,27 @@ use std::path::Path;
 
 pub mod api;
 pub mod bom_ops;
+pub mod chart_ops;
 pub mod catalog_ops;
 pub mod climate_ops;
 pub mod curves;
 pub mod equipment_import;
+pub mod finance_ops;
 pub mod library_exchange;
 mod load_import;
 pub mod photo;
 pub mod pictures;
+pub mod report_ops;
 pub mod plant_ops;
 pub mod planning;
 pub mod projects_ops;
 pub mod pvsol_import;
 pub mod results_export;
+pub mod scene_extras;
 pub mod scene_ops;
 pub mod sizing_ops;
 pub mod ui_strings;
+mod ui_strings_extra;
 pub mod userlib;
 pub mod workbook_import;
 
@@ -229,16 +234,35 @@ pub fn report_view_for(path: &Path, lang: &str, report_type: ReportType, designe
 pub fn report_view_selected(path: &Path, lang: &str, report_type: ReportType, designer: &str,
     exclude_sections: &[String]) -> Result<solarcraft_report::View>
 {
+    report_view_with(path, lang, report_type, designer, exclude_sections, &report_ops::ReportOpts::default())
+}
+
+/// As `report_view_selected`, with a template and unit system chosen for this report.
+pub fn report_view_with(path: &Path, lang: &str, report_type: ReportType, designer: &str,
+    exclude_sections: &[String], opts: &report_ops::ReportOpts) -> Result<solarcraft_report::View>
+{
     let l = solarcraft_report::i18n::Lang::parse(lang).ok_or_else(|| e("INVALID_ARGUMENT", format!("unsupported report language '{lang}'")))?;
     let (s, p) = open(path)?;
     let r = current_results(&s, &p)?.ok_or_else(|| e("NO_RESULTS", "Run the simulation for the current design first."))?;
     let (w, _) = load_weather(&s, &p)?;
-    let active = solarcraft_model::workflow::Workflow::active(&p);
+    let mut active = solarcraft_model::workflow::Workflow::active(&p);
+    // Display units: explicit option > project setting > user setting (metric when neither is set).
+    if let Some(units) = opts.units.or(if active.report.unit_system.is_none() { Some(report_ops::user_units()) } else { None }) {
+        if units != solarcraft_model::report::UnitSystem::Metric || opts.units.is_some() { active.to_mut().report.unit_system = Some(units); }
+    }
+    let template = report_ops::resolve(&active, opts)?;
     let input = solarcraft_report::ReportInput { project: &active, result: &r, lang: l, date: today_utc(), designer: designer.into(),
         weather: solarcraft_report::WeatherInfo { provider: w.provenance.provider.clone(), dataset: w.provenance.dataset.clone(), licence: w.provenance.licence.clone(), horizon_applied: w.horizon_applied } };
     let mut view = solarcraft_report::build_view_for(&input, report_type);
     photo::report_figures(&s, &p, &mut view)?;
     pictures::report_figures(&s, &p, &mut view)?;
+    for spec in &p.report.charts {
+        if let Ok((svg, _)) = chart_ops::render(path, spec, l) {
+            let caption = if spec.title.is_empty() { spec.id.clone() } else { spec.title.clone() };
+            view.add_custom_chart(caption, svg);
+        }
+    }
+    if let Some(template) = &template { view.apply_template(template).map_err(|x| e("INVALID_TEMPLATE", x))?; }
     view.contents.retain(|section| !exclude_sections.iter().any(|id| id == section.id));
     Ok(view)
 }
@@ -256,7 +280,14 @@ pub fn generate_report_for(path: &Path, out: &Path, format: ReportFormat, lang: 
 pub fn generate_report_selected(path: &Path, out: &Path, format: ReportFormat, lang: &str, designer: &str,
     report_type: ReportType, exclude_sections: &[String]) -> Result<ReportOutput>
 {
-    let view = report_view_selected(path, lang, report_type, designer, exclude_sections)?;
+    generate_report_with(path, out, format, lang, designer, report_type, exclude_sections, &report_ops::ReportOpts::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_report_with(path: &Path, out: &Path, format: ReportFormat, lang: &str, designer: &str,
+    report_type: ReportType, exclude_sections: &[String], opts: &report_ops::ReportOpts) -> Result<ReportOutput>
+{
+    let view = report_view_with(path, lang, report_type, designer, exclude_sections, opts)?;
     let bytes = match format {
         ReportFormat::Pdf => solarcraft_report::pdf::render(&view, today_utc()),
         ReportFormat::Docx => solarcraft_report::docx::render(&view),

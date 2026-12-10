@@ -56,7 +56,7 @@ pub fn module_fits(face: &RoofFace, r: &Rect, p: &LayoutParams) -> bool {
     true
 }
 
-fn fill_one(face: &RoofFace, p: &LayoutParams, w: f64, h: f64, orientation: Orientation) -> Layout {
+fn fill_one(face: &RoofFace, p: &LayoutParams, w: f64, h: f64, orientation: Orientation, fits: &dyn Fn(&Rect) -> bool) -> Layout {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for v in &face.outline { x0 = x0.min(v[0]); y0 = y0.min(v[1]); x1 = x1.max(v[0]); y1 = y1.max(v[1]); }
     let (px, py) = (w + p.gap_x, h + p.gap_y);
@@ -75,7 +75,7 @@ fn fill_one(face: &RoofFace, p: &LayoutParams, w: f64, h: f64, orientation: Orie
                 let mut x = x0 + ix as f64 * p.search_step;
                 while x + w <= x1 + 1e-9 {
                     let r = Rect { x0: x, y0: y, x1: x + w, y1: y + h };
-                    if module_fits(face, &r, p) { row.push(r); }
+                    if fits(&r) { row.push(r); }
                     x += px;
                 }
                 if row.len() > row_best.len() { row_best = row; }
@@ -89,9 +89,13 @@ fn fill_one(face: &RoofFace, p: &LayoutParams, w: f64, h: f64, orientation: Orie
 }
 
 /// Place as many modules as fit.
-pub fn fill(face: &RoofFace, p: &LayoutParams) -> Layout {
-    let portrait = || fill_one(face, p, p.module_width, p.module_length, Orientation::Portrait);
-    let landscape = || fill_one(face, p, p.module_length, p.module_width, Orientation::Landscape);
+pub fn fill(face: &RoofFace, p: &LayoutParams) -> Layout { fill_with(face, p, &|r| module_fits(face, r, p)) }
+
+/// Like [`fill`] with a caller-supplied acceptance test for each module rectangle
+/// (per-edge setbacks, access pathways, further keep-out rules).
+pub fn fill_with(face: &RoofFace, p: &LayoutParams, fits: &dyn Fn(&Rect) -> bool) -> Layout {
+    let portrait = || fill_one(face, p, p.module_width, p.module_length, Orientation::Portrait, fits);
+    let landscape = || fill_one(face, p, p.module_length, p.module_width, Orientation::Landscape, fits);
     match p.orientation {
         Orientation::Portrait => portrait(),
         Orientation::Landscape => landscape(),

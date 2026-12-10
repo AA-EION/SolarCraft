@@ -163,6 +163,29 @@ struct NetworkFaultArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SensitivityArgs {
+    file: String,
+    /// investment, electricity_price, feed_in_price, yield, interest_rate, escalation, om, discount_rate; default all.
+    variables: Option<Vec<String>>,
+    /// Step sizes in percent (percentage points for interest_rate, escalation, discount_rate); default -20, -10, 10, 20.
+    steps: Option<Vec<f64>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SizeDebtArgs {
+    file: String,
+    /// Minimum debt service coverage ratio to keep, e.g. 1.3.
+    target_dscr: f64,
+    rate_pct: f64,
+    years: u32,
+    /// annuity (default), equal_principal or bullet.
+    repayment: Option<String>,
+    grace_years: Option<u32>,
+    payout_pct: Option<f64>,
+    payments_per_year: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct OffgridSizingArgs {
     file: String,
     /// Candidate total PV sizes, kWp (arrays are scaled proportionally; needs the easy design mode).
@@ -357,10 +380,14 @@ struct ReportArgs {
     output: String,
     /// "pdf" or "docx".
     format: app::ReportFormat,
-    /// Customer short, customer extended (default), or system planner.
+    /// customer_short, customer_extended (default), system_planner or presentation (landscape slides).
     #[serde(default)]
     report_type: app::ReportType,
-    /// Report language: en, es, de or pt-BR.
+    /// Name of a saved company template (see report_template_list); default: the project's or the user's default template.
+    template: Option<String>,
+    /// "metric" or "imperial" display units (engine results stay SI); default: project or user setting.
+    units: Option<String>,
+    /// Report language: en, es, de, pt-BR, fr, it, pl, cs or tr.
     #[serde(default = "default_lang")]
     lang: String,
     /// Designer name printed on the cover.
@@ -370,6 +397,48 @@ struct ReportArgs {
     overwrite: bool,
 }
 fn default_lang() -> String { "en".into() }
+
+#[derive(Deserialize, JsonSchema)]
+struct ChartArgs {
+    file: String,
+    /// Chart spec: {id, title, channels: [keys], aggregation, type, start_day, end_day, energy_unit, y_max}.
+    spec: Option<Value>,
+    /// Id of a saved chart, instead of `spec`.
+    id: Option<String>,
+    /// "svg" (default) or "png".
+    format: Option<String>,
+    /// Output file in the workspace (.svg or .png); omit to receive the image inline.
+    output: Option<String>,
+    /// Label language (default en).
+    lang: Option<String>,
+    /// PNG scale 0.5 to 6 (default 2).
+    scale: Option<f64>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ChartSaveArgs {
+    file: String,
+    /// Chart spec: {id, title, channels, aggregation, type, start_day, end_day, energy_unit, y_max}.
+    spec: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReportTemplateSaveArgs {
+    /// Template object (see the tool description).
+    template: Value,
+    /// Also make it the default template for new reports.
+    #[serde(default)]
+    default: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReportTemplateApplyArgs {
+    file: String,
+    /// Saved template name; omit to remove the embedded template.
+    name: Option<String>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct ExportResultsArgs {
@@ -499,6 +568,29 @@ struct SceneBindArgs {
     /// modules-per-string × strings of them and route the strings.
     #[serde(default)]
     match_array: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SceneFramesArgs {
+    file: String,
+    /// Month 1–12 (default 6).
+    #[serde(default)]
+    month: Option<u32>,
+    /// Day of month (default 21).
+    #[serde(default)]
+    day: Option<u32>,
+    /// Minutes between frames, 5–240 (default 30).
+    #[serde(default)]
+    step_minutes: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SceneHeatmapArgs {
+    file: String,
+    /// Output file in the workspace ending in .png or .svg.
+    output: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -736,7 +828,12 @@ impl SolarCraftMcp {
         if !a.output.ends_with(&format!(".{ext}")) { return Err(ErrorData::invalid_params(format!("output must end in .{ext}"), None)); }
         let out = self.path(&a.output, false, false)?;
         if out.exists() && !a.overwrite { return Err(ErrorData::invalid_params("output exists; set overwrite=true to replace it", None)); }
-        match tokio::task::spawn_blocking(move || app::generate_report_for(&f, &out, a.format, &a.lang, &a.designer, a.report_type)).await {
+        let units = match a.units.as_deref() {
+            Some(u) => Some(solarcraft_model::report::UnitSystem::parse(u).ok_or_else(|| ErrorData::invalid_params("units must be metric or imperial", None))?),
+            None => None,
+        };
+        let opts = app::report_ops::ReportOpts { template: a.template.clone(), units };
+        match tokio::task::spawn_blocking(move || app::generate_report_with(&f, &out, a.format, &a.lang, &a.designer, a.report_type, &[], &opts)).await {
             Ok(Ok(r)) => ok(to_value(&r)), Ok(Err(e)) => app_err(e), Err(e) => Err(ErrorData::internal_error(e.to_string(), None)),
         }
     }
@@ -807,6 +904,56 @@ impl SolarCraftMcp {
         }
     }
 
+    #[tool(description = "Render a user-defined chart of the latest results to SVG or PNG: channels from results_channels (all with the same unit), aggregation hourly/daily/monthly/annual, type line/bar/stacked_bar/area, optional start_day/end_day (1-365), energy_unit wh/kwh/mwh, y_max. Give `spec` (or the `id` of a saved chart). Side effect: creates a file when output is given; otherwise the SVG (or base64 PNG) is returned inline.")]
+    async fn chart(&self, Parameters(a): Parameters<ChartArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        let mut params = json!({"file": f, "spec": a.spec, "id": a.id, "format": a.format, "lang": a.lang, "scale": a.scale});
+        if let Some(output) = &a.output {
+            let ext = if a.format.as_deref() == Some("png") { "png" } else { "svg" };
+            if !output.ends_with(&format!(".{ext}")) { return Err(ErrorData::invalid_params(format!("output must end in .{ext}"), None)); }
+            let out = self.path(output, false, false)?;
+            if out.exists() && !a.overwrite { return Err(ErrorData::invalid_params("output exists; set overwrite=true to replace it", None)); }
+            params["output"] = json!(out);
+        }
+        match tokio::task::spawn_blocking(move || app::api::dispatch("chart", &params, &mut |_| true)).await {
+            Ok(Ok(v)) => ok(v), Ok(Err(e)) => app_err(e), Err(e) => Err(ErrorData::internal_error(e.to_string(), None)),
+        }
+    }
+
+    #[tool(description = "Save a chart spec in the project (/report/charts); extended and planner reports print saved charts as extra figures. Replaces a chart with the same id; an empty id is generated.")]
+    async fn chart_save(&self, Parameters(a): Parameters<ChartSaveArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("chart_save", json!({"file": f, "spec": a.spec}))
+    }
+
+    #[tool(description = "List the saved chart specs of the project and whether each can be drawn from the current results.")]
+    async fn chart_list(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("chart_list", json!({"file": f}))
+    }
+
+    #[tool(description = "Delete a saved chart spec by id.")]
+    async fn chart_delete(&self, Parameters(a): Parameters<FileIdArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("chart_delete", json!({"file": f, "id": a.id}))
+    }
+
+    #[tool(description = "List the saved company report templates (logo, company details, colours, footer, default sections and section names).")]
+    async fn report_template_list(&self) -> Result<CallToolResult, ErrorData> {
+        self.api("report_template_list", json!({}))
+    }
+
+    #[tool(description = "Save a company report template in the user's configuration folder (optionally as the default for all reports). The template object has name, company_name, company_address, company_contact, footer_text, logo {mime, data_base64}, primary_color, accent_color (#rrggbb), default_sections {profile: [section ids]} and section_names {id: name}.")]
+    async fn report_template_save(&self, Parameters(a): Parameters<ReportTemplateSaveArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("report_template_save", json!({"template": a.template, "default": a.default}))
+    }
+
+    #[tool(description = "Embed a saved template in the project (so it travels with the file) or, with no name, remove the embedded template.")]
+    async fn report_template_apply(&self, Parameters(a): Parameters<ReportTemplateApplyArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("report_template_apply", json!({"file": f, "name": a.name}))
+    }
+
     #[tool(description = "List the hourly channels of the latest run (key, label, unit, how they aggregate) for export_results and results_heatmap.")]
     async fn results_channels(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
@@ -861,6 +1008,19 @@ impl SolarCraftMcp {
     async fn cash_flow(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         self.api("cash_flow", json!({"file": f}))
+    }
+
+    #[tool(description = "Sensitivity (tornado data): vary investment, electricity price, feed-in price, yield, interest rate, escalation, O&M or discount rate one at a time and return NPV, IRR, payback and LCOE per step. Reuses the stored simulation; yield scales the plant's bill reduction proportionally.")]
+    async fn sensitivity(&self, Parameters(a): Parameters<SensitivityArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("sensitivity", json!({"file": f, "variables": a.variables, "steps": a.steps}))
+    }
+
+    #[tool(description = "Credit editor: the largest loan (annuity, equal_principal or bullet) whose minimum DSCR meets the target, found by deterministic bisection on the stored cash flow, with DSCR, LLCR and PLCR.")]
+    async fn size_debt(&self, Parameters(a): Parameters<SizeDebtArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("size_debt", json!({"file": f, "target_dscr": a.target_dscr, "rate_pct": a.rate_pct, "years": a.years, "repayment": a.repayment,
+            "grace_years": a.grace_years, "payout_pct": a.payout_pct, "payments_per_year": a.payments_per_year}))
     }
 
     #[tool(description = "Save the current design as a named variant.")]
@@ -945,6 +1105,41 @@ impl SolarCraftMcp {
     async fn scene_bind(&self, Parameters(a): Parameters<SceneBindArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         self.api("scene_bind", json!({"file": f, "field": a.field, "array_id": a.array_id, "match_array": a.match_array}))
+    }
+
+    #[tool(description = "List the built-in 3D object library (chimney, vent, dish, antenna, HVAC unit, skylight, parapet, lightning rod, bay window, dormers, tree species with seasonal transparency) with parameters, and the fire-rule presets. Insert with scene_edit op add_from_library.")]
+    async fn scene_library(&self) -> Result<CallToolResult, ErrorData> { self.api("scene_library", json!({})) }
+
+    #[tool(description = "Fire-path and keep-out rule presets and, per module field with rules, compliance of the placed modules (violations per module: rule, required and actual distance). Rules are set in a field layout: {\"rules\": {\"preset\": \"generic_ifc_residential\"}}; presets are generic examples, not local code.")]
+    async fn scene_rules(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("scene_rules", json!({"file": f}))
+    }
+
+    #[tool(description = "Shade animation data for one day: per time step the sun position, shadow polygons on roof faces and the shaded fraction of each module.")]
+    async fn scene_shade_frames(&self, Parameters(a): Parameters<SceneFramesArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("scene_shade_frames", json!({"file": f, "month": a.month.unwrap_or(6), "day": a.day.unwrap_or(21), "step_minutes": a.step_minutes.unwrap_or(30.0)}))
+    }
+
+    #[tool(description = "Hours per month each module is shaded (hourly, local mean solar time; tree crowns use their seasonal transparency).")]
+    async fn scene_shade_frequency(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("scene_shade_frequency", json!({"file": f}))
+    }
+
+    #[tool(description = "Export the annual loss-by-module heat map of the latest simulation as a PNG or SVG file in the workspace. Side effect: creates a file.")]
+    async fn scene_heatmap(&self, Parameters(a): Parameters<SceneHeatmapArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        let out = self.path(&a.output, false, false)?;
+        if out.exists() && !a.overwrite { return Err(ErrorData::invalid_params("output exists; pass overwrite=true".to_string(), None)); }
+        self.api("scene_heatmap", json!({"file": f, "output": out}))
+    }
+
+    #[tool(description = "3D cable routes and trays (scene_edit ops add_cable_route / update_cable_route / remove_cable_route) with lengths from the 3D path. Import them into the cable plan with cable_plan mode sync_routes; the plan feeds cable losses and the bill of materials.")]
+    async fn scene_cables(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("scene_cables", json!({"file": f}))
     }
 
     #[tool(description = "Per-module shading of the latest run: beam loss with bypass diodes and geometric, sky view factor, string, per field.")]

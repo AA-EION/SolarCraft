@@ -34,8 +34,8 @@ pub struct Bom {
     pub scene_modules: Option<u32>,
 }
 
-const ORDER: [&str; 17] = ["module", "inverter", "microinverter", "optimizer", "battery", "battery_inverter", "generator",
-    "dc_cable", "ac_cable", "string_connector", "mounting", "string_fuse", "dc_isolator", "spd_dc", "ac_breaker", "rcd", "spd_ac"];
+const ORDER: [&str; 18] = ["module", "inverter", "microinverter", "optimizer", "battery", "battery_inverter", "generator",
+    "dc_cable", "ac_cable", "cable_tray", "string_connector", "mounting", "string_fuse", "dc_isolator", "spd_dc", "ac_breaker", "rcd", "spd_ac"];
 
 #[derive(Default)]
 struct Grouped(BTreeMap<GroupKey, (f64, Vec<String>)>);
@@ -106,12 +106,16 @@ pub fn bill_of_materials(p: &Project) -> Bom {
         let routed: f64 = scene.into_iter().flat_map(|s| &s.fields).flat_map(|f| &f.strings).map(|r| r.jumper_m + r.home_run_m).sum();
         g.add("dc_cable", "", "PV string cable (cross-section not specified)", routed, "m", "3D scene string routes");
     }
+    for t in scene.into_iter().flat_map(|s| &s.cables).filter(|c| c.kind == solarcraft_scene::cables::CableKind::Tray) {
+        let width = t.width_m.map_or(String::new(), |w| format!(" {:.0} mm", w * 1000.0));
+        g.add("cable_tray", "", &format!("Cable tray{width}"), t.length_m() * f64::from(t.circuits), "m", &format!("3D scene: {}", t.id));
+    }
     let mut scene_modules = None;
     if let Some(scene) = scene {
         let mut placed = 0;
         for f in scene.fields.iter().filter(|f| f.array_id.is_some() && !f.modules.is_empty()) {
             placed += f.modules.len() as u32;
-            let model = match f.mount { solarcraft_scene::place::Mount::Roof { .. } => "Roof mounting set (per module)", _ => "Ground rack mounting set (per module)" };
+            let model = match f.mount { solarcraft_scene::place::Mount::Roof { .. } => "Roof mounting set (per module)", solarcraft_scene::place::Mount::RoofRack { .. } => "Elevated flat-roof rack set (per module)", _ => "Ground rack mounting set (per module)" };
             g.add("mounting", "", model, f.modules.len() as f64, "pcs", &format!("3D scene: {}", f.name));
         }
         scene_modules = Some(placed);

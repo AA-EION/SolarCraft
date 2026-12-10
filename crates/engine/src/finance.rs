@@ -20,7 +20,11 @@ use solarcraft_model::plant::{Economics, ExportCompensation, MeteringDegradation
 
 mod metering;
 mod demand_minimum;
+mod bankability;
+mod sensitivity;
 pub use metering::MeteringBill;
+pub use bankability::{size_debt, Bankability, CashFlowInputs, DebtSizing, DscrYear};
+pub use sensitivity::{reconstruct, sensitivity, Sensitivity, SensitivityCurve, SensitivityPoint, SensitivitySpec, Variable};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Bill {
@@ -29,6 +33,9 @@ pub struct Bill {
     pub fixed: f64,
     #[serde(default, skip_serializing_if = "zero")]
     pub minimum_charge: f64,
+    /// Annual-peak, contracted-capacity and overrun charges (see `CapacityTariff`).
+    #[serde(default, skip_serializing_if = "zero")]
+    pub capacity: f64,
     pub export_credit: f64,
     pub total: f64,
     pub import_kwh: f64,
@@ -39,12 +46,20 @@ pub struct Bill {
 
 fn zero(value: &f64) -> bool { *value == 0.0 }
 
-pub fn import_price(t: &Tariff, hoy: u32) -> f64 {
+pub fn import_price(t: &Tariff, hoy: u32) -> f64 { price_in(t, hoy, t.holidays.as_ref().map(|h| h.flags()).as_ref()) }
+
+/// Weekday (0 = Monday) a local hour is billed as; holidays take the calendar's holiday weekday.
+pub(crate) fn billing_weekday(t: &Tariff, doy: u32, weekday: u32, holidays: Option<&[bool; 365]>) -> u32 {
+    match (&t.holidays, holidays) { (Some(cal), Some(flags)) => if flags.get(doy as usize).copied().unwrap_or(false) { cal.billing_weekday(flags, doy) } else { weekday }, _ => weekday }
+}
+
+fn price_in(t: &Tariff, hoy: u32, holidays: Option<&[bool; 365]>) -> f64 {
     if let Some(price) = t.spot.as_ref().and_then(|s| s.import.as_ref()).and_then(|series| series.get(hoy as usize)) { return *price; }
     let lt = local_time(hoy);
+    let weekday = billing_weekday(t, lt.day_of_year, lt.weekday, holidays);
     // Zone schedule (hourly demand adapter): weekday row, slot = zero-based month × 24 + hour.
-    if let Some(z) = &t.zones { if let Some(p) = z.price(lt.weekday, lt.month - 1, lt.hour) { return p; } }
-    let weekend = lt.weekday >= 5;
+    if let Some(z) = &t.zones { if let Some(p) = z.price(weekday, lt.month - 1, lt.hour) { return p; } }
+    let weekend = weekday >= 5;
     for p in &t.tou {
         if !p.months.is_empty() && !p.months.contains(&lt.month) { continue; }
         if (weekend && !p.weekends) || (!weekend && !p.weekdays) { continue; }
@@ -52,6 +67,28 @@ pub fn import_price(t: &Tariff, hoy: u32) -> f64 {
         if inside { return p.price; }
     }
     t.import_price
+}
+
+/// Monthly demand charge on the (ratcheted) billing demand and the capacity-price charges of a year,
+/// from the 12 monthly peaks of the hourly import (kW). Returns (demand charge, capacity charges).
+pub(crate) fn demand_charges(t: &Tariff, peaks: &[f64; 12]) -> (f64, f64) {
+    let ratchet = t.capacity.as_ref().and_then(|c| c.ratchet).filter(|r| r.pct > 0.0 && r.months > 0);
+    let mut demand = 0.0;
+    for m in 0..12 {
+        let billing = match ratchet {
+            // The previous `months` months, wrapping into the preceding year (the year repeats).
+            Some(r) => (1..=r.months.min(12) as usize).map(|k| peaks[(m + 12 - k) % 12]).fold(0.0, f64::max) * r.pct / 100.0,
+            None => 0.0,
+        };
+        demand += peaks[m].max(billing) * t.demand_charge_per_kw_month;
+    }
+    let mut capacity = 0.0;
+    if let Some(c) = &t.capacity {
+        capacity += peaks.iter().copied().fold(0.0, f64::max) * c.annual_peak_per_kw;
+        capacity += c.contracted_kw * c.contracted_price_per_kw_year;
+        if c.contracted_kw > 0.0 { capacity += peaks.iter().map(|p| (p - c.contracted_kw).max(0.0)).sum::<f64>() * c.overrun_penalty_per_kw; }
+    }
+    (demand, capacity)
 }
 
 /// Annual bill from hourly import/export (Wh) indexed with their local hours.
@@ -75,6 +112,7 @@ pub fn bill_with_meter_basis(
         return metering::bill(t, terms, *surplus_price, import_wh, export_wh, local_hour, production_wh, load_wh);
     }
     let mut b = Bill { fixed: t.fixed_per_month * 12.0, ..Default::default() };
+    let holiday_flags = t.holidays.as_ref().map(|h| h.flags());
     let (mut imp_m, mut exp_m, mut cost_m, mut peak_m) = ([0.0f64; 12], [0.0f64; 12], [0.0f64; 12], [0.0f64; 12]);
     let spot_export = t.spot.as_ref().and_then(|s| s.export.as_deref()).filter(|_| matches!(t.export, ExportCompensation::Fixed { .. }));
     let mut spot_m = [0.0f64; 12];
@@ -82,12 +120,14 @@ pub fn bill_with_meter_basis(
         let m = local_time(h).month as usize - 1;
         let i = import_wh.get(k).copied().unwrap_or(0.0) as f64 / 1000.0;
         let e = export_wh.get(k).copied().unwrap_or(0.0) as f64 / 1000.0;
-        imp_m[m] += i; exp_m[m] += e; cost_m[m] += i * import_price(t, h); peak_m[m] = peak_m[m].max(i);
+        imp_m[m] += i; exp_m[m] += e; cost_m[m] += i * price_in(t, h, holiday_flags.as_ref()); peak_m[m] = peak_m[m].max(i);
         if let Some(prices) = spot_export { spot_m[m] += e * prices.get(h as usize).copied().unwrap_or(0.0); }
     }
+    let (billed, capacity) = demand_charges(t, &peak_m);
+    b.demand = billed;
+    b.capacity = capacity;
     for m in 0..12 {
         b.energy += cost_m[m];
-        b.demand += peak_m[m] * t.demand_charge_per_kw_month;
         b.import_kwh += imp_m[m]; b.export_kwh += exp_m[m];
         b.export_credit += match &t.export {
             ExportCompensation::None => 0.0,
@@ -103,7 +143,7 @@ pub fn bill_with_meter_basis(
     if !matches!(t.export, ExportCompensation::NetMetering { .. }) {
         b.minimum_charge = t.demand_minimum.as_ref().map_or(0.0, |rule| demand_minimum::adjustment(rule, b.energy));
     }
-    b.total = b.energy + b.demand + b.fixed + b.minimum_charge - b.export_credit;
+    b.total = b.energy + b.demand + b.fixed + b.minimum_charge + b.capacity - b.export_credit;
     b
 }
 
@@ -114,6 +154,9 @@ pub struct Year {
     pub export_revenue: f64,
     pub om: f64,
     pub replacements: f64,
+    /// Follow-up investments of the year (negative: residual value credited in the last year).
+    #[serde(default, skip_serializing_if = "zero")]
+    pub follow_up: f64,
     /// Total debt service of all loans (interest plus principal).
     pub loan: f64,
     pub cash_flow: f64,
@@ -172,15 +215,20 @@ pub struct Finance {
     pub irr_pre_tax_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phases: Vec<PhaseResult>,
+    /// Debt service coverage and loan cover ratios (only with loans).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bankability: Option<Bankability>,
 }
 
 pub(crate) mod consumers;
 mod loans;
 pub use consumers::ConsumerBill;
 
+#[derive(Debug, Clone, Copy)]
 pub struct Plant { pub dc_kwp: f64, pub ac_kw: f64, pub battery_kwh: f64, pub pv_ac_kwh: f64 }
 
 /// Billed results of a replacement tariff.
+#[derive(Clone)]
 pub(crate) struct PhaseBills { pub from_year: u32, pub tariff: Tariff, pub without: Bill, pub with: Bill, pub consumers: Vec<ConsumerBill> }
 
 fn archived_savings(curve: &MeteringDegradation, months: [f64; 12], year: u32) -> Option<f64> {
@@ -217,8 +265,8 @@ struct Calc<'a> {
 
 impl<'a> Calc<'a> {
     fn new(start: u32, t: &'a Tariff, ec: &Economics, without: &'a Bill, with: &'a Bill, consumers: &'a [ConsumerBill]) -> Self {
-        let base_import = without.energy + without.demand + without.fixed + without.minimum_charge
-            - (with.energy + with.demand + with.fixed + with.minimum_charge);
+        let base_import = without.energy + without.demand + without.fixed + without.minimum_charge + without.capacity
+            - (with.energy + with.demand + with.fixed + with.minimum_charge + with.capacity);
         let accounts = if consumers.is_empty() {
             let ordinary = t.demand_minimum.as_ref().filter(|_| !matches!(t.export, ExportCompensation::NetMetering { .. }));
             demand_minimum::accounts(std::iter::once((ordinary, without, with)))
@@ -332,7 +380,8 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
         let calc = calc_for(y);
         let savings = calc.savings(y, d);
         let export_revenue = calc.export_revenue(y, d);
-        let om = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1);
+        let om = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1)
+            + ec.component_om.cost(y, plant.dc_kwp, plant.battery_kwh);
         let mut repl = 0.0;
         if ec.inverter_replacement_year > 0 && y % ec.inverter_replacement_year == 0 && y < n { repl += inv_repl; }
         if ec.battery_replacement_year > 0 && y % ec.battery_replacement_year == 0 && y < n { repl += bat_repl; }
@@ -342,17 +391,20 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
                 if life > 0 && life < n { let last = (n - 1) / life * life; let rem = (last + life).saturating_sub(n) as f64 / life as f64; repl -= cost * rem; }
             }
         }
+        let follow_up: f64 = ec.follow_ups.iter().map(|f| {
+            (if f.year == y { f.cost() } else { 0.0 }) - if y == n && f.year <= n { f.cost() * f.residual_share(n) } else { 0.0 }
+        }).sum();
         let (mut loan, mut interest, mut principal) = (0.0, 0.0, 0.0);
         for s in &schedules {
             let flow = s.years[y as usize - 1];
             loan += flow.payment; interest += flow.interest; principal += flow.principal;
         }
-        let mut cf = savings + export_revenue - om - repl - loan;
+        let mut cf = savings + export_revenue - om - repl - follow_up - loan;
         let disc = (1.0 + r).powi(y as i32);
         let energy = plant.pv_ac_kwh * d;
-        pv_cost += (om + repl) / disc;
+        pv_cost += (om + repl + follow_up) / disc;
         pv_energy += energy / disc;
-        let mut row = Year { year: y, savings, export_revenue, om, replacements: repl, loan, energy_kwh: energy, interest, principal, ..Default::default() };
+        let mut row = Year { year: y, savings, export_revenue, om, replacements: repl, follow_up, loan, energy_kwh: energy, interest, principal, ..Default::default() };
         let bonus = if has_incentives { bonus_at(y, energy) } else { 0.0 };
         if has_incentives {
             let grants = grant_at(y, false) + grant_at(y, true);
@@ -361,9 +413,9 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
             pv_cost -= grants / disc;
         }
         if taxes_on {
-            let spent = vat_effect(om + repl);
+            let spent = vat_effect(om + repl + follow_up);
             let dep = depreciation.get(y as usize - 1).copied().unwrap_or(0.0);
-            let taxable = savings + export_revenue + bonus + grant_at(y, true) - (om + vat_effect(om)) - (repl + vat_effect(repl)) - interest - dep;
+            let taxable = savings + export_revenue + bonus + grant_at(y, true) - (om + vat_effect(om)) - (repl + vat_effect(repl)) - (follow_up + vat_effect(follow_up)) - interest - dep;
             let paid = income_tax(tax.rate_pct(y), taxable, tax.losses, &mut carry);
             cf -= spent;
             pv_cost += spent / disc;
@@ -394,9 +446,12 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
             + if tax.costs_include_vat { "gross (VAT included)." } else { "net of VAT." });
     }
     if calcs.len() > 1 { notes.push("Later tariff phases apply from their start year; their prices are stated for that year and escalate from there.".into()); }
+    let debt: f64 = schedules.iter().map(|s| s.payout + s.withheld).sum();
+    let rate = if debt > 0.0 { schedules.iter().zip(&loan_terms).map(|(s, l)| (s.payout + s.withheld) * l.rate_pct).sum::<f64>() / debt } else { 0.0 };
+    let bankability = bankability::compute(&years, debt, rate);
     let phases = later.iter().filter(|p| p.from_year > 1).map(|p| PhaseResult { from_year: p.from_year, name: p.tariff.name.clone(), bill_without: p.without.clone(), bill_with: p.with.clone() }).collect();
     Finance { currency: t.currency.clone(), investment, bill_without: without, bill_with: with, years, npv, irr_pct, payback_years,
-              lcoe_per_kwh: if pv_energy > 0.0 { pv_cost / pv_energy } else { 0.0 }, notes, consumers, npv_pre_tax, irr_pre_tax_pct, phases }
+              lcoe_per_kwh: if pv_energy > 0.0 { pv_cost / pv_energy } else { 0.0 }, notes, consumers, npv_pre_tax, irr_pre_tax_pct, phases, bankability }
 }
 
 /// Internal rate of return by bisection; None without a sign change.
@@ -612,6 +667,130 @@ mod tests {
         let pv = island(0, false, Some(0.3), OffGrid);
         assert_eq!(pv.fuel_cost_total, 0.0);
         assert_eq!(pv.diesel_reference.unwrap().fuel_cost_total, 6000.0);
+    }
+
+    #[test]
+    fn holidays_bill_as_sunday_in_time_of_use_periods_and_zone_schedules() {
+        use solarcraft_model::holidays::{HolidayAs, HolidayCalendar, HolidayDate, HolidayRegion};
+        use solarcraft_model::plant::{TouPeriod, ZoneSchedule};
+        let peak = TouPeriod { name: "peak".into(), price: 0.5, start_hour: 18, end_hour: 22, weekdays: true, weekends: false, months: vec![] };
+        let mut t = Tariff { import_price: 0.2, tou: vec![peak], ..Default::default() };
+        let doy = |m, d| solarcraft_model::holidays::day_of_year(m, d).unwrap();
+        let at = |m, d| doy(m, d) * 24 + 19;
+        // 1 Jan (Wednesday) and Easter Monday 21 Apr 2025.
+        assert_eq!((import_price(&t, at(1, 1)), import_price(&t, at(4, 21))), (0.5, 0.5));
+        t.holidays = Some(HolidayCalendar { dates: vec![HolidayDate { month: 1, day: 1 }], ..Default::default() });
+        assert_eq!((import_price(&t, at(1, 1)), import_price(&t, at(1, 2)), import_price(&t, at(4, 21))), (0.2, 0.5, 0.5));
+        t.holidays = Some(HolidayCalendar { regions: vec![HolidayRegion::De], ..Default::default() });
+        assert_eq!((import_price(&t, at(4, 21)), import_price(&t, at(4, 22)), import_price(&t, at(12, 25))), (0.2, 0.5, 0.2));
+        // A holiday on a Sunday stays a Sunday; the season is the month set of a period.
+        t.tou[0].months = vec![4];
+        assert_eq!((import_price(&t, at(4, 22)), import_price(&t, at(5, 6))), (0.5, 0.2));
+        // Zone schedule: Sunday row cheap (zone 1), weekday row dear (zone 2); holidays use the Sunday row, or the Saturday row.
+        let day = |zone: u32| vec![zone; 288];
+        let zones = ZoneSchedule { weekday_rows: [0, 1, 1, 1, 1, 1, 2], rows: vec![day(1), day(2), day(3)], zone_prices: vec![0.1, 0.4, 0.3], zone_names: vec![], time_plus_minutes: None, raw_encoded: String::new() };
+        let mut z = Tariff { zones: Some(zones), ..Default::default() };
+        assert_eq!(import_price(&z, at(12, 25)), 0.4);
+        z.holidays = Some(HolidayCalendar { regions: vec![HolidayRegion::De], ..Default::default() });
+        assert_eq!(import_price(&z, at(12, 25)), 0.1);
+        z.holidays.as_mut().unwrap().treat_as = HolidayAs::Saturday;
+        assert_eq!(import_price(&z, at(12, 25)), 0.3);
+        // Without holidays nothing is serialized.
+        assert!(serde_json::to_value(Tariff::default()).unwrap().get("holidays").is_none());
+    }
+
+    fn peaks_bill(t: &Tariff, peaks: &[(usize, f32)]) -> Bill {
+        let mut import = vec![0.0f32; 8760];
+        for &(h, kw) in peaks { import[h] = kw * 1000.0; }
+        let hours: Vec<u32> = (0..8760).collect();
+        bill(t, &import, &vec![0.0; 8760], &hours)
+    }
+    fn near(a: f64, b: f64) { assert!((a - b).abs() < 1e-9, "{a} vs {b}"); }
+
+    #[test]
+    fn capacity_prices_annual_peak_contract_overrun_and_ratchet_at_the_boundaries() {
+        use solarcraft_model::plant::{CapacityTariff, DemandRatchet};
+        // Monthly peaks: January 10 kW, February 4, March 6.
+        let peaks = [(5, 10.0), (744 + 5, 4.0), (59 * 24 + 5, 6.0)];
+        let base = Tariff { import_price: 0.0, demand_charge_per_kw_month: 1.0, ..Default::default() };
+        let plain = peaks_bill(&base, &peaks);
+        near(plain.demand, 20.0);
+        assert_eq!(plain.capacity, 0.0);
+        let with = |c: CapacityTariff| peaks_bill(&Tariff { capacity: Some(c), ..base.clone() }, &peaks);
+        // Annual peak: the single highest hour of the year.
+        let b = with(CapacityTariff { annual_peak_per_kw: 2.0, ..Default::default() });
+        near(b.capacity, 20.0); near(b.total, 40.0);
+        // Contracted 8 kW at 5 per kW and year; only January exceeds it by 2 kW (penalty 3).
+        near(with(CapacityTariff { contracted_kw: 8.0, contracted_price_per_kw_year: 5.0, overrun_penalty_per_kw: 3.0, ..Default::default() }).capacity, 40.0 + 6.0);
+        // A peak exactly at the contracted capacity is no overrun; just above it is.
+        near(with(CapacityTariff { contracted_kw: 10.0, contracted_price_per_kw_year: 5.0, overrun_penalty_per_kw: 3.0, ..Default::default() }).capacity, 50.0);
+        near(with(CapacityTariff { contracted_kw: 9.5, overrun_penalty_per_kw: 3.0, ..Default::default() }).capacity, 1.5);
+        // No contract, no overrun, whatever the penalty.
+        near(with(CapacityTariff { overrun_penalty_per_kw: 3.0, ..Default::default() }).capacity, 0.0);
+        // Ratchet: 80 % of the highest of the 2 previous months.
+        let ratchet = |pct, months| with(CapacityTariff { ratchet: Some(DemandRatchet { pct, months }), ..Default::default() });
+        near(ratchet(80.0, 2).demand, 10.0 + 8.0 + 8.0 + 4.8 + 4.8);
+        near(ratchet(80.0, 1).demand, 10.0 + 8.0 + 6.0 + 4.8);
+        near(ratchet(0.0, 3).demand, 20.0);
+        near(ratchet(100.0, 12).demand, 120.0);
+        near(ratchet(100.0, 1).demand, 10.0 + 10.0 + 6.0 + 6.0);
+        // The year repeats: a December peak raises January's billing demand.
+        let dec = peaks_bill(&Tariff { capacity: Some(CapacityTariff { ratchet: Some(DemandRatchet { pct: 50.0, months: 1 }), ..Default::default() }), ..base.clone() }, &[(8759, 10.0)]);
+        near(dec.demand, 10.0 + 5.0);
+        // Capacity charges are part of the bill and of the cash-flow savings; the monthly bill without the new fields is unchanged.
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("capacity").is_none());
+        assert!(serde_json::to_value(&b).unwrap().get("capacity").is_some());
+        let no_pv = with(CapacityTariff { annual_peak_per_kw: 2.0, ..Default::default() });
+        let pv = peaks_bill(&Tariff { capacity: Some(CapacityTariff { annual_peak_per_kw: 2.0, ..Default::default() }), ..base.clone() }, &[(5, 4.0), (744 + 5, 4.0), (59 * 24 + 5, 4.0)]);
+        let econ = Economics { horizon_years: 1, ..Default::default() };
+        let r = cash_flow(&Tariff { import_escalation_pct: 0.0, ..base }, &econ, &Plant { dc_kwp: 1.0, ac_kw: 1.0, battery_kwh: 0.0, pv_ac_kwh: 1.0 }, no_pv, pv);
+        // Demand charge 20 → 12 and annual peak 20 → 8.
+        near(r.years[1].savings, 8.0 + 12.0);
+    }
+
+    #[test]
+    fn follow_up_investments_residual_value_and_component_om() {
+        use solarcraft_model::economics::{ComponentOm, FollowUpInvestment};
+        let ec = Economics { follow_ups: vec![FollowUpInvestment { name: "new roof layer".into(), year: 2, amount: 100.0, escalation_pct: 10.0, life_years: Some(8) },
+            FollowUpInvestment { name: "monitoring".into(), year: 3, amount: 50.0, escalation_pct: 0.0, life_years: None }],
+            component_om: ComponentOm { per_kwp: 10.0, per_battery_kwh: 0.0, fixed: 5.0, escalation_pct: 10.0 }, ..Default::default() };
+        let r = simple(ec, flat());
+        near(r.years[2].follow_up, 121.0);
+        near(r.years[3].follow_up, 50.0);
+        // Life 8 from year 2 ends in year 10; 6 of 8 years remain at the end of year 4.
+        near(r.years[4].follow_up, -121.0 * 0.75);
+        near(r.years[1].om, 15.0); near(r.years[2].om, 16.5);
+        near(r.years[2].cash_flow, 400.0 + 100.0 - 16.5 - 121.0);
+        // A payment in the last year with a life covering the horizon nets to zero.
+        let last = simple(Economics { follow_ups: vec![FollowUpInvestment { name: "x".into(), year: 4, amount: 10.0, escalation_pct: 0.0, life_years: Some(5) }], ..Default::default() }, flat());
+        near(last.years[4].follow_up, 0.0);
+        let json = serde_json::to_value(&simple(Economics::default(), flat()).years[2]).unwrap();
+        assert!(json.get("follow_up").is_none());
+        assert!(serde_json::to_value(Economics::default()).unwrap().get("follow_ups").is_none());
+        assert!(serde_json::to_value(Economics::default()).unwrap().get("component_om").is_none());
+    }
+
+    #[test]
+    fn dscr_llcr_and_plcr_follow_the_debt_service() {
+        // CFADS 500 a year (savings 400 + export 100); no loan means no bankability section.
+        assert!(simple(Economics::default(), flat()).bankability.is_none());
+        let amortizing = LoanTerms { name: "bank".into(), repayment: solarcraft_model::economics::Repayment::Annuity, amount: 800.0, investment_share_pct: None, rate_pct: 0.0, years: 4, grace_years: 0, payout_pct: 100.0, payments_per_year: 1 };
+        let r = simple(Economics { loans: vec![amortizing.clone()], ..Default::default() }, flat());
+        let b = r.bankability.as_ref().unwrap();
+        assert_eq!(b.dscr.len(), 4);
+        assert!(b.dscr.iter().all(|d| (d.cfads - 500.0).abs() < 1e-9 && (d.debt_service - 200.0).abs() < 1e-9 && (d.dscr - 2.5).abs() < 1e-12));
+        near(b.min_dscr, 2.5); near(b.avg_dscr, 2.5); near(b.llcr, 2.5); near(b.plcr, 2.5);
+        // Bullet at 10 %: 80 interest a year and the principal in year 4.
+        let bullet = LoanTerms { repayment: solarcraft_model::economics::Repayment::Bullet, rate_pct: 10.0, ..amortizing };
+        let r = simple(Economics { loans: vec![bullet], ..Default::default() }, flat());
+        let b = r.bankability.unwrap();
+        near(b.dscr[0].dscr, 6.25); near(b.dscr[3].dscr, 500.0 / 880.0);
+        near(b.min_dscr, 500.0 / 880.0);
+        near(b.avg_dscr, (3.0 * 6.25 + 500.0 / 880.0) / 4.0);
+        let pv: f64 = (1..=4).map(|y| 500.0 / 1.1_f64.powi(y)).sum();
+        near(b.llcr, pv / 800.0); near(b.plcr, pv / 800.0);
+        assert_eq!(b.loan_life_years, 4);
     }
 
     #[test]

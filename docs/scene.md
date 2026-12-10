@@ -13,6 +13,8 @@ The 3D scene is the project's model of the site: buildings and roofs, obstacles,
 | `terrain` | origin, cell size, nx × ny heights | two triangles per cell |
 | `mesh` | imported faces (outer ring + holes), opacity | as imported |
 
+More roof types (`roofs.rs`): `barrel {rise_m, segments}` (vault along the first edge as planar strips), `mansard {lower_pitch_deg, upper_pitch_deg, lower_run_m}`, `gambrel {…}` (ridge along the first edge), `hip_uneven {front_pitch_deg, back_pitch_deg, end_pitch_deg}` (off-centre ridge) and `cross {pitch_deg, cross_pitch_deg}` for L- and T-shaped footprints: a main gable wing plus a narrower cross wing joined by valleys (the cross ridge must stay below the main ridge). All are closed solids with stable `roof-N` faces that take modules and shade. Dormers (`dormer` objects) and bay windows (library) complete the building elements.
+
 Gable and hip roofs need a rectangular footprint (the ridge of a gable runs along the first footprint edge; a hip roof on a square becomes a pyramid). Other shapes use flat or shed roofs, or come in as imported meshes.
 
 **Identifiers are stable** and never reused: objects `bld-1`, `blk-2`, `cyl-3`, `tree-4`, `ter-5`, `mesh-6`; faces `bld-1/roof-0`, `bld-1/wall-2`, `bld-1/opening-0`; fields `fld-7`; modules `fld-7/m0012`; strings `fld-7/s1`. Imports keep their source identity (`source.file`, `source.external_id`).
@@ -40,6 +42,16 @@ All edits go through `scene_edit` as one transaction: every edit applies or none
 * **Strings**: serpentine routing row by row, `modules_per_string` per string; jumper length along module centres and home runs (+ from the first module, − from the last) to an inverter location.
 * **Binding** a field to an array (`scene_bind`) copies the field's tilt, azimuth and routed strings to the array; `match_array` first fits the field to the array (array module size, modules per string × strings, routing).
 
+## Object library, racks, fire rules
+
+* **Library** (`scene_library`, edit `add_from_library {item, params, at, base_z?, on_face?, rotation_deg?}`): chimney, dormer vent, satellite dish, antenna, pole, HVAC unit, skylight, parapet wall, lightning rod, bay window, shed and gable dormers (`on_face` required) and tree species (oak, maple, birch, poplar, pine, spruce). Items become ordinary objects and keep `library.item` / `library.params` in their properties. Trees store monthly crown transparency in `transparency_by_month`; `Scene::at_month` applies it (shade frames and frequency use it; the annual simulation uses the mean `transparency`).
+* **Elevated racks** (mount `roof_rack {face, layout: south_rows|east_west, tilt_deg, azimuth_deg, spacing, modules_up, ballast_clearance_m, edge_setback_m, aisle_m}`) on flat roof faces (tilt ≤ 5°). `spacing` is `fixed {pitch_m}`, `winter_noon` or `sun_elevation {deg}`: the shading-free pitch is P = D + H / tan e (table plan depth D, rise H); east-west tents meet at a ridge and keep at least `aisle_m` between pairs. Modules carry the true tilt and azimuth.
+* **Fire paths and keep-outs**: `layout.rules {preset?, eave_m, ridge_m, hip_m, valley_m, edge_m, obstacle_m, paths: [{direction: up_slope|across_slope, every_m | every_modules, width_m}]}`. Edge kinds come from the neighbouring roof faces; the rules apply while placing and `scene_rules` / validation `SCENE_FIRE_RULE` report violations per module. Presets `generic_ifc_residential` and `generic_large_roof_access` are generic illustrations built from common public fire-code concepts, not any jurisdiction's requirements; confirm the locally adopted code.
+
+## Cables
+
+`cables` holds 3D routes: `add_cable_route {route: {name, kind: dc_home_run|dc_main|ac|tray, path | auto {from, to, rise_m}, string?, unit?, phases, slack_m, circuits, width_m}}` (also `update_cable_route`, `remove_cable_route`). Length = 3D polyline + slack. A home run linked to a string sets that string's home-run length (both conductors). `cable_plan` mode `import_routes` / `sync_routes` brings string runs and AC routes into the cable plan (source_route = id), which drives cable losses and the bill of materials; trays appear in the BOM in metres.
+
 ## Shading handoff
 
 For an array with a bound field, the simulation traces the field every hour (`crates/scene/src/shade.rs`):
@@ -62,6 +74,10 @@ For an array with a bound field, the simulation traces the field every hour (`cr
 | 19,200 modules on terrain (release, 4 cores) | place + route 0.01 s; view 0.01 s; annual shading 14 s (1,428 directions, 2.2 × 10⁸ rays) |
 
 Not yet modelled: string-level mismatch between modules in series (each module is evaluated with its own bypass diodes), reflections from scene surfaces, snow.
+
+## Shading visualisation
+
+`scene_shade_frames {month, day, step_minutes}`: per time step (local mean solar time) the sun, shadow polygons on every roof face and the shaded fraction of each module. `scene_shade_frequency`: hours per month each module is shaded. `scene_heatmap {output}`: annual beam loss by module as SVG or PNG. `scene_image` / `scene_view` accept `sun: {month, day, hour}` to colour modules by their shaded fraction at that moment; the shells' 3D page has a slider for it.
 
 ## Viewport
 
@@ -94,7 +110,7 @@ npx gltf-validator out/sample.glb
 
 * CLI: `solarcraft scene show|edit|bind|view|shading|export|import` (`examples/scene-3d/walkthrough.sh` runs the whole workflow).
 * MCP: `scene_get`, `scene_edit` (preview), `scene_bind`, `scene_shading`, `scene_render`, `scene_export`, `scene_import` (preview, relink), inside the workspace jail.
-* API (shells): `scene_get`, `scene_edit`, `scene_bind`, `scene_view`, `scene_image`, `scene_pick`, `scene_svg`, `scene_shading`, `scene_export`, `scene_import`.
+* API (shells): `scene_get`, `scene_edit`, `scene_bind`, `scene_view`, `scene_image`, `scene_pick`, `scene_svg`, `scene_shading`, `scene_export`, `scene_import`, `scene_library`, `scene_rules`, `scene_shade_frames`, `scene_shade_frequency`, `scene_heatmap`, `scene_cables`.
 
 ## IngeTrazo code used
 

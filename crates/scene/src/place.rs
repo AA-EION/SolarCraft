@@ -15,6 +15,12 @@ pub enum Mount {
     /// Ground racks in rows. Tables hold `modules_up` modules up the slope
     /// (portrait) by `modules_across` along the row. `terrain`: object whose
     /// heights the racks follow.
+    /// Elevated racks on a flat roof face (south rows or east-west tents).
+    RoofRack {
+        face: String,
+        #[serde(flatten)]
+        rack: crate::rack::Rack,
+    },
     Ground {
         origin: P2,
         azimuth_deg: f64,
@@ -38,7 +44,7 @@ fn table_gap() -> f64 { 0.5 }
 fn clearance() -> f64 { 0.8 }
 
 impl Mount {
-    pub fn face(&self) -> Option<&str> { match self { Mount::Roof { face, .. } => Some(face), _ => None } }
+    pub fn face(&self) -> Option<&str> { match self { Mount::Roof { face, .. } | Mount::RoofRack { face, .. } => Some(face), _ => None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,8 +66,11 @@ pub struct FieldLayout {
     pub gap_y: f64,
     pub setback: f64,
     pub obstacle_clearance: f64,
+    /// Fire-path / keep-out rules applied during placement (LAY-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<crate::rules::RuleSet>,
 }
-impl Default for FieldLayout { fn default() -> Self { FieldLayout { orientation: Orientation::Best, gap_x: 0.02, gap_y: 0.02, setback: 0.4, obstacle_clearance: 0.3 } } }
+impl Default for FieldLayout { fn default() -> Self { FieldLayout { orientation: Orientation::Best, gap_x: 0.02, gap_y: 0.02, setback: 0.4, obstacle_clearance: 0.3, rules: None } } }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacedModule {
@@ -165,6 +174,13 @@ impl Frame {
 /// face, as keep-out polygons in the face frame.
 fn keepouts(scene: &Scene, roof: &Face, fr: &Frame) -> Vec<Vec<P2>> {
     let Some(z) = mesh::plane_z(&roof.outer) else { return vec![] };
+    // Project vertically onto the roof plane, then into the face frame.
+    keepout_points(scene, roof).into_iter().map(|pts| hull(pts.iter().map(|p| fr.to2([p[0], p[1], z([p[0], p[1]])])).collect())).collect()
+}
+
+/// Vertices of every object that stands on the roof face (chimneys, vents, trees, other buildings' parts).
+pub(crate) fn keepout_points(scene: &Scene, roof: &Face) -> Vec<Vec<V3>> {
+    let Some(z) = mesh::plane_z(&roof.outer) else { return vec![] };
     let plan: Vec<P2> = roof.outer.iter().map(|p| [p[0], p[1]]).collect();
     let mut out = vec![];
     for o in &scene.objects {
@@ -172,10 +188,7 @@ fn keepouts(scene: &Scene, roof: &Face, fr: &Frame) -> Vec<Vec<P2>> {
         let pts: Vec<V3> = mesh::faces(o).iter().flat_map(|f| f.outer.clone()).collect();
         let on = pts.iter().any(|p| point_in_ring([p[0], p[1]], &plan) && p[2] > z([p[0], p[1]]) + 1e-3)
             && pts.iter().any(|p| point_in_ring([p[0], p[1]], &plan) || p[2] <= z([p[0], p[1]]) + 0.5);
-        if !on { continue; }
-        // Project vertically onto the roof plane, then into the face frame.
-        let proj: Vec<P2> = pts.iter().map(|p| fr.to2([p[0], p[1], z([p[0], p[1]])])).collect();
-        out.push(hull(proj));
+        if on { out.push(pts); }
     }
     out
 }
@@ -232,7 +245,14 @@ pub fn place(scene: &Scene, f: &ModuleField) -> Result<Vec<PlacedModule>, String
             obstacles.extend(keepouts(scene, &roof, &fr));
             let rf = RoofFace { outline: roof.outer.iter().map(|p| fr.to2(*p)).collect(), obstacle_heights: vec![1.0; obstacles.len()], obstacles };
             let lp = LayoutParams { module_length: l, module_width: w, orientation: f.layout.orientation, gap_x: f.layout.gap_x, gap_y: f.layout.gap_y, setback: f.layout.setback, obstacle_clearance: f.layout.obstacle_clearance, search_step: 0.05 };
-            let lay = fill(&rf, &lp);
+            let lay = match &f.layout.rules {
+                None => fill(&rf, &lp),
+                Some(rules) => {
+                    let rules = rules.resolve()?;
+                    let fits = crate::rules::fits(scene, &roof, &fr, &rf, &lp, &rules);
+                    solarcraft_geometry::layout::fill_with(&rf, &lp, &|r| fits.ok(r))
+                }
+            };
             let portrait = lay.orientation == Orientation::Portrait;
             let pitch_y = if portrait { l } else { w } + f.layout.gap_y;
             let y0 = lay.modules.iter().map(|r| r.y0).fold(f64::INFINITY, f64::min);
@@ -241,6 +261,13 @@ pub fn place(scene: &Scene, f: &ModuleField) -> Result<Vec<PlacedModule>, String
                 let c = [fr.to3([r.x0, r.y0], *standoff), fr.to3([r.x1, r.y0], *standoff), fr.to3([r.x1, r.y1], *standoff), fr.to3([r.x0, r.y1], *standoff)];
                 mods.push((row, 0, c, fr.n, portrait));
             }
+        }
+        Mount::RoofRack { face, rack } => {
+            let roof = roof_face(scene, face)?;
+            if !matches!(roof.role, Role::Roof) { return Err(format!("{face} is not a roof face")); }
+            let rule = f.layout.rules.as_ref().map(|r| r.resolve()).transpose()?
+                .map(|r| (r.edge_m.unwrap_or(0.0).max(r.eave_m.unwrap_or(0.0)), r.obstacle_m.unwrap_or(f.layout.obstacle_clearance)));
+            mods = crate::rack::place(scene, f, &roof, rack, &keepout_points(scene, &roof), rule)?;
         }
         Mount::Ground { origin, azimuth_deg, tilt_deg, rows, tables_per_row, modules_across, modules_up, row_pitch, table_gap, clearance, terrain } => {
             if *rows == 0 || *tables_per_row == 0 || *modules_across == 0 || *modules_up == 0 { return Err("rows, tables and modules per table must be at least 1".into()); }
@@ -307,11 +334,16 @@ pub fn route_strings(f: &mut ModuleField, mps: u32) {
 pub fn validate_field(s: &Scene, f: &ModuleField) -> Vec<Issue> {
     let mut out = vec![];
     let mk = |sev: &str, code: &str, m: String| Issue { severity: sev.into(), code: code.into(), subject: f.id.clone(), message: m };
-    if let Mount::Roof { face, .. } = &f.mount {
+    if let Some(face) = f.mount.face() {
         if let Err(e) = roof_face(s, face) { out.push(mk("error", "SCENE_FIELD_FACE", format!("{}: {e}", f.id))); }
     }
     if let Mount::Ground { terrain: Some(t), .. } = &f.mount {
         if !matches!(s.object(t).map(|o| &o.kind), Some(Kind::Terrain { .. })) { out.push(mk("error", "SCENE_FIELD_TERRAIN", format!("{}: terrain {t} not found", f.id))); }
+    }
+    match crate::rules::check(s, f) {
+        Some(Ok(c)) if !c.compliant => out.push(mk("warning", "SCENE_FIRE_RULE", format!("{}: {} module(s) break rule set {} ({} violations)", f.id, c.violations.iter().map(|v| &v.module).collect::<std::collections::HashSet<_>>().len(), c.rule_set, c.violations.len()))),
+        Some(Err(e)) => out.push(mk("error", "SCENE_FIRE_RULE", format!("{}: {e}", f.id))),
+        _ => {}
     }
     if f.modules.is_empty() { out.push(mk("warning", "SCENE_FIELD_EMPTY", format!("{}: no modules placed", f.id))); }
     // Modules may not sit inside solids (a chimney moved after placement, an imported wall).

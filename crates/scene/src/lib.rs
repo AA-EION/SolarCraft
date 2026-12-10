@@ -19,11 +19,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod cables;
 pub mod io;
+pub mod library;
 pub mod mesh;
 pub mod place;
 pub mod shade;
+pub mod rack;
 pub mod rear;
+pub mod shadeviz;
+pub mod roofs;
+pub mod rules;
 pub mod view;
 
 pub type P2 = [f64; 2];
@@ -84,6 +90,16 @@ pub enum Roof {
     Hip { pitch_deg: f64 },
     /// Rectangular footprint; the two end slopes run to the specified ridge inset.
     HipWithSetback { pitch_deg: f64, ridge_setback_m: f64 },
+    /// Rectangular footprint; vaulted roof along the first edge, arc of sagitta `rise_m` in `segments` planar strips.
+    Barrel { rise_m: f64, segments: u32 },
+    /// Rectangular footprint; steep lower slope over `lower_run_m` of plan run, shallower hip above.
+    Mansard { lower_pitch_deg: f64, upper_pitch_deg: f64, lower_run_m: f64 },
+    /// Rectangular footprint; ridge along the first edge, two slopes per side.
+    Gambrel { lower_pitch_deg: f64, upper_pitch_deg: f64, lower_run_m: f64 },
+    /// Rectangular footprint; hip with different front/back slopes (ridge off-centre) and end slope.
+    HipUneven { front_pitch_deg: f64, back_pitch_deg: f64, end_pitch_deg: f64 },
+    /// L- or T-shaped footprint: main gable wing plus a narrower cross wing joined by valleys.
+    Cross { pitch_deg: f64, cross_pitch_deg: f64 },
 }
 
 /// Shed-roof dormer whose underside follows a steeper roof plane.
@@ -243,6 +259,9 @@ pub struct Scene {
     pub objects: Vec<Object>,
     #[serde(default)]
     pub fields: Vec<place::ModuleField>,
+    /// 3D cable routes and trays (LAY-019).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cables: Vec<cables::CableRoute>,
     /// Counter behind new identifiers; never reused, so deleted IDs stay dead.
     #[serde(default)]
     pub next_id: u64,
@@ -250,7 +269,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(georef: Georef) -> Self {
-        Scene { version: SCENE_VERSION, georef, layers: vec![Layer { name: "default".into(), visible: true, locked: false }], objects: vec![], fields: vec![], next_id: 1 }
+        Scene { version: SCENE_VERSION, georef, layers: vec![Layer { name: "default".into(), visible: true, locked: false }], objects: vec![], fields: vec![], cables: vec![], next_id: 1 }
     }
     pub fn object(&self, id: &str) -> Option<&Object> { self.objects.iter().find(|o| o.id == id) }
     pub fn field(&self, id: &str) -> Option<&place::ModuleField> { self.fields.iter().find(|f| f.id == id) }
@@ -283,6 +302,8 @@ pub enum Edit {
     /// `id` may be given (imports keep identities); otherwise one is minted.
     AddObject { #[serde(default)] id: Option<String>, name: String, #[serde(default)] layer: Option<String>, kind: Kind, #[serde(default)] properties: BTreeMap<String, String>, #[serde(default)] source: Option<Source> },
     UpdateObject { id: String, #[serde(default)] name: Option<String>, #[serde(default)] layer: Option<String>, #[serde(default)] kind: Option<Kind>, #[serde(default)] hidden: Option<bool>, #[serde(default)] properties: Option<BTreeMap<String, String>> },
+    /// Insert an object from the built-in library (`scene_library`) by name with parameters.
+    AddFromLibrary { item: String, #[serde(default)] params: BTreeMap<String, f64>, at: P2, #[serde(default)] base_z: Option<f64>, #[serde(default)] on_face: Option<String>, #[serde(default)] rotation_deg: f64, #[serde(default)] name: Option<String>, #[serde(default)] layer: Option<String> },
     RelinkObject { id: String, kind: Kind, source: Source },
     Move { id: String, dx: f64, dy: f64, #[serde(default)] dz: f64 },
     RemoveObject { id: String },
@@ -301,6 +322,11 @@ pub enum Edit {
     /// Serpentine string routing with `modules_per_string` modules per string.
     RouteStrings { field: String, modules_per_string: u32, #[serde(default)] inverter_at: Option<V3> },
     BindStringRoutes { array: String, bindings: Vec<place::RouteAssignment> },
+    /// Add a cable route or tray (`id` is minted as `cab-N` when empty).
+    AddCableRoute { route: cables::CableRoute },
+    /// Replace a cable route (same id).
+    UpdateCableRoute { route: cables::CableRoute },
+    RemoveCableRoute { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -367,6 +393,15 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
                 if s.layer_locked(&layer) { return Err(err("LAYER_LOCKED", format!("layer {layer} is locked"), i)); }
                 touched.push(id.clone());
                 s.objects.push(Object { id, name: name.clone(), layer, kind: kind.clone(), hidden: false, properties: properties.clone(), source: source.clone() });
+            }
+            Edit::AddFromLibrary { item, params, at, base_z, on_face, rotation_deg, name, layer } => {
+                let (kind, properties) = library::instantiate(&s, item, params, *at, *base_z, on_face.as_deref(), *rotation_deg).map_err(|m| err("LIBRARY", m, i))?;
+                let layer = layer.clone().unwrap_or_else(|| "default".into());
+                if !s.layers.iter().any(|l| l.name == layer) { s.layers.push(Layer { name: layer.clone(), visible: true, locked: false }); }
+                if s.layer_locked(&layer) { return Err(err("LAYER_LOCKED", format!("layer {layer} is locked"), i)); }
+                let id = s.mint(prefix(&kind));
+                touched.push(id.clone());
+                s.objects.push(Object { id, name: name.clone().unwrap_or_else(|| item.replace('_', " ")), layer, kind, hidden: false, properties, source: None });
             }
             Edit::UpdateObject { id, name, layer, kind, hidden, properties } => {
                 if locked(&s, id) { return Err(err("LAYER_LOCKED", format!("{id} is on a locked layer"), i)); }
@@ -497,6 +532,27 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
                 place::route_strings(f, *modules_per_string);
                 touched.push(field.clone());
             }
+            Edit::AddCableRoute { route } | Edit::UpdateCableRoute { route } => {
+                let mut r = route.clone();
+                if r.path.is_empty() { if let Some(a) = r.auto { r.path = a.path(); } }
+                if r.path.len() < 2 || r.path.iter().flatten().any(|v| !v.is_finite()) { return Err(err("CABLE", "a cable route needs a path of at least two points (or `auto`)".into(), i)); }
+                if matches!(e, Edit::AddCableRoute { .. }) {
+                    if r.id.is_empty() { r.id = s.mint("cab"); }
+                    if r.id.contains('/') || s.cable(&r.id).is_some() || s.object(&r.id).is_some() || s.field(&r.id).is_some() { return Err(err("DUPLICATE_ID", format!("{} already exists", r.id), i)); }
+                    touched.push(r.id.clone());
+                    s.cables.push(r);
+                } else {
+                    let slot = s.cables.iter_mut().find(|c| c.id == r.id).ok_or_else(|| err("NOT_FOUND", format!("no cable route {}", r.id), i))?;
+                    touched.push(r.id.clone());
+                    *slot = r;
+                }
+            }
+            Edit::RemoveCableRoute { id } => {
+                let n = s.cables.len();
+                s.cables.retain(|c| &c.id != id);
+                if s.cables.len() == n { return Err(err("NOT_FOUND", format!("no cable route {id}"), i)); }
+                touched.push(id.clone());
+            }
             Edit::BindStringRoutes { array, bindings } => {
                 let mut proposed = std::collections::HashMap::new();
                 let mut slots = std::collections::HashSet::new();
@@ -553,6 +609,7 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
             translate_roof_fields(&mut s, &std::collections::HashSet::from([id.as_str()]), [0.0, 0.0, dz], &mut touched);
         }
     }
+    if !s.cables.is_empty() { s.sync_cable_links(); }
     Ok((s, touched))
 }
 
@@ -567,7 +624,7 @@ pub struct Issue {
 /// Every validation code the scene emits (stable API).
 pub const CODES: &[&str] = &["SCENE_DUPLICATE_ID", "SCENE_LAYER", "SCENE_FOOTPRINT", "SCENE_HEIGHT", "SCENE_PITCH", "SCENE_ROOF_SHAPE", "SCENE_OPENING_OUTSIDE", "SCENE_OPENING_SPLIT",
     "SCENE_SIZE", "SCENE_TRANSPARENCY", "SCENE_TERRAIN_SIZE", "SCENE_NOT_FINITE", "SCENE_OPEN_MESH", "SCENE_OPEN_SOLID", "SCENE_WINDING", "SCENE_VOLUME",
-    "SCENE_FIELD_FACE", "SCENE_FIELD_TERRAIN", "SCENE_FIELD_EMPTY", "SCENE_MODULE_COLLISION", "SCENE_STRING_INCOMPLETE"];
+    "SCENE_FIELD_FACE", "SCENE_FIELD_TERRAIN", "SCENE_FIELD_EMPTY", "SCENE_MODULE_COLLISION", "SCENE_STRING_INCOMPLETE", "SCENE_FIRE_RULE", "SCENE_LIBRARY", "SCENE_CABLE"];
 
 /// The static form of a code from [`CODES`] (for callers that keep `&'static str` codes).
 pub fn static_code(code: &str) -> &'static str { CODES.iter().copied().find(|c| *c == code).unwrap_or("SCENE") }
@@ -612,13 +669,14 @@ pub fn validate(s: &Scene) -> Vec<Issue> {
                 if footprint.len() < 3 || ring_area(footprint).abs() < 0.5 { out.push(issue("error", "SCENE_FOOTPRINT", id, format!("{id}: the footprint needs at least 3 corners and 0.5 m² of area"))); continue; }
                 if !simple_polygon(footprint) { out.push(issue("error", "SCENE_FOOTPRINT", id, format!("{id}: the footprint crosses itself"))); continue; }
                 if *eave_height <= 0.0 { out.push(issue("error", "SCENE_HEIGHT", id, format!("{id}: eave height must be positive"))); continue; }
-                let pitch = match roof { Roof::Flat => 0.0, Roof::Shed { pitch_deg, .. } | Roof::Gable { pitch_deg }
-                    | Roof::Hip { pitch_deg } | Roof::HipWithSetback { pitch_deg, .. } => *pitch_deg };
-                if !(0.0..=75.0).contains(&pitch) { out.push(issue("error", "SCENE_PITCH", id, format!("{id}: roof pitch {pitch}° is outside 0–75°"))); continue; }
-                if matches!(roof, Roof::Gable { .. } | Roof::Hip { .. } | Roof::HipWithSetback { .. }) && !is_rectangle(footprint) {
+                let bad_pitch = roofs::pitches(roof).into_iter().find(|p| !(0.0..=75.0).contains(p));
+                if let Some(pitch) = bad_pitch { out.push(issue("error", "SCENE_PITCH", id, format!("{id}: roof pitch {pitch}° is outside 0–75°"))); continue; }
+                if matches!(roof, Roof::Gable { .. } | Roof::Hip { .. } | Roof::HipWithSetback { .. }) && !is_rectangle(footprint)
+                    || roofs::needs_rectangle(roof) && !is_rectangle(footprint) {
                     out.push(issue("error", "SCENE_ROOF_SHAPE", id, format!("{id}: gable and hip roofs need a rectangular footprint; use a shed or flat roof, or import the roof as a mesh")));
                     continue;
                 }
+                if let Err(why) = roofs::validate(footprint, roof) { out.push(issue("error", "SCENE_ROOF_SHAPE", id, format!("{id}: {why}"))); continue; }
                 if let Roof::HipWithSetback { ridge_setback_m, .. } = roof {
                     let side = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]);
                     let half_run = 0.5 * side(footprint[0], footprint[1]).max(side(footprint[1], footprint[2]));
@@ -675,8 +733,22 @@ pub fn validate(s: &Scene) -> Vec<Issue> {
         }
     }
     for f in &s.fields { out.extend(place::validate_field(s, f)); }
+    out.extend(cables::validate(s));
     out
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod roof_tests;
+#[cfg(test)]
+mod rack_tests;
+#[cfg(test)]
+mod rules_tests;
+#[cfg(test)]
+mod library_tests;
+#[cfg(test)]
+mod shadeviz_tests;
+#[cfg(test)]
+mod cables_tests;

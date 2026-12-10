@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{charts, tr, ContentSection, ReportInput, View};
+use crate::{charts, tr, units, ContentSection, ReportInput, View};
 use solarcraft_engine::calendar::local_time;
 use solarcraft_model::{derive::electrical, plant::Coupling};
 
@@ -20,6 +20,7 @@ struct Month {
 
 pub(crate) fn results(view: &mut View, input: &ReportInput) {
     let p = input.project;
+    let us = units::of(p);
     let r = input.result;
     let l = input.lang;
     let n = |v, digits| l.num(v, digits);
@@ -88,15 +89,15 @@ pub(crate) fn results(view: &mut View, input: &ReportInput) {
             let potential = r_month.poa_kwh_m2 * r.annual.dc_kwp;
             Some([names[index].into(), if potential > 0.0 { n(100.0 * r_month.ac_kwh / potential, 1) } else { "–".into() },
                 n(r_month.ac_kwh / r.annual.dc_kwp, 1),
-                if m.temp_hours > 0 { format!("{} °C", n(m.temp_sum / f64::from(m.temp_hours), 1)) } else { "–".into() }])
+                if m.temp_hours > 0 { format!("{} {}", n(units::temperature(us, m.temp_sum / f64::from(m.temp_hours)), 1), units::temperature_unit(us)) } else { "–".into() }])
         }));
     if all_details {
         let pr = r.monthly.iter().filter(|m| m.poa_kwh_m2 > 0.0)
             .map(|m| (m.month, 100.0 * m.ac_kwh / (m.poa_kwh_m2 * r.annual.dc_kwp))).collect();
         let temp = months.iter().enumerate().filter(|(_, m)| m.temp_hours > 0)
-            .map(|(i, m)| (i as u32 + 1, m.temp_sum / f64::from(m.temp_hours))).collect();
+            .map(|(i, m)| (i as u32 + 1, units::temperature(us, m.temp_sum / f64::from(m.temp_hours)))).collect();
         perf.figure(charts::time_lines(&[(String::new(), pr)], &ticks, "%", l), tr(l, "Performance ratio", "Índice de rendimiento", "Performance Ratio", "Índice de desempenho"), view);
-        perf.figure(charts::time_lines(&[(String::new(), temp)], &ticks, "°C", l), tr(l, "Mean module temperature in illuminated hours", "Temperatura media del módulo con irradiación", "Mittlere Modultemperatur bei Einstrahlung", "Temperatura média do módulo com irradiância"), view);
+        perf.figure(charts::time_lines(&[(String::new(), temp)], &ticks, units::temperature_unit(us), l), tr(l, "Mean module temperature in illuminated hours", "Temperatura media del módulo con irradiación", "Mittlere Modultemperatur bei Einstrahlung", "Temperatura média do módulo com irradiância"), view);
     }
     view.contents.push(perf);
     daily_and_carpet(view, input);

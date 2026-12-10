@@ -25,6 +25,7 @@ fn add_bill(total: &mut Bill, meter: &Bill) {
     total.demand += meter.demand;
     total.fixed += meter.fixed;
     total.minimum_charge += meter.minimum_charge;
+    total.capacity += meter.capacity;
     total.export_credit += meter.export_credit;
     total.total += meter.total;
     total.import_kwh += meter.import_kwh;
@@ -86,7 +87,7 @@ pub(crate) fn bills(
                 fixed_per_month: rate.fixed_per_month,
                 demand_charge_per_kw_month: rate.demand_charge_per_kw_month,
                 demand_minimum: rate.demand_minimum.clone(),
-                export: ExportCompensation::None, ..Default::default()
+                export: ExportCompensation::None, holidays: tariff.holidays.clone(), ..Default::default()
             };
             let with = if let Some(net) = &rate.net_metering {
                 contract.export = ExportCompensation::NetMetering { surplus_price: net.surplus_price };
