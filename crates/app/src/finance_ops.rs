@@ -18,15 +18,40 @@ fn inputs(path: &Path) -> Result<(CashFlowInputs, String)> {
 }
 
 /// One-at-a-time sensitivity. Parameters: `variables?` (investment, electricity_price, feed_in_price,
-/// yield, interest_rate, escalation, om, discount_rate; default all) and `steps?` (percent, or
-/// percentage points for rates; default -20, -10, 10, 20).
-pub fn sensitivity(path: &Path, params: &Value) -> Result<Value> {
+/// yield, interest_rate, escalation, om, discount_rate; default all), `steps?` (percent, or
+/// percentage points for rates; default -20, -10, 10, 20) and `resimulate?` (default false: the
+/// yield curve then re-runs the simulation with the irradiance scaled by each step instead of
+/// scaling the stored bills; results are not stored).
+pub fn sensitivity(path: &Path, params: &Value, progress: &mut dyn FnMut(f64) -> bool) -> Result<Value> {
     let mut spec = SensitivitySpec::default();
     if let Some(v) = params.get("variables").filter(|v| !v.is_null()) { spec.variables = serde_json::from_value(v.clone()).map_err(|x| bad(format!("variables: {x}")))?; }
     if let Some(v) = params.get("steps").filter(|v| !v.is_null()) { spec.steps = serde_json::from_value(v.clone()).map_err(|x| bad(format!("steps: {x}")))?; }
     if spec.steps.len() > 40 || spec.steps.iter().any(|s| !s.is_finite() || *s <= -100.0) { return Err(bad("steps must be at most 40 finite values above -100")); }
+    let resimulate = params.get("resimulate").and_then(Value::as_bool).unwrap_or(false);
     let (i, currency) = inputs(path)?;
-    serde_json::to_value(finance::sensitivity(&i, &currency, &spec)).map_err(|x| e("RESULT_ENCODE", x))
+    let mut result = finance::sensitivity(&i, &currency, &spec);
+    if resimulate && spec.variables.contains(&finance::Variable::Yield) {
+        let (s, p) = open(path)?;
+        let (weather, hash) = crate::load_weather(&s, &p)?;
+        let series = crate::plant_ops::load_series(&s, &solarcraft_model::workflow::Workflow::active(&p))?;
+        let prices = crate::plant_ops::load_prices(&s, &p)?;
+        let mut steps: Vec<f64> = spec.steps.iter().copied().filter(|s| *s != 0.0).collect();
+        steps.sort_by(f64::total_cmp);
+        steps.dedup();
+        let mut runs = vec![];
+        for (k, &step) in steps.iter().enumerate() {
+            let mut scaled = weather.clone();
+            let factor = 1.0 + step / 100.0;
+            for h in &mut scaled.hours { h.ghi *= factor; h.dni *= factor; h.dhi *= factor; }
+            let total = steps.len() as f64;
+            let r = solarcraft_engine::simulate_with_prices(&p, &scaled, &hash, series.base.as_deref(), &series.islands, &series.consumers, prices.clone(),
+                |f| progress((k as f64 + f) / total)).map_err(|x| if x.0 == "cancelled" { e("CANCELLED", x) } else { e("SIMULATION", x) })?;
+            let f = r.finance.as_ref().ok_or_else(|| e("NO_FINANCE", "The re-simulated run has no grid-tariff cash flow."))?;
+            runs.push((step, finance::SensitivityPoint::of(step, f)));
+        }
+        result.set_resimulated_yield(&runs);
+    }
+    serde_json::to_value(result).map_err(|x| e("RESULT_ENCODE", x))
 }
 
 /// Largest loan meeting a minimum DSCR. Parameters: `target_dscr`, `rate_pct`, `years`, and optional

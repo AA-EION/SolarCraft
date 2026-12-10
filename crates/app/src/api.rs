@@ -36,9 +36,10 @@ fn v<T: serde::Serialize>(x: &T) -> Value { serde_json::to_value(x).unwrap_or(Va
 pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
     "scene_library", "scene_rules", "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables",
+    "scene_import_dem", "terrain_horizon", "parse_coordinates", "scene_trace_plan", "scene_select", "scene_dxf_sheet",
     "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
-    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
+    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "weather_correct", "weather_correction_get", "weather_correction_revert", "weather_compare", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
     "cash_flow", "sensitivity", "size_debt", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
     "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
     "map_providers", "map_provider_set", "map_provider_remove", "map_tile_fetch", "map_tile",
@@ -50,7 +51,7 @@ pub const METHODS: &[&str] = &[
     "autosave_session_open", "autosave_session_close", "autosave_tick", "recovery_list", "recovery_restore", "recovery_discard",
     "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search",
     "diagnostics", "diagnostics_errors", "diagnostics_clear_errors", "app_data_status", "app_data_migrate",
-    "catalog_notifications", "consumption_list", "consumption_get", "consumption_import", "consumption_export", "consumption_delete", "consumption_apply",
+    "catalog_notifications", "consumption_list", "consumption_get", "consumption_import", "consumption_export", "consumption_delete", "consumption_apply", "consumption_monthly",
 ];
 
 /// Project sections that `set_section` replaces as a whole (validated on save).
@@ -210,7 +211,7 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "report_picture_update" => app::pictures::update(&path(params, "file")?, params),
         "report_picture_remove" => app::pictures::remove(&path(params, "file")?, params),
         "report_picture_list" => app::pictures::list(&path(params, "file")?, params),
-        "sensitivity" => app::finance_ops::sensitivity(&path(params, "file")?, params),
+        "sensitivity" => app::finance_ops::sensitivity(&path(params, "file")?, params, progress),
         "size_debt" => app::finance_ops::size_debt(&path(params, "file")?, params),
         "cash_flow" => match app::latest_results(&path(params, "file")?)? { Some(r) => Ok(v(&r.finance)), None => Err(AppError { code: "NO_RESULTS", message: "No results yet; run the simulation first.".into() }) },
         "workflow_get" => Ok(app::planning::workflow(&app::get_project(&path(params, "file")?)?)),
@@ -256,11 +257,20 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         }
         "add_equipment" => app::plant_ops::add_equipment(&path(params, "file")?, &s(params, "kind")?, arg(params, "record")?),
         "add_generic_storage_equipment" => Ok(json!({"ids": app::plant_ops::add_generic_storage_equipment(&path(params, "file")?)?})),
+        "weather_correct" => app::weather_corrections::correct(&path(params, "file")?, params),
+        "weather_correction_get" => app::weather_corrections::get(&path(params, "file")?),
+        "weather_correction_revert" => app::weather_corrections::revert(&path(params, "file")?),
+        "weather_compare" => app::weather_corrections::compare(&path(params, "file")?, params),
         "import_load" => {
             let file = path(params, "file")?;
             let source = path(params, "source")?;
             let unit = params.get("unit").and_then(Value::as_str).unwrap_or("kwh");
             let island = params.get("island").and_then(Value::as_str);
+            if let Some(leap) = params.get("leap_day").and_then(Value::as_str) {
+                let consumer = params.get("consumer").and_then(Value::as_str);
+                if island.is_some() && consumer.is_some() { return Err(bad("Specify either an island or a consumer.")); }
+                return app::plant_ops::import_load_with_leap(&file, &source, unit, island, consumer, leap);
+            }
             if let Some(consumer) = params.get("consumer").and_then(Value::as_str) {
                 if island.is_some() { return Err(bad("Specify either an island or a consumer.")); }
                 app::plant_ops::import_consumer_load(&file, &source, unit, consumer)
@@ -362,6 +372,12 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "scene_shade_frequency" => app::scene_extras::shade_frequency(&path(params, "file")?, params),
         "scene_heatmap" => app::scene_extras::heatmap(&path(params, "file")?, &path(params, "output")?),
         "scene_cables" => app::scene_extras::cables(&path(params, "file")?),
+        "scene_import_dem" => app::site_ops::import_dem(&path(params, "file")?, &path(params, "source")?, params),
+        "terrain_horizon" => app::site_ops::terrain_horizon(&path(params, "file")?, params),
+        "parse_coordinates" => app::site_ops::parse_coordinates(params),
+        "scene_trace_plan" => app::site_ops::trace_plan(&path(params, "file")?, params),
+        "scene_select" => app::site_ops::select_modules(&path(params, "file")?, params),
+        "scene_dxf_sheet" => app::site_ops::dxf_sheet(&path(params, "file")?, &path(params, "output")?, params.get("options").unwrap_or(&Value::Null)),
         "scene_get" => app::scene_ops::get(&path(params, "file")?),
         "scene_edit" => app::scene_ops::edit(&path(params, "file")?, arg(params, "edits")?, params.get("preview").and_then(Value::as_bool).unwrap_or(false)),
         "scene_place_roof" => app::scene_ops::place_roof(&path(params, "file")?, &s(params, "face")?),
@@ -441,6 +457,11 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "consumption_import" => app::consumption::import(&consumption_path(params), &path(params, "source")?, &app::consumption::Meta::from_params(params)?, params.get("utc_offset_h").and_then(Value::as_f64).unwrap_or(0.0)),
         "consumption_export" => app::consumption::export(&consumption_path(params), &s(params, "id")?, &path(params, "output")?),
         "consumption_delete" => app::consumption::delete(&consumption_path(params), &s(params, "id")?),
+        "consumption_monthly" => {
+            let totals: Vec<f64> = params.get("monthly_kwh").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .ok_or_else(|| app::AppError { code: "INVALID_ARGUMENT", message: "monthly_kwh must be a list of 12 numbers".into() })?;
+            app::consumption::monthly(&consumption_path(params), &s(params, "shape")?, &totals, &app::consumption::Meta::from_params(params)?)
+        }
         "consumption_apply" => app::consumption::apply(&consumption_path(params), &path(params, "file")?, &s(params, "id")?, params.get("annual_kwh").and_then(Value::as_f64), params.get("island").and_then(Value::as_str), params.get("consumer").and_then(Value::as_str)),
         _ => Err(AppError { code: "UNKNOWN_METHOD", message: format!("unknown method '{method}'") }),
     }

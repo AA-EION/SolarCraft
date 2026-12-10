@@ -125,7 +125,7 @@ fn candidate_project(base: &Project, pv_kwp: f64, battery_kwh: f64, generator_kv
 fn default_plan() -> IslandPlan {
     IslandPlan { minimum_generator_pct: 0.0, minimum_run_hours: 0, charge_battery: false, start_soc_pct: 0.0, stop_soc_pct: 0.0, fuel_price: 0.0,
         fuel_escalation_pct: 0.0, generator_investment: 0.0, generator_replacement_year: 0, generator_replacement_cost: 0.0,
-        estimate_replacements: false, reference_fuel_per_kwh: None }
+        estimate_replacements: false, reference_fuel_per_kwh: None, extras: None }
 }
 
 /// Sweep the candidates. `progress(fraction) -> continue?`.

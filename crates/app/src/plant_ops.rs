@@ -132,10 +132,21 @@ pub fn import_consumer_load(path: &Path, file: &Path, unit: &str, consumer: &str
     import_profile(path, file, unit, None, Some(consumer))
 }
 
+/// As the other importers, for a 366-day leap-year file: `leap_day` is `drop` (default) or `fold`.
+/// The result reports the handling and the energy of 29 February (`leap_day` object).
+pub fn import_load_with_leap(path: &Path, file: &Path, unit: &str, island: Option<&str>, consumer: Option<&str>, leap_day: &str) -> Result<Value> {
+    let leap = crate::load_import::LeapDay::parse(leap_day)?;
+    import_profile_with(path, file, unit, island, consumer, leap)
+}
+
 fn import_profile(path: &Path, file: &Path, unit: &str, island: Option<&str>, consumer: Option<&str>) -> Result<Value> {
+    import_profile_with(path, file, unit, island, consumer, Default::default())
+}
+
+fn import_profile_with(path: &Path, file: &Path, unit: &str, island: Option<&str>, consumer: Option<&str>, leap: crate::load_import::LeapDay) -> Result<Value> {
     let text = std::fs::read_to_string(file).map_err(|x| e("FILE_READ", format!("{}: {x}", file.display())))?;
     let (s, p) = open(path)?;
-    let series = crate::load_import::parse(&text, unit, p.site.utc_offset())?;
+    let series = crate::load_import::parse_leap(&text, unit, p.site.utc_offset(), leap)?;
     drop((s, p));
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     apply_series(path, series, &name, island, consumer)
@@ -169,7 +180,10 @@ pub(crate) fn apply_series(path: &Path, series: crate::load_import::Series, name
         island.map_or_else(|| format!("load series {name}"), |c| format!("island '{c}' load series {name}"))
     };
     save(&mut s, &p, &operation)?;
-    Ok(serde_json::json!({"name": name, "values": series.values.len(), "step_minutes": series.step_minutes, "annual_kwh": total, "local_year": series.local_year}))
+    let mut out = serde_json::json!({"name": name, "values": series.values.len(), "step_minutes": series.step_minutes, "annual_kwh": total, "local_year": series.local_year,
+        "stored_step_minutes": series.step_minutes, "hourly_values": 8760});
+    if let Some(leap) = &series.leap { out["leap_day"] = leap.to_json(); }
+    Ok(out)
 }
 
 /// Import an hourly (or finer) price series: one value per line, or `timestamp,value` rows

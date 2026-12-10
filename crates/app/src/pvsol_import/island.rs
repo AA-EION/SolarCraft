@@ -91,7 +91,7 @@ pub(super) fn apply(project: &mut Project, bytes: &[u8], db: &Value, sha: &str, 
         cells: Some(cells), converter: None,
         unverified: json!({"shared_ac_clusters":banks, "blocks_per_cluster":blocks, "blocks_per_string":series,
             "charge_current_limit_fraction":charge_share}).as_object().unwrap().clone(),
-        datasheet_ref: String::new(),
+        datasheet_ref: String::new(), cell_model: None,
     });
     let efficiency_curve = [(5.0, "E5"), (10.0, "E10"), (20.0, "E20"), (30.0, "E30"),
         (50.0, "E50"), (75.0, "E75"), (100.0, "E100")].into_iter()
@@ -105,7 +105,7 @@ pub(super) fn apply(project: &mut Project, bytes: &[u8], db: &Value, sha: &str, 
         efficiency_curve, standby_w: rating(converter, "Consumption_Standby", 0.0, 1e6)? * f64::from(converters),
         battery_v_min: Some(rating(converter, "Batt_MinInputVoltage", 0.001, 1e5)?),
         battery_v_max: Some(rating(converter, "Batt_MaxInputVoltage", 0.001, 1e5)?), battery_i_max: Some(max_dc_a),
-        datasheet_ref: String::new(),
+        datasheet_ref: String::new(), grid_forming: None,
     });
     let generator_id = if backup {
         let id = value(root, &["ZusatzgeneratorData", "GeneratorId"]);

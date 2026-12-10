@@ -11,6 +11,7 @@
 //!   returns the stored result, the same key with different arguments is refused;
 //! - an optional local Streamable HTTP transport (`--http`, off by default) is bound to
 //!   127.0.0.1 and needs a bearer token from a file; see `docs/mcp/http.md`.
+mod confirm;
 mod http;
 mod idempotency;
 
@@ -31,6 +32,17 @@ struct SolarCraftMcp {
     workspace: PathBuf,
     /// Results of calls made with an `idempotency_key`, shared by every session of this server.
     idem: Arc<Mutex<idempotency::Store>>,
+    /// Pending confirmations of destructive calls (MCP-003).
+    confirmations: Arc<Mutex<confirm::Tokens>>,
+}
+
+/// Tools that can destroy data. Their destructive calls first answer `CONFIRMATION_REQUIRED` with a preview
+/// and a `confirm_token`; repeating the call with the token performs it. See `confirm.rs`.
+const CONFIRMED_TOOLS: &[&str] = &["delete_project", "restore_backup", "library_import_data", "delete_template", "recovery_discard", "chart_delete"];
+
+/// The argument a destructive tool accepts (added to the advertised input schemas).
+fn confirm_token_property() -> Value {
+    json!({"type": ["string", "null"], "description": "Confirmation token returned by the first call of a destructive operation. Repeat the call with the same arguments plus this token to perform it. Tokens work once and expire after five minutes."})
 }
 
 /// Tools that never change anything on disk; they ignore `idempotency_key`.
@@ -39,7 +51,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "results_hours", "chart_list", "report_template_list", "results_channels", "results_heatmap", "results_environment", "iv_curves", "report_picture_list",
     "cash_flow", "sensitivity", "compare_variants", "library_list", "catalog_search", "catalog_details", "scene_get", "scene_library", "scene_rules",
     "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables", "scene_shading", "scene_render", "equipment_updates", "list_templates",
-    "user_defaults", "history", "size_debt", "offgrid_sizing", "compare_pvsol", "consumption_list", "category_search", "library_search_merged",
+    "user_defaults", "history", "size_debt", "offgrid_sizing", "compare_pvsol", "consumption_list", "category_search", "library_search_merged", "recovery_list",
 ];
 
 /// The argument every mutating tool accepts (added to the advertised input schemas).
@@ -164,6 +176,17 @@ struct ConsumptionListArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ConsumptionMonthlyArgs {
+    /// Shape to scale: a built-in id (`builtin:residential`, `builtin:office`, `builtin:retail`, `builtin:flat`) or a stored profile id from consumption_list.
+    shape: String,
+    /// Twelve monthly consumption totals in kWh, January to December.
+    monthly_kwh: Vec<f64>,
+    name: Option<String>,
+    description: Option<String>,
+    category: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ConsumptionImportArgs {
     /// CSV file within the workspace: one value per line or `timestamp,value`, a full year. `#` header lines may carry name, description, category, country, tags, unit.
     source: String,
@@ -246,6 +269,9 @@ struct SensitivityArgs {
     variables: Option<Vec<String>>,
     /// Step sizes in percent (percentage points for interest_rate, escalation, discount_rate); default -20, -10, 10, 20.
     steps: Option<Vec<f64>>,
+    /// Re-run the simulation with the irradiance scaled by each step for the yield curve (slower, responds to dispatch and clipping); default false.
+    #[serde(default)]
+    resimulate: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -348,6 +374,8 @@ struct LoadArgs {
     source: String,
     /// "kwh" (energy per interval, default) or "kw" (average power).
     unit: Option<String>,
+    /// For a 366-day leap-year file: "drop" (default; 29 February removed) or "fold" (added to 28 February, annual energy conserved). Reported in the result.
+    leap_day: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -478,12 +506,17 @@ fn default_lang() -> String { "en".into() }
 #[derive(Deserialize, JsonSchema)]
 struct ChartArgs {
     file: String,
-    /// Chart spec: {id, title, channels: [keys], aggregation, type, start_day, end_day, energy_unit, y_max}.
+    /// Chart spec: {id, title, channels: [keys], aggregation, type, start_day, end_day, energy_unit, y_max, hidden_channels}.
     spec: Option<Value>,
     /// Id of a saved chart, instead of `spec`.
     id: Option<String>,
-    /// "svg" (default) or "png".
+    /// "svg" (default), "png", or "data": the series behind the chart (x axis, per-series values with visibility, zoom range) for an interactive viewer.
     format: Option<String>,
+    /// Zoom for this call: first and last day of the year (1-365); overrides the spec.
+    start_day: Option<u32>,
+    end_day: Option<u32>,
+    /// Series toggles for this call: channel keys switched off; overrides the spec.
+    hidden_channels: Option<Vec<String>>,
     /// Output file in the workspace (.svg or .png); omit to receive the image inline.
     output: Option<String>,
     /// Label language (default en).
@@ -589,6 +622,12 @@ struct PictureEditArgs {
     id: String,
     caption: Option<String>,
     position: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RecoverySessionArgs {
+    /// Session id from recovery_list.
+    session: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -731,6 +770,45 @@ struct PhotoLayoutArgs {
     apply: bool,
 }
 
+/// Progress callback for a long engine run (MCP-002): returns `false` (stop) once `cancelled()` is true, and
+/// reports a fraction through `tx` whenever it grew by at least one percent (always the first and the last).
+fn progress_callback(cancelled: impl Fn() -> bool, tx: Option<tokio::sync::mpsc::UnboundedSender<f64>>) -> impl FnMut(f64) -> bool {
+    let mut last = f64::NEG_INFINITY;
+    move |fraction| {
+        if cancelled() { return false; }
+        if let Some(tx) = &tx {
+            if fraction >= 1.0 || fraction - last >= 0.01 || last.is_infinite() { last = fraction; let _ = tx.send(fraction.clamp(0.0, 1.0)); }
+        }
+        true
+    }
+}
+
+/// Run a blocking engine job with cooperative cancellation and progress notifications. The job gets a
+/// `progress(fraction) -> continue?` callback. The client's `notifications/cancelled` stops the job at its next
+/// checkpoint; a `progressToken` in the request's `_meta` receives `notifications/progress` (progress out of 100).
+/// The job's result is exactly what it would be without either.
+async fn run_long<T: Send + 'static>(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>, what: &'static str, job: impl FnOnce(&mut dyn FnMut(f64) -> bool) -> T + Send + 'static) -> Result<T, ErrorData> {
+    let token = ctx.meta.get_progress_token();
+    let ct = ctx.ct.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let tx = token.is_some().then_some(tx);
+    let handle = tokio::task::spawn_blocking(move || {
+        let mut callback = progress_callback(move || ct.is_cancelled(), tx);
+        job(&mut callback)
+    });
+    let peer = ctx.peer.clone();
+    let forward = async {
+        while let Some(fraction) = rx.recv().await {
+            if let Some(token) = &token {
+                let note = rmcp::model::ProgressNotificationParam::new(token.clone(), (fraction * 100.0).round()).with_total(100.0).with_message(what);
+                let _ = peer.notify_progress(note).await;
+            }
+        }
+    };
+    let (outcome, ()) = tokio::join!(handle, forward);
+    outcome.map_err(|e| ErrorData::internal_error(e.to_string(), None))
+}
+
 fn ok(v: Value) -> Result<CallToolResult, ErrorData> { Ok(CallToolResult::structured(v)) }
 fn app_err(e: app::AppError) -> Result<CallToolResult, ErrorData> { Ok(CallToolResult::structured_error(json!({"code": e.code, "message": e.message}))) }
 fn to_value<T: serde::Serialize>(v: &T) -> Value { serde_json::to_value(v).unwrap_or(Value::Null) }
@@ -756,7 +834,7 @@ impl SolarCraftMcp {
 impl SolarCraftMcp {
     fn new(workspace: PathBuf) -> Self {
         let idem = idempotency::Store::new(Some(workspace.join(".solarcraft-config").join("idempotency.json")));
-        Self { tool_router: Self::tool_router(), workspace, idem: Arc::new(Mutex::new(idem)) }
+        Self { tool_router: Self::tool_router(), workspace, idem: Arc::new(Mutex::new(idem)), confirmations: Arc::new(Mutex::new(confirm::Tokens::default())) }
     }
 
     #[tool(description = "List SolarCraft project files (.solarcraft) in the workspace.")]
@@ -864,12 +942,12 @@ impl SolarCraftMcp {
         match app::add_module(&f, a.module) { Ok(m) => ok(to_value(&m)), Err(e) => app_err(e) }
     }
 
-    #[tool(description = "Run the annual simulation and store results. Returns annual totals, run manifest and warnings.")]
-    async fn simulate(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+    #[tool(description = "Run the annual simulation and store results. Returns annual totals, run manifest and warnings. Long run: send a progressToken in _meta to receive progress notifications, and notifications/cancelled to stop it (error code CANCELLED, nothing stored).")]
+    async fn simulate(&self, Parameters(a): Parameters<FileArg>, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
-        match tokio::task::spawn_blocking(move || app::simulate(&f, |_| true)).await {
-            Ok(Ok(r)) => ok(app::api::summary(&r)),
-            Ok(Err(e)) => app_err(e), Err(e) => Err(ErrorData::internal_error(e.to_string(), None)),
+        match run_long(&context, "Simulating", move |progress| app::simulate(&f, progress)).await? {
+            Ok(r) => ok(app::api::summary(&r)),
+            Err(e) => app_err(e),
         }
     }
 
@@ -984,10 +1062,12 @@ impl SolarCraftMcp {
         }
     }
 
-    #[tool(description = "Render a user-defined chart of the latest results to SVG or PNG: channels from results_channels (all with the same unit), aggregation hourly/daily/monthly/annual, type line/bar/stacked_bar/area, optional start_day/end_day (1-365), energy_unit wh/kwh/mwh, y_max. Give `spec` (or the `id` of a saved chart). Side effect: creates a file when output is given; otherwise the SVG (or base64 PNG) is returned inline.")]
+    #[tool(description = "Render a user-defined chart of the latest results to SVG or PNG: channels from results_channels (all with the same unit), aggregation hourly/daily/monthly/annual, type line/bar/stacked_bar/area, optional start_day/end_day (1-365), energy_unit wh/kwh/mwh, y_max, hidden_channels. Give `spec` (or the `id` of a saved chart). format=data returns the series for an interactive viewer (x axis, per-series values with visible flags, zoom range) instead of a drawing; start_day, end_day and hidden_channels zoom and toggle series for one call. Side effect: creates a file when output is given; otherwise the SVG (or base64 PNG) is returned inline.")]
     async fn chart(&self, Parameters(a): Parameters<ChartArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
-        let mut params = json!({"file": f, "spec": a.spec, "id": a.id, "format": a.format, "lang": a.lang, "scale": a.scale});
+        let mut params = json!({"file": f, "spec": a.spec, "id": a.id, "format": a.format, "lang": a.lang, "scale": a.scale,
+            "start_day": a.start_day, "end_day": a.end_day, "hidden_channels": a.hidden_channels});
+        if a.format.as_deref() == Some("data") && a.output.is_some() { return Err(ErrorData::invalid_params("format data is returned inline; leave output out", None)); }
         if let Some(output) = &a.output {
             let ext = if a.format.as_deref() == Some("png") { "png" } else { "svg" };
             if !output.ends_with(&format!(".{ext}")) { return Err(ErrorData::invalid_params(format!("output must end in .{ext}"), None)); }
@@ -1023,7 +1103,7 @@ impl SolarCraftMcp {
         self.api("report_template_list", json!({}))
     }
 
-    #[tool(description = "Save a company report template in the user's configuration folder (optionally as the default for all reports). The template object has name, company_name, company_address, company_contact, footer_text, logo {mime, data_base64}, primary_color, accent_color (#rrggbb), default_sections {profile: [section ids]} and section_names {id: name}.")]
+    #[tool(description = "Save a company report template in the user's configuration folder (optionally as the default for all reports). The template object has name, company_name, company_address, company_contact, footer_text, logo {mime, data_base64}, primary_color, accent_color (#rrggbb), default_sections {profile: [section ids]}, section_order {profile: [section ids in print order; unlisted sections follow in built-in order]} and section_names {id: name}.")]
     async fn report_template_save(&self, Parameters(a): Parameters<ReportTemplateSaveArgs>) -> Result<CallToolResult, ErrorData> {
         self.api("report_template_save", json!({"template": a.template, "default": a.default}))
     }
@@ -1091,9 +1171,10 @@ impl SolarCraftMcp {
     }
 
     #[tool(description = "Sensitivity (tornado data): vary investment, electricity price, feed-in price, yield, interest rate, escalation, O&M or discount rate one at a time and return NPV, IRR, payback and LCOE per step. Reuses the stored simulation; yield scales the plant's bill reduction proportionally.")]
-    async fn sensitivity(&self, Parameters(a): Parameters<SensitivityArgs>) -> Result<CallToolResult, ErrorData> {
+    async fn sensitivity(&self, Parameters(a): Parameters<SensitivityArgs>, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
-        self.api("sensitivity", json!({"file": f, "variables": a.variables, "steps": a.steps}))
+        let params = json!({"file": f, "variables": a.variables, "steps": a.steps, "resimulate": a.resimulate});
+        match run_long(&context, "Re-simulating", move |progress| app::api::dispatch("sensitivity", &params, progress)).await? { Ok(v) => ok(v), Err(e) => app_err(e) }
     }
 
     #[tool(description = "Credit editor: the largest loan (annuity, equal_principal or bullet) whose minimum DSCR meets the target, found by deterministic bisection on the stored cash flow, with DSCR, LLCR and PLCR.")]
@@ -1144,7 +1225,9 @@ impl SolarCraftMcp {
     async fn import_load(&self, Parameters(a): Parameters<LoadArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
         let src = self.path(&a.source, false, true)?;
-        self.api("import_load", json!({"file": f, "source": src, "unit": a.unit.unwrap_or_else(|| "kwh".into())}))
+        let mut p = json!({"file": f, "source": src, "unit": a.unit.unwrap_or_else(|| "kwh".into())});
+        if let Some(l) = a.leap_day { p["leap_day"] = json!(l); }
+        self.api("import_load", p)
     }
 
     #[tool(description = "Search the imported equipment and tariff catalog (workspace catalog.sqlite). Returns the latest revision per entity with its revision count, company and country.")]
@@ -1269,9 +1352,34 @@ impl SolarCraftMcp {
     }
 
     #[tool(description = "Off-grid sizing assistant: simulates every PV kWp x battery kWh (x generator kVA) candidate of an islanded project and returns autonomy, loss of load probability, generator runtime, lifetime cost and the smallest design (lowest investment) that meets target_lolp.")]
-    async fn offgrid_sizing(&self, Parameters(a): Parameters<OffgridSizingArgs>) -> Result<CallToolResult, ErrorData> {
+    async fn offgrid_sizing(&self, Parameters(a): Parameters<OffgridSizingArgs>, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let file = self.path(&a.file, true, true)?;
-        self.api("offgrid_sizing", json!({"file": file, "pv_kwp": a.pv_kwp, "battery_kwh": a.battery_kwh, "generator_kva": a.generator_kva, "target_lolp": a.target_lolp}))
+        let params = json!({"file": file, "pv_kwp": a.pv_kwp, "battery_kwh": a.battery_kwh, "generator_kva": a.generator_kva, "target_lolp": a.target_lolp});
+        match run_long(&context, "Sizing", move |progress| app::api::dispatch("offgrid_sizing", &params, progress)).await? { Ok(v) => ok(v), Err(e) => app_err(e) }
+    }
+
+    #[tool(description = "Delete a project file and its journal files from the workspace. Destructive: the first call returns a preview and a confirm_token and deletes nothing; repeat the call with the same arguments and the token to delete.")]
+    async fn delete_project(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        let mut removed = vec![];
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = f.clone().into_os_string();
+            name.push(suffix);
+            let name = PathBuf::from(name);
+            if name.exists() {
+                if let Err(e) = std::fs::remove_file(&name) { return app_err(app::AppError { code: "DELETE", message: format!("{}: {e}", name.display()) }); }
+                removed.push(name.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            }
+        }
+        ok(json!({"deleted": a.file, "removed_files": removed}))
+    }
+
+    #[tool(description = "List projects that were open when SolarCraft last stopped abnormally (recovery sessions) with their integrity state. Changes nothing.")]
+    async fn recovery_list(&self) -> Result<CallToolResult, ErrorData> { self.api("recovery_list", json!({})) }
+
+    #[tool(description = "Discard a recovery session and its snapshots without restoring anything. Destructive: the first call returns a preview and a confirm_token; repeat the call with the token to discard.")]
+    async fn recovery_discard(&self, Parameters(a): Parameters<RecoverySessionArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("recovery_discard", json!({"session": a.session}))
     }
 
     #[tool(description = "Redo the last undone change. Any new edit after an undo clears what can be redone. Returns redo_available.")]
@@ -1333,6 +1441,11 @@ impl SolarCraftMcp {
     async fn consumption_import(&self, Parameters(a): Parameters<ConsumptionImportArgs>) -> Result<CallToolResult, ErrorData> {
         let src = self.path(&a.source, false, true)?;
         self.api("consumption_import", json!({"profiles": self.profiles(), "source": src, "name": a.name, "description": a.description, "category": a.category, "country": a.country, "tags": a.tags, "unit": a.unit, "utc_offset_h": a.utc_offset_h}))
+    }
+
+    #[tool(description = "Scale a consumption shape (built-in or stored) to 12 monthly kWh totals and store it as a new profile in the workspace consumption library; apply it with consumption_apply. Side effect: writes the library.")]
+    async fn consumption_monthly(&self, Parameters(a): Parameters<ConsumptionMonthlyArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("consumption_monthly", json!({"profiles": self.profiles(), "shape": a.shape, "monthly_kwh": a.monthly_kwh, "name": a.name, "description": a.description, "category": a.category}))
     }
 
     #[tool(description = "Apply a consumption profile to a project: a built-in shape sets the synthetic profile (optionally with annual_kwh); a stored series becomes the base, island or consumer load. One undoable change.")]
@@ -1398,24 +1511,76 @@ impl SolarCraftMcp {
 }
 
 impl SolarCraftMcp {
-    fn library(&self) -> PathBuf { self.workspace.join("library.sqlite") }
-    fn profiles(&self) -> PathBuf { self.workspace.join("consumption.sqlite") }
-    fn catalog(&self) -> PathBuf { self.workspace.join("catalog.sqlite") }
-    fn api(&self, method: &str, params: Value) -> Result<CallToolResult, ErrorData> {
-        match app::api::dispatch(method, &params, &mut |_| true) { Ok(v) => ok(v), Err(e) => app_err(e) }
-    }
-}
-
-#[tool_handler]
-impl ServerHandler for SolarCraftMcp {
-    async fn call_tool(&self, mut request: rmcp::model::CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::CallToolResponse, ErrorData> {
-        // `idempotency_key` is handled here, before the tool sees its arguments.
-        let key = match request.arguments.as_mut().and_then(|a| a.remove("idempotency_key")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(k)) => { idempotency::validate_key(&k).map_err(|m| ErrorData::invalid_params(m, None))?; Some(k) }
-            Some(_) => return Err(ErrorData::invalid_params("idempotency_key must be a string".to_string(), None)),
+    /// For a call of a `CONFIRMED_TOOLS` tool: `None` when this call destroys nothing (it runs directly),
+    /// otherwise the preview of what it would destroy.
+    fn destructive_preview(&self, tool: &str, args: &Value) -> Result<Option<Value>, ErrorData> {
+        let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+        let need = |k: &str| text(k).ok_or_else(|| ErrorData::invalid_params(format!("missing parameter '{k}'"), None));
+        let project_facts = |f: &Path| -> Value {
+            match solarcraft_store::Store::open(f).and_then(|s| { let p = s.load()?; let (changes, blobs) = s.counts()?; Ok((p, changes, blobs)) }) {
+                Ok((p, changes, blobs)) => json!({"name": p.name.value, "schema_version": p.schema_version, "changes": changes, "blobs": blobs, "size_bytes": std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)}),
+                Err(e) => json!({"unreadable": e.to_string(), "size_bytes": std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)}),
+            }
         };
-        let tool = request.name.to_string();
+        Ok(match tool {
+            "delete_project" => {
+                let f = self.path(&need("file")?, true, true)?;
+                Some(json!({"action": "delete the project file and its journal files", "file": need("file")?, "project": project_facts(&f), "undoable": false}))
+            }
+            "restore_backup" => {
+                let f = self.path(&need("file")?, true, false)?;
+                if !args.get("overwrite").and_then(Value::as_bool).unwrap_or(false) || !f.exists() { return Ok(None); }
+                let src = self.path(&need("source")?, true, true)?;
+                Some(json!({"action": "replace an existing project with a backup", "file": need("file")?, "replaced_project": project_facts(&f), "backup": project_facts(&src), "undoable": false}))
+            }
+            "library_import_data" => {
+                if !args.get("restore").and_then(Value::as_bool).unwrap_or(false) || args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) { return Ok(None); }
+                let src = self.path(&need("source")?, false, true)?;
+                let mut p = json!({"library": self.library(), "source": src, "kind": args.get("kind"), "on_duplicate": text("on_duplicate").unwrap_or_else(|| "skip".into()), "dry_run": true, "mode": "restore"});
+                if let Some(m) = args.get("mapping") { p["mapping"] = m.clone(); }
+                let report = app::api::dispatch("library_import_data", &p, &mut |_| true).unwrap_or_else(|e| json!({"preview_error": e.message}));
+                Some(json!({"action": "restore the workspace equipment library from a backup, putting records back with their revision numbers", "library": "library.sqlite", "dry_run_report": report, "undoable": false}))
+            }
+            "delete_template" => Some(json!({"action": "delete a project template", "template": need("id")?, "undoable": false})),
+            "chart_delete" => Some(json!({"action": "delete a saved chart spec", "file": need("file")?, "chart": need("id")?, "undoable": false})),
+            "recovery_discard" => {
+                let id = need("session")?;
+                let listed = app::api::dispatch("recovery_list", &json!({}), &mut |_| true).map_err(|e| ErrorData::internal_error(e.message, None))?;
+                let session = listed["sessions"].as_array().and_then(|a| a.iter().find(|s| s["session"].as_str() == Some(id.as_str()))).cloned();
+                Some(json!({"action": "discard a recovery session and its snapshots", "session": id, "found": session.is_some(), "details": session, "undoable": false}))
+            }
+            _ => None,
+        })
+    }
+
+    /// `Some(response)` when the call must not run now: a destructive call without a valid confirmation answers with
+    /// its preview and a fresh token. `None` lets the call run (not destructive, or confirmed).
+    fn confirmation_gate(&self, tool: &str, args: Value, token: Option<String>) -> Result<Option<CallToolResult>, ErrorData> {
+        if !CONFIRMED_TOOLS.contains(&tool) {
+            return if token.is_some() { Err(ErrorData::invalid_params(format!("{tool} does not take a confirm_token"), None)) } else { Ok(None) };
+        }
+        let Some(preview) = self.destructive_preview(tool, &args)? else { return Ok(None) };
+        let fingerprint = idempotency::fingerprint(tool, &args);
+        let now = std::time::Instant::now();
+        let mut tokens = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
+        let refusal = match token {
+            None => None,
+            Some(t) => match tokens.redeem(&t, &fingerprint, now) { Ok(()) => return Ok(None), Err(r) => Some(r) },
+        };
+        let (code, message) = match refusal {
+            Some(confirm::Refusal::Expired) => ("CONFIRMATION_EXPIRED", "The confirmation token has expired. Nothing was done; this is a new preview."),
+            Some(confirm::Refusal::Mismatch) => ("CONFIRMATION_INVALID", "The confirmation token belongs to a different call. Nothing was done; this is a preview of this call."),
+            Some(confirm::Refusal::Unknown) => ("CONFIRMATION_INVALID", "The confirmation token is unknown or was already used. Nothing was done; this is a new preview."),
+            None => ("CONFIRMATION_REQUIRED", "This operation is destructive and was not performed. Repeat the call with the same arguments and this confirm_token to perform it."),
+        };
+        let new_token = tokens.issue(&fingerprint, now);
+        Ok(Some(CallToolResult::structured_error(json!({
+            "code": code, "message": message, "tool": tool, "confirm_token": new_token, "expires_in_s": confirm::TTL.as_secs(), "preview": preview,
+        }))))
+    }
+
+    /// Run a tool call after the confirmation check: idempotency replay, then the tool itself.
+    async fn run_tool(&self, key: Option<String>, tool: String, request: rmcp::model::CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         let Some(key) = key.filter(|_| !READ_ONLY_TOOLS.contains(&tool.as_str())) else {
             return self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await;
         };
@@ -1439,9 +1604,47 @@ impl ServerHandler for SolarCraftMcp {
         outcome
     }
 
+    fn library(&self) -> PathBuf { self.workspace.join("library.sqlite") }
+    fn profiles(&self) -> PathBuf { self.workspace.join("consumption.sqlite") }
+    fn catalog(&self) -> PathBuf { self.workspace.join("catalog.sqlite") }
+    fn api(&self, method: &str, params: Value) -> Result<CallToolResult, ErrorData> {
+        match app::api::dispatch(method, &params, &mut |_| true) { Ok(v) => ok(v), Err(e) => app_err(e) }
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for SolarCraftMcp {
+    async fn call_tool(&self, mut request: rmcp::model::CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        // `idempotency_key` is handled here, before the tool sees its arguments.
+        let key = match request.arguments.as_mut().and_then(|a| a.remove("idempotency_key")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(k)) => { idempotency::validate_key(&k).map_err(|m| ErrorData::invalid_params(m, None))?; Some(k) }
+            Some(_) => return Err(ErrorData::invalid_params("idempotency_key must be a string".to_string(), None)),
+        };
+        let tool = request.name.to_string();
+        // Destructive tools need a confirmation round first (MCP-003).
+        let token = match request.arguments.as_mut().and_then(|a| a.remove("confirm_token")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(t),
+            Some(_) => return Err(ErrorData::invalid_params("confirm_token must be a string", None)),
+        };
+        if let Some(response) = self.confirmation_gate(&tool, request.arguments.clone().map(Value::Object).unwrap_or(Value::Null), token)? {
+            return Ok(rmcp::model::CallToolResponse::Complete(response));
+        }
+        self.run_tool(key, tool, request, context).await
+    }
+
     async fn list_tools(&self, _request: Option<rmcp::model::PaginatedRequestParams>, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::ListToolsResult, ErrorData> {
         let supports_cache_hints = context.protocol_version().is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let tools = self.tool_router.list_all().into_iter().map(|mut tool| {
+            if CONFIRMED_TOOLS.contains(&tool.name.as_ref()) {
+                let mut schema = (*tool.input_schema).clone();
+                match schema.get_mut("properties").and_then(Value::as_object_mut) {
+                    Some(props) => { props.insert("confirm_token".into(), confirm_token_property()); }
+                    None => { schema.insert("properties".into(), json!({"confirm_token": confirm_token_property()})); }
+                }
+                tool.input_schema = Arc::new(schema);
+            }
             if !READ_ONLY_TOOLS.contains(&tool.name.as_ref()) {
                 let mut schema = (*tool.input_schema).clone();
                 match schema.get_mut("properties").and_then(Value::as_object_mut) {

@@ -165,6 +165,36 @@ pub fn shade_field(scene: &Scene, field_id: &str, suns: &[(f64, f64)], weights: 
     shade(scene, field_id, suns, weights, opt, false, false).map(|(summary, _)| summary)
 }
 
+/// Sub-hourly time steps the annual simulation accepts, minutes.
+pub const SHADING_STEPS_MIN: [u32; 6] = [5, 10, 12, 15, 20, 30];
+
+/// Shade one field with several sun positions per hour (`sub_suns[hour]`, `(apparent elevation, azimuth)`),
+/// averaged into one beam factor per hour: the mean over the sub-steps with the sun above the horizon (1 when
+/// none is). Per-module losses weight every sub-step by `weights[hour] / sub-steps`. Linear (field-average)
+/// shading only; the per-substring electrical trace stays hourly.
+pub fn shade_field_subhourly(scene: &Scene, field_id: &str, sub_suns: &[Vec<(f64, f64)>], weights: &[f64], opt: &ShadeOptions) -> Result<FieldShading, String> {
+    let mut flat: Vec<(f64, f64)> = vec![];
+    let mut flat_w: Vec<f64> = vec![];
+    for (h, subs) in sub_suns.iter().enumerate() {
+        let w = weights.get(h).copied().unwrap_or(1.0) / subs.len().max(1) as f64;
+        for s in subs { flat.push(*s); flat_w.push(w); }
+    }
+    let mut fs = shade_field(scene, field_id, &flat, &flat_w, opt)?;
+    let reduce = |per_step: &[f32]| -> Vec<f32> {
+        let mut at = 0;
+        sub_suns.iter().map(|subs| {
+            let (mut sum, mut n) = (0.0f32, 0u32);
+            for (k, sun) in subs.iter().enumerate() { if sun.0 > 0.0 { sum += per_step[at + k]; n += 1; } }
+            at += subs.len();
+            if n == 0 { 1.0 } else { sum / n as f32 }
+        }).collect()
+    };
+    fs.beam_bypass = reduce(&fs.beam_bypass);
+    fs.beam_area = reduce(&fs.beam_area);
+    fs.sun_positions = sub_suns.len();
+    Ok(fs)
+}
+
 pub fn shade_field_substrings(scene: &Scene, field_id: &str, suns: &[(f64, f64)], weights: &[f64], opt: &ShadeOptions, split_halves: bool) -> Result<(FieldShading, SubstringTrace), String> {
     shade(scene, field_id, suns, weights, opt, true, split_halves)
 }

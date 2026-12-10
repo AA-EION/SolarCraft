@@ -6,6 +6,7 @@
 //! midpoint for hourly means. Importers convert their source conventions.
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod correction;
 pub mod import;
 mod dwd;
 pub use dwd::parse_dwd_try;

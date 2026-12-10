@@ -28,6 +28,11 @@ impl View {
         if let Some(ids) = t.default_sections.get(self.report_type.tag()) {
             self.contents.retain(|section| ids.iter().any(|id| id == section.id));
         }
+        if let Some(order) = t.section_order.get(self.report_type.tag()) {
+            // Stable: listed sections first in the listed order, the others after them in their built-in order.
+            let rank = |id: &str| order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+            self.contents.sort_by_key(|section| rank(section.id));
+        }
         for section in &mut self.contents {
             if let Some(name) = t.section_names.get(section.id).filter(|n| !n.trim().is_empty()) { section.title = name.clone(); }
         }

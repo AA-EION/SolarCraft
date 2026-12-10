@@ -13,6 +13,7 @@ rayon = "1.12.0"
 base64 = "0.22"
 roxmltree = "0.21"
 miniz_oxide = "0.8.9"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
 solarcraft-ingetrazo = { path = "../ingetrazo" }
 solarcraft-geometry = { path = "../geometry" }
 solarcraft-shading = { path = "../shading" }

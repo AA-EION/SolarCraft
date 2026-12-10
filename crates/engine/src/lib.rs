@@ -28,6 +28,8 @@ pub mod sizing;
 pub mod snow;
 pub mod subhourly;
 pub mod lifetime;
+pub mod sysext;
+mod cellstate;
 pub mod uncertainty;
 mod partial_shading;
 mod archived_shading;
@@ -105,6 +107,8 @@ pub struct SimResult {
     #[serde(default)] pub island_finance: Option<finance::IslandFinance>,
     #[serde(default)] pub ev: Option<demand::EvResult>,
     #[serde(default)] pub heating: Option<demand::HeatingResult>,
+    /// Heat-pump cooling mode (STO-010), when `plant_extras.cooling` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub cooling: Option<sysext::CoolingResult>,
     #[serde(default)] pub fleet: Option<flexible::FleetResult>,
     #[serde(default)] pub heat_store: Option<flexible::TankResult>,
     #[serde(default)] pub clusters: Vec<islands::ClusterResult>,
@@ -399,7 +403,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         } else if let Some((scene, index)) = bound_field(p, a)? {
             let field = &scene.fields[index];
             let routes = partial_shading::routes(field, module, &elec, &a.id);
-            let (summary, diagnostic, trace) = trace_field(&scene, field, a, &sun, w, routes.is_ok(), module.half_cell)?;
+            let (summary, diagnostic, trace) = trace_field(&scene, field, a, &sun, w, routes.is_ok(), module.half_cell, &obs)?;
+            if let Some(step) = scene.shading_step_min {
+                warnings.push(Note { code: "SUBHOURLY_SHADING".into(), subject: a.name.value.clone(), value: f64::from(step),
+                    text: format!("{} traces the scene every {step} minutes inside each hour and averages the beam shading factor; the electrical partial-shading model uses the field-average factor.", a.name.value) });
+            }
             match (routes, trace) {
                 (Ok(routes), Some(trace)) => {
                     ah.shaded = Some(partial_shading::ShadedArray {
@@ -935,6 +943,16 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         hourly.heating_wh = series;
         result
     });
+    let cooling = p.plant_extras.cooling.as_ref().map(|config| {
+        let temperatures: Vec<f64> = w.hours.iter().map(|h| h.temp_air).collect();
+        let (series, mut result) = sysext::cooling(config, &temperatures, |k| schedule_hour[k] % 24);
+        for ((load, reference), &extra) in load_w.iter_mut().zip(&mut reference_load).zip(&series) {
+            *load += f64::from(extra);
+            *reference += f64::from(extra);
+        }
+        result.hourly_wh = series;
+        result
+    });
     let ev = p.ev.as_ref().filter(|_| p.fleet.is_none()).map(|config| {
         let surplus: Vec<_> = hourly.ac_w.iter().zip(&load_w).map(|(&pv, &load)| (f64::from(pv) - load).max(0.0)).collect();
         let (series, result) = demand::charging(config, &local_hour, &surplus);
@@ -1038,14 +1056,28 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         };
         let annual_load_kwh = base_load_kwh + ev.as_ref().map_or(0.0, |r| r.electrical_kwh)
             + heating.as_ref().map_or(0.0, |r| r.pump_electric_kwh + r.backup_kwh)
+            + cooling.as_ref().map_or(0.0, |r| r.electric_kwh)
             + fleet.as_ref().map_or(0.0, |r| r.charge_kwh)
             + hourly.consumer_loads.iter().flat_map(|c| &c.wh).map(|&wh| f64::from(wh) / 1000.0).sum::<f64>();
         let price = |tariff: &solarcraft_model::plant::Tariff| {
             if tariff.consumer_rates.is_empty() {
                 let zero = vec![0.0; n];
-                (finance::bill(tariff, &load_f32, &zero, &schedule_hour),
-                 finance::bill_with_meter_basis(tariff, &en.flows.import, &en.flows.export, &schedule_hour,
-                     finance::consumers::production(tariff, &en.flows), &en.flows.load), vec![])
+                let mut without = finance::bill(tariff, &load_f32, &zero, &schedule_hour);
+                let mut with = finance::bill_with_meter_basis(tariff, &en.flows.import, &en.flows.export, &schedule_hour,
+                     finance::consumers::production(tariff, &en.flows), &en.flows.load);
+                // Demand on 15 or 30-minute peaks when the metered load series is that fine (ECO-003).
+                let native = match (&p.loads.profile, load_series) {
+                    (solarcraft_model::plant::LoadProfile::Series { step_minutes, .. }, Some(s)) => Some(finance::subhourly_demand::Native { kwh: s, step_minutes: *step_minutes }),
+                    _ => None,
+                };
+                if tariff.net_metering.is_none() {
+                    if let Some(interval) = finance::subhourly_demand::interval_for(tariff, native) {
+                        let native = native.unwrap();
+                        finance::subhourly_demand::rebill(tariff, &mut without, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &load_f32, &load_f32));
+                        finance::subhourly_demand::rebill(tariff, &mut with, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &en.flows.load, &en.flows.import));
+                    }
+                }
+                (without, with, vec![])
             } else {
                 use finance::consumers::Demand;
                 use solarcraft_model::plant::Consumer;
@@ -1061,6 +1093,16 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let mut tariff = p.tariff.for_run(annual_load_kwh, dc_kwp);
         tariff.phases.clear();
         if p.tariff.dynamic.is_some() { tariff.spot = prices.clone(); }
+        if tariff.capacity.as_ref().is_some_and(|c| c.demand_interval_minutes.is_some()) {
+            let native = match (&p.loads.profile, load_series) {
+                (solarcraft_model::plant::LoadProfile::Series { step_minutes, .. }, Some(s)) => Some(finance::subhourly_demand::Native { kwh: s, step_minutes: *step_minutes }),
+                _ => None,
+            };
+            if tariff.net_metering.is_some() || !tariff.consumer_rates.is_empty() || finance::subhourly_demand::interval_for(&tariff, native).is_none() {
+                warnings.push(Note { code: "DEMAND_INTERVAL_HOURLY".into(), subject: String::new(), value: 0.0,
+                    text: "The demand interval needs an imported base-load series at least that fine and no net-metering terms or separate consumer meters. Demand is billed on the hourly import.".into() });
+            }
+        }
         let (without, with, consumers) = price(&tariff);
         let later: Vec<_> = p.tariff.phases.iter().map(|phase| {
             let mut phase_tariff = phase.tariff.for_run(annual_load_kwh, dc_kwp);
@@ -1107,12 +1149,24 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     if p.workflow.system.islanded() {
         if let Some(ac) = energy_ledger.last_mut() { ac.label = "PV energy at the AC bus".into(); }
     }
+    if let Some(t) = p.plant_extras.transformer.as_ref().filter(|_| !p.workflow.system.islanded()) {
+        // The MV transformer sits after the inverters: its losses in producing hours (no-load loss only
+        // while energised for feed-in) come off the energy delivered to the grid.
+        let loss_kwh: f64 = hourly.ac_w.iter().map(|&w| f64::from(w)).filter(|w| *w > 0.0)
+            .map(|w| { let (no_load, copper) = sysext::transformer_hour(t, w); (no_load + copper).min(w) }).sum::<f64>() / 1000.0;
+        let grid = energy_ledger.pop().expect("ledger has steps");
+        let before = energy_ledger.last().map_or(0.0, |s| s.value);
+        let after = before - loss_kwh;
+        energy_ledger.push(Step { key: "transformer".into(), label: "Transformer losses".into(), value: after, delta: after - before,
+            delta_pct: if before != 0.0 { (after - before) / before * 100.0 } else { 0.0 } });
+        energy_ledger.push(Step { value: after, delta: 0.0, delta_pct: 0.0, ..grid });
+    }
     let closure = energy_ledger[0].value + energy_ledger.iter().skip(1).map(|s| s.delta).sum::<f64>() - energy_ledger.last().unwrap().value;
     let ac_kwh = energy_ledger.last().unwrap().value;
     Ok(SimResult {
         manifest: RunManifest { inputs_hash, engine: ENGINE_VERSION.into(), weather_hash: weather_hash.into(), weather_provider: w.provenance.provider.clone(), transposition: format!("{:?}", p.simulation.transposition.value), pv_model: p.simulation.pv_model, hours: n, ledger_closure_error_kwh: closure },
         annual: Annual { dc_kwp, ac_kw, ghi_kwh_m2: irradiance_ledger[0].value, poa_kwh_m2: poa, ac_kwh, specific_yield_kwh_kwp: ac_kwh / dc_kwp, performance_ratio: ac_kwh / (poa * dc_kwp) },
-        electrical: unit_results, array_irradiation, flows: en.flows, balance: en.balance, finance: fin, island_finance, ev, heating, fleet, heat_store, clusters, routed_cables, local_hour,
+        electrical: unit_results, array_irradiation, flows: en.flows, balance: en.balance, finance: fin, island_finance, ev, heating, fleet, heat_store, clusters, routed_cables, local_hour, cooling,
         irradiance_ledger, energy_ledger, monthly, hourly, warnings, module_shading,
         snow: snow_result, sub_hourly, lifetime: lifetime_table,
     })
@@ -1129,6 +1183,7 @@ pub fn inputs_hash(p: &Project, weather_hash: &str) -> String {
         fields.remove("weather_years"); // Extra years feed the multi-year run only.
         fields.remove("uncertainty"); // Post-processing inputs; the hourly simulation does not read them.
         fields.remove("ac_phases"); // Phase assignment only feeds the grid-code unbalance check.
+        for key in p.extra.keys() { fields.remove(key); } // Preserved unknown fields are never read by the engine.
         if p.workflow.system == solarcraft_model::workflow::SystemType::Custom {
             fields.remove("workflow");
         } else if let Some(workflow) = fields.get_mut("workflow").and_then(serde_json::Value::as_object_mut) {
@@ -1202,7 +1257,8 @@ pub fn near_shading(a: &solarcraft_model::Array, sun: &[spa::SolarPosition]) -> 
 /// bypass-diode substring, every scene object and module as occluder).
 pub fn scene_shading(p: &Project, a: &solarcraft_model::Array, sun: &[spa::SolarPosition], w: &Weather) -> Result<Option<(NearShading, FieldShade)>, SimError> {
     let Some((scene, index)) = bound_field(p, a)? else { return Ok(None) };
-    let (summary, diagnostic, _) = trace_field(&scene, &scene.fields[index], a, sun, w, false, false)?;
+    let obs = spa::Observer::new(p.site.latitude.value, p.site.longitude.value, if w.elevation.is_finite() { w.elevation } else { p.site.elevation.value });
+    let (summary, diagnostic, _) = trace_field(&scene, &scene.fields[index], a, sun, w, false, false, &obs)?;
     Ok(Some((summary, diagnostic)))
 }
 
@@ -1256,7 +1312,7 @@ fn trace_roof(a: &solarcraft_model::Array, roof: &solarcraft_model::RoofLayout, 
     let field = ModuleField { id: format!("{}-roof", a.id), name: a.name.value.clone(), array_id: Some(a.id.clone()),
         mount: Mount::Roof { face: String::new(), standoff: 0.03 },
         module: ModuleDims { bypass_diodes: diodes, ..Default::default() }, layout: Default::default(),
-        modules, strings: vec![], inverter_at: None, source: None };
+        modules, strings: vec![], inverter_at: None, source: None, module_seq: 0 };
     let (suns, weights) = shade_inputs(sun, weather);
     let (summary, trace) = shade_planar_substrings(&field, &triangles, &suns, &weights, half_cell);
     let (near, diagnostic) = shade_summary(summary, a, &weights, roof.face.obstacles.len(), false, diodes, true, half_cell);
@@ -1297,13 +1353,27 @@ fn shade_inputs(sun: &[spa::SolarPosition], weather: &Weather) -> (Vec<(f64, f64
     (suns, weights)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trace_field(sc: &solarcraft_scene::Scene, f: &solarcraft_scene::place::ModuleField, a: &solarcraft_model::Array,
-    sun: &[spa::SolarPosition], w: &Weather, nonlinear: bool, half_cell: bool)
+    sun: &[spa::SolarPosition], w: &Weather, nonlinear: bool, half_cell: bool, obs: &spa::Observer)
     -> Result<(NearShading, FieldShade, Option<solarcraft_scene::shade::SubstringTrace>), SimError>
 {
     use solarcraft_scene::shade::{shade_field, shade_field_substrings, ShadeOptions};
     let (suns, weights) = shade_inputs(sun, w);
     let opts = ShadeOptions::default();
+    if let Some(step) = sc.shading_step_min.filter(|s| solarcraft_scene::shade::SHADING_STEPS_MIN.contains(s)) {
+        let delta_t = spa::delta_t_estimate(2025.0);
+        let sub: Vec<Vec<(f64, f64)>> = w.hours.iter().map(|h| (0..60 / step).map(|k| {
+            let offset_s = ((f64::from(k) + 0.5) * f64::from(step) - 30.0) * 60.0;
+            let sp = spa::solar_position(h.unix_mid as f64 + offset_s, obs, delta_t);
+            (sp.apparent_elevation, sp.azimuth)
+        }).collect()).collect();
+        let fs = solarcraft_scene::shade::shade_field_subhourly(sc, &f.id, &sub, &weights, &opts)
+            .map_err(|err| SimError(format!("Shading field {}: {err}", f.id)))?;
+        let obstacles = sc.objects.iter().filter(|o| !o.hidden).count();
+        let (near, field) = shade_summary(fs, a, &weights, obstacles, true, f.module.bypass_diodes, false, half_cell);
+        return Ok((near, field, None));
+    }
     let (fs, trace) = if nonlinear {
         shade_field_substrings(sc, &f.id, &suns, &weights, &opts, half_cell).map(|(summary, trace)| (summary, Some(trace)))
     } else {

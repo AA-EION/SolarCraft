@@ -20,6 +20,9 @@ use solarcraft_ingetrazo::hlr::Occluders;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
+pub mod sheet;
+pub use sheet::SheetOptions;
+
 fn aci(role: &str) -> i32 {
     match role { "roof" => 1, "wall" => 8, "floor" => 9, "opening" => 4, "obstacle" => 9, "crown" => 3, "trunk" => 30, "terrain" => 82, "module" | "modules" => 5, "strings" => 6, _ => 7 }
 }
@@ -40,22 +43,33 @@ impl W {
 
 fn layer3d(id: &str, role: &str) -> String { format!("SC3D_{}_{}", super::sanitize(id), role.to_ascii_uppercase()) }
 
-pub fn export(s: &crate::Scene) -> (Vec<u8>, Fidelity) {
+pub fn export(s: &crate::Scene) -> (Vec<u8>, Fidelity) { export_with(s, None).expect("export without a sheet cannot fail") }
+
+/// Export with a dimensioned sheet (frame, title block, dimension groups) around the plan.
+pub fn export_sheet(s: &crate::Scene, options: &SheetOptions) -> Result<(Vec<u8>, Fidelity), String> { export_with(s, Some(options)) }
+
+fn export_with(s: &crate::Scene, sheet_options: Option<&SheetOptions>) -> Result<(Vec<u8>, Fidelity), String> {
+    let sheet = sheet_options.map(|o| sheet::build(s, o)).transpose()?;
     let mut w = W { s: String::new(), fid: Fidelity::new(Format::Dxf, "export") };
     w.fid.axes = "x east, y north, z up (as the scene)".into();
     w.fid.georeference = "local metres; latitude/longitude written as a text note on SC_PLAN_DIMENSIONS".into();
     w.fid.note("module and string identities are kept as text labels and layers; field settings are not stored in DXF");
-    w.fid.note("dimensions are written as text, not associative DIMENSION entities");
+    match &sheet {
+        None => w.fid.note("dimensions are written as text, not associative DIMENSION entities"),
+        Some(sh) => w.fid.note(format!("sheet 1:{} with title block; {} dimensions as LINE+TEXT groups in blocks SCDIM_n (one INSERT each), not DIMENSION entities", sh.scale, sh.dimensions)),
+    }
     w.fid.lost("SolarCraft object parameters (roof type, pitch, tree transparency): DXF carries geometry only");
     let its = items(s);
     let mut layers: BTreeMap<String, i32> = BTreeMap::new();
     for it in &its { for f in &it.faces { let r = role_name(f, it.field.is_some()); layers.insert(layer3d(&it.id, r), aci(r)); } }
     for r in ["roof", "wall", "obstacle", "opening", "crown", "trunk", "imported"] { layers.insert(format!("SC_PLAN_{}", r.to_ascii_uppercase()), aci(r)); }
     for (l, c) in [("SC_PLAN_MODULES", 5), ("SC_PLAN_STRINGS", 6), ("SC_PLAN_DIMENSIONS", 7)] { layers.insert(l.into(), c); }
+    if let Some(sh) = &sheet { for (l, c) in &sh.layers { layers.insert(l.clone(), *c); } }
     let all: Vec<V3> = its.iter().flat_map(|i| i.faces.iter().flat_map(|f| f.outer.iter().copied())).collect();
     let (mut lo, mut hi) = ([0.0f64; 3], [0.0f64; 3]);
     if let Some(p0) = all.first() { lo = *p0; hi = *p0; }
     for p in &all { for k in 0..3 { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); } }
+    if let Some(sh) = &sheet { for k in 0..2 { lo[k] = lo[k].min(sh.extent.0[k]); hi[k] = hi[k].max(sh.extent.1[k]); } }
     w.p(0, "SECTION"); w.p(2, "HEADER");
     w.p(9, "$ACADVER"); w.p(1, "AC1009");
     w.p(9, "$INSUNITS"); w.p(70, 6);
@@ -68,6 +82,7 @@ pub fn export(s: &crate::Scene) -> (Vec<u8>, Fidelity) {
     w.p(0, "TABLE"); w.p(2, "LAYER"); w.p(70, layers.len());
     for (name, c) in &layers { w.p(0, "LAYER"); w.p(2, name); w.p(70, 0); w.p(62, c); w.p(6, "CONTINUOUS"); }
     w.p(0, "ENDTAB"); w.p(0, "ENDSEC");
+    if let Some(sh) = &sheet { w.p(0, "SECTION"); w.p(2, "BLOCKS"); w.s.push_str(&sh.blocks); w.p(0, "ENDSEC"); }
     w.p(0, "SECTION"); w.p(2, "ENTITIES");
     // 3D faces.
     let mut occ = vec![];
@@ -138,8 +153,9 @@ pub fn export(s: &crate::Scene) -> (Vec<u8>, Fidelity) {
         }
     }
     w.text("SC_PLAN_DIMENSIONS", [lo[0], lo[1] - 2.0, 0.0], 0.35, 0.0, &format!("Lat {:.6} Lon {:.6} Elev {:.1} m, true north {:.1}°", s.georef.latitude, s.georef.longitude, s.georef.elevation, s.georef.true_north_deg));
+    if let Some(sh) = &sheet { w.s.push_str(&sh.entities); }
     w.p(0, "ENDSEC"); w.p(0, "EOF");
-    (w.s.into_bytes(), w.fid)
+    Ok((w.s.into_bytes(), w.fid))
 }
 
 /// $INSUNITS → metres per unit.
@@ -201,11 +217,12 @@ pub fn import(bytes: &[u8], name: &str, options: &Value) -> Result<Imported, Str
                 if j < ents.len() && ents[j].0 == "SEQEND" { j += 1; }
                 i = j;
                 if flags & (16 | 64) != 0 { *other.entry("polygon/polyface mesh POLYLINE".into()).or_default() += 1; continue; }
-                if layer.starts_with("SC_PLAN") { continue; }
+                if layer.starts_with("SC_PLAN") || layer.starts_with("SC_SHEET") { continue; }
                 if flags & 1 == 1 && pts.len() >= 3 { footprints.push((layer, pts.iter().map(|p| [p[0], p[1]]).collect(), pts[0][2], thick)); } else { *other.entry("open POLYLINE".into()).or_default() += 1; }
                 continue;
             }
-            "LINE" | "TEXT" | "MTEXT" if layer.starts_with("SC_PLAN") => {}
+            "LINE" | "TEXT" | "MTEXT" if layer.starts_with("SC_PLAN") || layer.starts_with("SC_SHEET") => {}
+            "INSERT" if layer.starts_with("SC_SHEET") => {}
             k => *other.entry(k.to_string()).or_default() += 1,
         }
         i += 1;

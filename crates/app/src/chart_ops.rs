@@ -27,6 +27,7 @@ pub fn validate(spec: &ChartSpec) -> Result<()> {
     let (start, end) = (spec.start_day.unwrap_or(1), spec.end_day.unwrap_or(365));
     if !(1..=365).contains(&start) || !(1..=365).contains(&end) || start > end { return Err(bad("start_day and end_day must satisfy 1 <= start_day <= end_day <= 365")); }
     if spec.y_max.is_some_and(|m| !m.is_finite()) { return Err(bad("y_max must be a number")); }
+    if let Some(unknown) = spec.hidden_channels.iter().find(|h| !spec.channels.contains(h)) { return Err(bad(format!("hidden channel '{unknown}' is not one of the chart's channels"))); }
     if spec.id.len() > 64 || spec.id.chars().any(|c| !(c.is_alphanumeric() || c == '_' || c == '-')) { return Err(bad("chart id may use letters, digits, - and _ (up to 64)")); }
     Ok(())
 }
@@ -41,8 +42,16 @@ fn row_days(stamp: &str) -> (u32, u32) {
     }
 }
 
-/// Render a spec for the latest results: `(svg, metadata)`.
-pub fn render(path: &Path, spec: &ChartSpec, lang: Lang) -> Result<(String, Value)> {
+/// The numbers behind a chart, before drawing.
+struct Prepared {
+    chart: CustomChart,
+    /// Every channel, hidden or not: key, aggregate kind, unit, values for the kept rows.
+    all: Vec<(String, String, bool, String, Vec<f64>)>,
+    stamps: Vec<String>,
+    meta: Value,
+}
+
+fn prepare(path: &Path, spec: &ChartSpec, lang: Lang) -> Result<Prepared> {
     validate(spec)?;
     let run = load(path)?;
     let weather_keys = ["ghi_w_m2", "dni_w_m2", "dhi_w_m2", "temp_air_c", "wind_m_s"];
@@ -71,32 +80,62 @@ pub fn render(path: &Path, spec: &ChartSpec, lang: Lang) -> Result<(String, Valu
         }
     };
     let scale = |c: &crate::results_export::Column| if energy(&c.unit) { spec.energy_unit.from_wh() } else { 1.0 };
-    let series: Vec<(String, Vec<f64>)> = columns.iter().map(|c| {
+    let hidden = |key: &str| spec.hidden_channels.iter().any(|h| h == key);
+    let all: Vec<(String, String, bool, String, Vec<f64>)> = columns.iter().map(|c| {
         let name = solarcraft_report::channels::label(lang, &c.channel.key, &c.channel.label);
-        (name, keep.iter().map(|&i| c.values[i] * scale(c)).collect())
+        (c.channel.key.clone(), name, c.channel.agg == Agg::Mean, unit.clone(), keep.iter().map(|&i| c.values[i] * scale(c)).collect())
     }).collect();
-    let totals: Vec<Value> = columns.iter().zip(&series).map(|(c, (_, v))| {
+    let visible: Vec<&(String, String, bool, String, Vec<f64>)> = all.iter().filter(|s| !hidden(&s.0)).collect();
+    if visible.is_empty() { return Err(bad("every channel of the chart is hidden")); }
+    let totals: Vec<Value> = visible.iter().map(|(key, _, mean, _, v)| {
         let sum: f64 = v.iter().sum();
-        json!({"key": c.channel.key, "value": if c.channel.agg == Agg::Mean { sum / v.len().max(1) as f64 } else { sum }, "aggregate": if c.channel.agg == Agg::Mean { "mean" } else { "sum" }})
+        json!({"key": key, "value": if *mean { sum / v.len().max(1) as f64 } else { sum }, "aggregate": if *mean { "mean" } else { "sum" }})
     }).collect();
-    let chart = CustomChart { kind: spec.kind, title: spec.title.clone(), x_labels: keep.iter().map(|&i| label(&stamps[i])).collect(), series, unit: unit.clone(), y_max: spec.y_max };
-    let svg = custom_chart(&chart, lang);
+    let x_labels: Vec<String> = keep.iter().map(|&i| label(&stamps[i])).collect();
+    let chart = CustomChart { kind: spec.kind, title: spec.title.clone(), x_labels, series: visible.iter().map(|s| (s.1.clone(), s.4.clone())).collect(), unit: unit.clone(), y_max: spec.y_max };
     let meta = json!({"id": spec.id, "points": keep.len(), "unit": unit, "totals": totals, "inputs_hash": run.result.manifest.inputs_hash});
-    Ok((svg, meta))
+    Ok(Prepared { chart, all, stamps: keep.iter().map(|&i| stamps[i].clone()).collect(), meta })
+}
+
+/// Render a spec for the latest results: `(svg, metadata)`. Hidden channels are left out.
+pub fn render(path: &Path, spec: &ChartSpec, lang: Lang) -> Result<(String, Value)> {
+    let prepared = prepare(path, spec, lang)?;
+    Ok((custom_chart(&prepared.chart, lang), prepared.meta))
+}
+
+/// The data behind a chart for an interactive viewer: every series with its visibility, the x axis (labels and
+/// source stamps), the zoom range in force and the full range it can be changed within. Values equal the stored results.
+pub fn data(path: &Path, spec: &ChartSpec, lang: Lang) -> Result<Value> {
+    let p = prepare(path, spec, lang)?;
+    let series: Vec<Value> = p.all.iter().map(|(key, label, mean, unit, values)| json!({
+        "key": key, "label": label, "unit": unit, "aggregate": if *mean { "mean" } else { "sum" },
+        "visible": !spec.hidden_channels.contains(key), "values": values,
+    })).collect();
+    Ok(json!({"title": spec.title, "type": spec.kind, "aggregation": spec.aggregation, "unit": p.chart.unit, "x": p.chart.x_labels, "x_stamps": p.stamps, "series": series,
+        "zoom": {"start_day": spec.start_day.unwrap_or(1), "end_day": spec.end_day.unwrap_or(365), "min_day": 1, "max_day": 365},
+        "hidden_channels": spec.hidden_channels, "meta": p.meta}))
 }
 
 fn spec_param(path: &Path, params: &Value) -> Result<ChartSpec> {
-    if let Some(spec) = params.get("spec") { return serde_json::from_value(spec.clone()).map_err(|x| bad(format!("spec: {x}"))); }
-    let id = params.get("id").and_then(Value::as_str).ok_or_else(|| bad("give a chart spec or the id of a saved chart"))?;
-    let (_, project) = open(path)?;
-    project.report.charts.iter().find(|c| c.id == id).cloned().ok_or_else(|| e("NOT_FOUND", format!("no saved chart '{id}'")))
+    let mut spec = if let Some(spec) = params.get("spec") { serde_json::from_value::<ChartSpec>(spec.clone()).map_err(|x| bad(format!("spec: {x}")))? } else {
+        let id = params.get("id").and_then(Value::as_str).ok_or_else(|| bad("give a chart spec or the id of a saved chart"))?;
+        let (_, project) = open(path)?;
+        project.report.charts.iter().find(|c| c.id == id).cloned().ok_or_else(|| e("NOT_FOUND", format!("no saved chart '{id}'")))?
+    };
+    // Viewer state for this call only: zoom range and legend toggles.
+    if let Some(v) = params.get("start_day").filter(|v| !v.is_null()) { spec.start_day = Some(v.as_u64().ok_or_else(|| bad("start_day must be a whole number"))? as u32); }
+    if let Some(v) = params.get("end_day").filter(|v| !v.is_null()) { spec.end_day = Some(v.as_u64().ok_or_else(|| bad("end_day must be a whole number"))? as u32); }
+    if let Some(v) = params.get("hidden_channels").filter(|v| !v.is_null()) { spec.hidden_channels = serde_json::from_value(v.clone()).map_err(|x| bad(format!("hidden_channels: {x}")))?; }
+    Ok(spec)
 }
 
-/// `chart`: `{file, spec | id, format?: svg|png, output?, lang?, scale?}`.
+/// `chart`: `{file, spec | id, format?: svg|png|data, output?, lang?, scale?, start_day?, end_day?, hidden_channels?}`. `data` returns the
+/// series for an interactive viewer instead of a drawing; the last three override the spec for this call.
 pub fn chart(path: &Path, params: &Value, default_lang: &str) -> Result<Value> {
     let spec = spec_param(path, params)?;
     let lang = Lang::parse(params.get("lang").and_then(Value::as_str).unwrap_or(default_lang)).ok_or_else(|| bad("unsupported language"))?;
     let format = params.get("format").and_then(Value::as_str).unwrap_or("svg");
+    if format == "data" { return Ok(json!({"format": "data", "data": data(path, &spec, lang)?})); }
     let (svg, meta) = render(path, &spec, lang)?;
     let mut out = json!({"format": format, "chart": meta});
     let bytes: Vec<u8> = match format {
@@ -105,7 +144,7 @@ pub fn chart(path: &Path, params: &Value, default_lang: &str) -> Result<Value> {
             let scale = params.get("scale").and_then(Value::as_f64).unwrap_or(2.0).clamp(0.5, 6.0) as f32;
             solarcraft_report::svg_png(&svg, scale).map_err(|x| e("RENDER", x))?
         }
-        _ => return Err(bad("format must be svg or png")),
+        _ => return Err(bad("format must be svg, png or data")),
     };
     out["bytes"] = json!(bytes.len());
     match params.get("output").and_then(Value::as_str) {
@@ -164,11 +203,15 @@ mod tests {
     }
     #[test]
     fn spec_validation() {
-        let mut s = ChartSpec { id: "a".into(), title: String::new(), channels: vec!["pv_ac".into()], aggregation: Default::default(), kind: Default::default(), start_day: None, end_day: None, energy_unit: Default::default(), y_max: None };
+        let mut s = ChartSpec { id: "a".into(), title: String::new(), channels: vec!["pv_ac".into()], aggregation: Default::default(), kind: Default::default(), start_day: None, end_day: None, energy_unit: Default::default(), y_max: None, hidden_channels: vec![] };
         assert!(validate(&s).is_ok());
         s.start_day = Some(100); s.end_day = Some(10);
         assert!(validate(&s).is_err());
-        s.start_day = None; s.end_day = None; s.channels.clear();
+        s.start_day = None; s.end_day = None;
+        s.hidden_channels = vec!["not_a_channel".into()];
+        assert!(validate(&s).is_err());
+        s.hidden_channels.clear();
+        s.channels.clear();
         assert!(validate(&s).is_err());
     }
 }

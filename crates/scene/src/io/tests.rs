@@ -217,3 +217,62 @@ fn reads_documents_saved_by_ingetrazo() {
     let geo = import(&bytes, Format::Igz, "ingetrazo_saved.igz", &serde_json::json!({"geometry_only": true}), &no_files).unwrap();
     assert!(geo.objects.iter().all(|o| matches!(o.kind, Kind::Mesh { .. })) && geo.objects.len() == 5);
 }
+
+/// Structural DXF check (no external tools): group-code pairs, sections, block definitions and references.
+fn check_dxf(bytes: &[u8]) -> (Vec<String>, usize) {
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len() % 2, 0, "group code / value pairs");
+    let pairs: Vec<(i32, &str)> = lines.chunks(2).map(|c| (c[0].trim().parse().expect("group code"), c[1].trim())).collect();
+    assert_eq!(pairs.last(), Some(&(0, "EOF")));
+    let sections: Vec<&str> = pairs.windows(2).filter(|w| w[0] == (0, "SECTION")).map(|w| w[1].1).collect();
+    let mut blocks = vec![];
+    let (mut open, mut inserts) = (false, vec![]);
+    for (i, (c, v)) in pairs.iter().enumerate() {
+        match (*c, *v) {
+            (0, "BLOCK") => { assert!(!open, "nested BLOCK"); open = true; blocks.push(pairs[i + 2].1.to_string()); assert_eq!(pairs[i + 2].0, 2); }
+            (0, "ENDBLK") => { assert!(open); open = false; }
+            (0, "INSERT") => inserts.push(pairs[i..].iter().find(|p| p.0 == 2).unwrap().1.to_string()),
+            _ => {}
+        }
+    }
+    assert!(!open);
+    for b in &inserts { assert!(blocks.contains(b), "INSERT of unknown block {b}"); }
+    // Every used layer is in the LAYER table.
+    let table_start = pairs.iter().position(|p| *p == (2, "LAYER")).unwrap();
+    let table_end = pairs[table_start..].iter().position(|p| *p == (0, "ENDTAB")).unwrap() + table_start;
+    let layers: Vec<&str> = pairs[table_start..table_end].windows(2).filter(|w| w[0] == (0, "LAYER")).map(|w| w[1].1).collect();
+    for (i, (c, v)) in pairs.iter().enumerate().skip(table_end) { if *c == 8 { assert!(layers.contains(v), "layer {v} at pair {i} is not in the LAYER table"); } }
+    (sections.iter().map(|s| s.to_string()).collect(), blocks.len())
+}
+
+#[test]
+fn dimensioned_dxf_sheet_has_frame_title_block_and_dimension_groups() {
+    let s = sample();
+    let (plain, _) = export(&s, Format::Dxf).unwrap();
+    assert!(!String::from_utf8_lossy(&plain).contains("SC_SHEET"), "the default DXF export is unchanged");
+    let (sections, blocks) = check_dxf(&plain);
+    assert_eq!((sections, blocks), (vec!["HEADER".to_string(), "TABLES".into(), "ENTITIES".into()], 0));
+    let opts = dxf::SheetOptions { project: "Casa Demo".into(), author: "QA".into(), date: "2026-12-10".into(), ..Default::default() };
+    let (bytes, fid) = dxf::export_sheet(&s, &opts).unwrap();
+    let (sections, blocks) = check_dxf(&bytes);
+    assert_eq!(sections, ["HEADER", "TABLES", "BLOCKS", "ENTITIES"]);
+    // 4 footprint edges + 2 field extents + up to 4 setbacks.
+    assert!((6..=10).contains(&blocks), "{blocks} dimension groups");
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.contains("SC_SHEET_FRAME") && text.contains("Casa Demo") && text.contains("Scale 1:") && text.contains("Date: 2026-12-10"));
+    assert!(text.contains("12.00 m") && text.contains("8.00 m"), "footprint edge dimensions");
+    assert!(fid.conversions.iter().any(|c| c.contains("LINE+TEXT groups")), "{:?}", fid.conversions);
+    // Deterministic, and the scale is a standard one that fits an A3 sheet.
+    assert_eq!(bytes, dxf::export_sheet(&s, &opts).unwrap().0);
+    let m = dxf::sheet::build(&s, &opts).unwrap();
+    assert!(dxf::sheet::paper_mm("A3").is_some() && [20.0, 25.0, 50.0, 75.0, 100.0].contains(&m.scale), "{}", m.scale);
+    let m1 = dxf::sheet::build(&s, &dxf::SheetOptions { scale: Some(50.0), ..opts.clone() }).unwrap();
+    assert_eq!(m1.scale, 50.0);
+    assert!(dxf::export_sheet(&s, &dxf::SheetOptions { paper: "B5".into(), ..opts.clone() }).is_err());
+    assert!(dxf::export_sheet(&Scene::new(Georef::default()), &opts).is_err());
+    // Re-importing the sheet does not turn the frame into buildings.
+    let imp = import(&bytes, Format::Dxf, "sheet", &serde_json::json!({}), &no_files).unwrap();
+    let plain_imp = import(&plain, Format::Dxf, "plain", &serde_json::json!({}), &no_files).unwrap();
+    assert_eq!(imp.objects.len(), plain_imp.objects.len());
+}

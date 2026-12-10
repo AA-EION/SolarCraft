@@ -85,6 +85,10 @@ pub struct ReportTemplate {
     /// Section id to display name (replaces the built-in title in every language).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub section_names: BTreeMap<String, String>,
+    /// Report profile to the section ids in the order they should appear. Listed sections come first in
+    /// this order; sections not listed keep their built-in order after them; unknown ids are ignored.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub section_order: BTreeMap<String, Vec<String>>,
 }
 
 pub fn valid_color(text: &str) -> bool {
@@ -96,6 +100,10 @@ impl ReportTemplate {
         if self.name.trim().is_empty() { return Err("template name is required".into()); }
         for (label, color) in [("primary_color", &self.primary_color), ("accent_color", &self.accent_color)] {
             if let Some(c) = color { if !valid_color(c) { return Err(format!("{label} must look like #0f5c63")); } }
+        }
+        for (profile, ids) in &self.section_order {
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(dup) = ids.iter().find(|id| !seen.insert(id.as_str())) { return Err(format!("section_order for {profile} lists '{dup}' twice")); }
         }
         if let Some(logo) = &self.logo {
             if !matches!(logo.mime.as_str(), "image/png" | "image/jpeg") { return Err("logo must be PNG or JPEG".into()); }
@@ -149,6 +157,9 @@ pub struct ChartSpec {
     /// Fixed upper bound of the y axis (in the chart unit); automatic when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y_max: Option<f64>,
+    /// Channels switched off in the legend: kept in the spec but not drawn (series toggle of an interactive viewer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_channels: Vec<String>,
 }
 
 /// A PNG or JPEG kept in the project file (as a content-addressed blob) with a caption.

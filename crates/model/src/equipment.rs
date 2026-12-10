@@ -214,6 +214,49 @@ pub struct InverterSpec {
     pub unverified: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub datasheet_ref: String,
+    /// Efficiency curves at up to three DC voltages (ELEC-007), see [`VoltageEfficiency`]. When
+    /// present they replace the single curve and the linear voltage correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_efficiency: Option<VoltageEfficiency>,
+    /// The inverter can form the AC grid in an outage. Absent: only inverters with a battery port can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_forming: Option<bool>,
+}
+
+/// Part-load efficiency curves at up to three DC voltages, in the form of the CEC and Sandia
+/// inverter tests (minimum, nominal and maximum MPP voltage). The efficiency at an operating point
+/// interpolates linearly in the DC voltage between the curves and is held at the outer curve outside
+/// the voltage range. Each curve is `(P_dc / P_dc,nominal, efficiency)` with ascending load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoltageEfficiency {
+    pub curves: Vec<VoltageCurve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoltageCurve {
+    pub v_dc: f64,
+    pub curve: Vec<[f64; 2]>,
+}
+
+impl VoltageEfficiency {
+    pub fn valid(&self) -> bool {
+        (1..=3).contains(&self.curves.len())
+            && self.curves.windows(2).all(|w| w[1].v_dc > w[0].v_dc)
+            && self.curves.iter().all(|c| c.v_dc > 0.0 && !c.curve.is_empty()
+                && c.curve.windows(2).all(|w| w[1][0] > w[0][0]) && c.curve.iter().all(|k| k[0] > 0.0 && (0.0..=1.0).contains(&k[1])))
+    }
+
+    /// Efficiency at a load fraction and a DC voltage.
+    pub fn efficiency(&self, load: f64, v_dc: f64) -> f64 {
+        let at = |c: &VoltageCurve| curve_efficiency(&c.curve, load);
+        let (first, last) = (&self.curves[0], &self.curves[self.curves.len() - 1]);
+        if v_dc <= first.v_dc { return at(first); }
+        if v_dc >= last.v_dc { return at(last); }
+        let upper = self.curves.partition_point(|c| c.v_dc < v_dc);
+        let (lo, hi) = (&self.curves[upper - 1], &self.curves[upper]);
+        let t = (v_dc - lo.v_dc) / (hi.v_dc - lo.v_dc);
+        at(lo) + t * (at(hi) - at(lo))
+    }
 }
 
 /// Residual-current device type (IEC 60755 classification).
@@ -307,6 +350,9 @@ pub struct BatterySpec {
     pub unverified: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub datasheet_ref: String,
+    /// Optional cell-level model (lead-acid KiBaM/Peukert with ageing, or Li-ion equivalent circuit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_model: Option<crate::cellmodel::CellModel>,
 }
 
 /// Cells (or blocks) of a pack: `series` × `parallel` per string, `strings` in parallel.
@@ -388,6 +434,9 @@ pub struct BatteryInverterSpec {
     pub battery_i_max: Option<f64>,
     #[serde(default)]
     pub datasheet_ref: String,
+    /// Forms the AC grid in an outage. Absent: yes (battery inverters are backup-capable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_forming: Option<bool>,
 }
 
 /// A backup generator with its fuel-rate curve.
@@ -485,7 +534,7 @@ impl InverterSpec {
             battery_port: None,
             inputs: vec![], pdc_nominal_w: None, v_dc_nominal: None, phases: None, standby_w: None, transformer: None, unverified: Default::default(),
             catalog_ref: None, start_power_w: None, eta_change_per_100v: None, mpp_matching: None, mppt_interconnection: None, i_dc_max: None, i_sc_dc_max: None, dc_connectors: None, v_ac: None,
-            modules_per_unit: None, rcd_type: RcdType::TypeA, datasheet_ref: String::new(),
+            modules_per_unit: None, rcd_type: RcdType::TypeA, datasheet_ref: String::new(), voltage_efficiency: None, grid_forming: None,
         }
     }
 
@@ -526,6 +575,10 @@ impl InverterSpec {
 
     /// AC conversion efficiency at a DC input power (W) and DC voltage (V).
     pub fn efficiency_v(&self, pdc_w: f64, v_dc: Option<f64>) -> f64 {
+        if let (Some(curves), Some(voltage)) = (&self.voltage_efficiency, v_dc.filter(|v| *v > 0.0)) {
+            if pdc_w <= 0.0 { return 0.0; }
+            return curves.efficiency(pdc_w / self.pdc_nominal_w.unwrap_or_else(|| self.pdc0_w()), voltage).clamp(0.0, 1.0);
+        }
         let mut eta = self.efficiency(pdc_w);
         if let (Some(change), Some(nominal), Some(voltage)) =
             (self.eta_change_per_100v, self.v_dc_nominal, v_dc.filter(|voltage| *voltage > 0.0))
@@ -559,7 +612,7 @@ impl BatterySpec {
         BatterySpec { id: format!("generic-bat-lfp-{kwh}kwh"), manufacturer: "Generic".into(), model: format!("LFP battery {kwh} kWh"), provenance: Provenance::Generic,
             chemistry: Chemistry::Lfp, capacity_kwh: kwh, nominal_voltage_v: 204.8, soc_min_pct: 5.0, soc_max_pct: 100.0,
             p_charge_max_kw: kwh * 0.5, p_discharge_max_kw: kwh * 0.5, roundtrip_efficiency: 0.95, self_discharge_pct_per_month: 2.0, cycle_life: 6000.0,
-            cells: None, converter: None, unverified: Default::default(), datasheet_ref: String::new(), catalog_ref: None }
+            cells: None, converter: None, unverified: Default::default(), datasheet_ref: String::new(), catalog_ref: None, cell_model: None }
     }
 }
 
@@ -567,7 +620,7 @@ impl BatteryInverterSpec {
     pub fn generic(kw: f64) -> Self {
         BatteryInverterSpec { id: format!("generic-batinv-{kw}kw"), manufacturer: "Generic".into(), model: format!("battery inverter {kw} kW"), provenance: Provenance::Generic,
             p_ac_max_w: kw * 1000.0, efficiency_curve: vec![[0.05, 0.85], [0.10, 0.91], [0.20, 0.94], [0.50, 0.955], [1.0, 0.95]], standby_w: 5.0, datasheet_ref: String::new(),
-            catalog_ref: None, battery_v_min: None, battery_v_max: None, battery_i_max: None }
+            catalog_ref: None, battery_v_min: None, battery_v_max: None, battery_i_max: None, grid_forming: None }
     }
     pub fn efficiency(&self, p_w: f64) -> f64 { curve_efficiency(&self.efficiency_curve, p_w.abs() / self.p_ac_max_w) }
 }

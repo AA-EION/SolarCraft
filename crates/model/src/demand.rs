@@ -127,6 +127,38 @@ pub struct IslandPlan {
     /// system has no generator to measure it from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_fuel_per_kwh: Option<f64>,
+    /// Optional start-up, grid-forming idle and inverter replacement models (STO-012, SIM-016, ECO-012).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<IslandExtras>,
+}
+
+/// Start-up and transient behaviour that an hourly island simulation can represent, and the
+/// estimated inverter replacement of the off-grid economics. Every field defaults to "off".
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct IslandExtras {
+    /// Fuel burnt by each generator start (start-up and warm-up), in the generator's fuel unit.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub generator_start_fuel: f64,
+    /// Cost of each generator start beyond its fuel (starter and engine wear), in the project currency.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub generator_start_cost: f64,
+    /// No-load power of the grid-forming battery inverter while it supplies the island, W. It adds to
+    /// the converter's standby power, which also runs when the inverter forms the grid.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub forming_idle_w: f64,
+    /// Estimate the inverter replacement cost from the installed AC power when the economics give none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimate_inverter_replacement: bool,
+    /// Cost per kW of inverter AC power for that estimate (default 120 per kW, as in the grid-connected estimate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverter_cost_per_kw: Option<f64>,
+}
+
+impl IslandExtras {
+    pub fn valid(&self) -> bool {
+        [self.generator_start_fuel, self.generator_start_cost, self.forming_idle_w].iter().all(|v| v.is_finite() && (0.0..=1e7).contains(v))
+            && self.inverter_cost_per_kw.is_none_or(|v| v.is_finite() && (0.0..=1e6).contains(&v))
+    }
 }
 
 fn is_zero_u32(v: &u32) -> bool { *v == 0 }
@@ -142,6 +174,7 @@ impl IslandPlan {
             && (0.0..=1e12).contains(&self.generator_investment)
             && (0.0..=1e12).contains(&self.generator_replacement_cost) && self.generator_replacement_year <= 100
             && self.reference_fuel_per_kwh.is_none_or(|v| v.is_finite() && (0.0..=1e6).contains(&v))
+            && self.extras.as_ref().is_none_or(IslandExtras::valid)
     }
 }
 

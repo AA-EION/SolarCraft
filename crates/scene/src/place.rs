@@ -138,9 +138,19 @@ pub struct ModuleField {
     pub inverter_at: Option<V3>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::Source>,
+    /// High-water mark of module indexes handed out by manual edits, so a removed module's id is never reissued.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub module_seq: usize,
 }
 
+fn is_zero(n: &usize) -> bool { *n == 0 }
+
 impl ModuleField {
+    /// Next unused module index: past every present id and past any id handed out before.
+    pub fn next_module_index(&self) -> usize {
+        self.modules.iter().filter_map(|m| m.id.rsplit('/').next()?.strip_prefix('m')?.parse::<usize>().ok()).max().map_or(0, |m| m + 1).max(self.modules.len()).max(self.module_seq)
+    }
+
     /// Mean tilt and azimuth (clockwise from north) of the placed modules.
     pub fn orientation(&self) -> Option<(f64, f64)> {
         if self.modules.is_empty() { return None; }
@@ -172,7 +182,7 @@ impl Frame {
 
 /// Plan footprint (convex hull of the vertices) of objects that stand on a
 /// face, as keep-out polygons in the face frame.
-fn keepouts(scene: &Scene, roof: &Face, fr: &Frame) -> Vec<Vec<P2>> {
+pub(crate) fn keepouts(scene: &Scene, roof: &Face, fr: &Frame) -> Vec<Vec<P2>> {
     let Some(z) = mesh::plane_z(&roof.outer) else { return vec![] };
     // Project vertically onto the roof plane, then into the face frame.
     keepout_points(scene, roof).into_iter().map(|pts| hull(pts.iter().map(|p| fr.to2([p[0], p[1], z([p[0], p[1]])])).collect())).collect()
@@ -212,7 +222,7 @@ pub fn hull(mut p: Vec<P2>) -> Vec<P2> {
     h
 }
 
-fn roof_face(scene: &Scene, face_id: &str) -> Result<Face, String> {
+pub(crate) fn roof_face(scene: &Scene, face_id: &str) -> Result<Face, String> {
     let obj = face_id.split('/').next().unwrap_or("");
     let o = scene.object(obj).ok_or_else(|| format!("no object {obj} for face {face_id}"))?;
     mesh::faces(o).into_iter().find(|f| f.id == face_id).ok_or_else(|| format!("{obj} has no face {face_id}"))

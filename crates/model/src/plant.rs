@@ -302,6 +302,10 @@ pub struct StorageStrategy {
     pub maintenance: Option<MaintenanceCharge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimized: Option<OptimizedDispatch>,
+    /// PV-generator coupling: a DC-DC charge controller charges the battery directly from one
+    /// inverter unit's PV input; the battery discharges through its battery inverter (AC coupling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_controller: Option<crate::sysext::ChargeController>,
 }
 
 impl StorageStrategy {
@@ -545,6 +549,10 @@ pub struct CapacityTariff {
     /// Ratchet on the monthly demand charge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratchet: Option<DemandRatchet>,
+    /// Demand averaging interval in minutes (15 or 30). Applies when the base load is an imported
+    /// series with data at least that fine; otherwise (and when unset) demand is the hourly import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demand_interval_minutes: Option<u32>,
 }
 
 /// Billing demand = max(month's peak, `pct` % of the highest peak of the previous `months` months).
@@ -557,6 +565,7 @@ impl CapacityTariff {
         [self.annual_peak_per_kw, self.contracted_kw, self.contracted_price_per_kw_year, self.overrun_penalty_per_kw]
             .iter().all(|v| v.is_finite() && (0.0..=1e9).contains(v))
             && self.ratchet.is_none_or(|r| r.pct.is_finite() && (0.0..=100.0).contains(&r.pct) && (1..=12).contains(&r.months))
+            && self.demand_interval_minutes.is_none_or(|m| matches!(m, 15 | 30))
     }
 }
 

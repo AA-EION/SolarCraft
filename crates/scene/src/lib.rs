@@ -20,11 +20,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod cables;
+pub mod dem;
+pub mod geo;
 pub mod io;
 pub mod library;
+pub mod manual;
 pub mod mesh;
 pub mod place;
 pub mod shade;
+pub mod trace;
 pub mod rack;
 pub mod rear;
 pub mod shadeviz;
@@ -262,6 +266,10 @@ pub struct Scene {
     /// 3D cable routes and trays (LAY-019).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cables: Vec<cables::CableRoute>,
+    /// Sub-hourly shading time step in minutes (LAY-016): when set, the annual simulation traces sun positions
+    /// at this step inside every hour and averages them into the hour's beam shading factor. Off (hourly) by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading_step_min: Option<u32>,
     /// Counter behind new identifiers; never reused, so deleted IDs stay dead.
     #[serde(default)]
     pub next_id: u64,
@@ -269,7 +277,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(georef: Georef) -> Self {
-        Scene { version: SCENE_VERSION, georef, layers: vec![Layer { name: "default".into(), visible: true, locked: false }], objects: vec![], fields: vec![], cables: vec![], next_id: 1 }
+        Scene { version: SCENE_VERSION, georef, layers: vec![Layer { name: "default".into(), visible: true, locked: false }], objects: vec![], fields: vec![], cables: vec![], shading_step_min: None, next_id: 1 }
     }
     pub fn object(&self, id: &str) -> Option<&Object> { self.objects.iter().find(|o| o.id == id) }
     pub fn field(&self, id: &str) -> Option<&place::ModuleField> { self.fields.iter().find(|f| f.id == id) }
@@ -327,6 +335,21 @@ pub enum Edit {
     /// Replace a cable route (same id).
     UpdateCableRoute { route: cables::CableRoute },
     RemoveCableRoute { id: String },
+    /// Add a cable route whose path is found automatically on a roof face around obstacles (`cables::FaceRouting`).
+    AutoRouteCable { route: cables::CableRoute, routing: cables::FaceRouting },
+    /// Set (or with `null` clear) the sub-hourly shading step: 5, 10, 12, 15, 20 or 30 minutes.
+    SetShadingStep { minutes: Option<u32> },
+    /// Add one module at a plan point of the field's roof face (or the plane of the nearest rack/ground module).
+    /// Refused when it leaves the face (with the edge setback), touches a keep-out or overlaps a module. Clears the strings.
+    AddModule { field: String, at: P2, #[serde(default)] portrait: Option<bool>, #[serde(default)] rotate_deg: f64 },
+    /// Move a module to `to` (plan point) or by `dx`/`dy`, and rotate it by `rotate_deg` in its plane, with the same checks.
+    MoveModule { field: String, module: String, #[serde(default)] to: Option<P2>, #[serde(default)] dx: f64, #[serde(default)] dy: f64, #[serde(default)] rotate_deg: f64 },
+    /// Move corner `index` of a building footprint (roof outline) to `to`.
+    MoveVertex { id: String, index: usize, to: P2 },
+    /// Insert a corner after `index` (at the edge midpoint unless `at` is given).
+    InsertVertex { id: String, index: usize, #[serde(default)] at: Option<P2> },
+    /// Delete corner `index` (footprints keep at least three).
+    DeleteVertex { id: String, index: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -481,7 +504,7 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
                     None => s.mint("fld"),
                 };
                 touched.push(id.clone());
-                s.fields.push(place::ModuleField { id, name: name.clone(), array_id: array_id.clone(), mount: mount.clone(), module: module.clone(), layout: layout.clone(), modules: vec![], strings: vec![], inverter_at: None, source: source.clone() });
+                s.fields.push(place::ModuleField { id, name: name.clone(), array_id: array_id.clone(), mount: mount.clone(), module: module.clone(), layout: layout.clone(), modules: vec![], strings: vec![], inverter_at: None, source: source.clone(), module_seq: 0 });
             }
             Edit::UpdateField { id, name, array_id, mount, module, layout } => {
                 let f = s.fields.iter_mut().find(|f| &f.id == id).ok_or_else(|| err("NOT_FOUND", format!("no field {id}"), i))?;
@@ -511,6 +534,7 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
             Edit::RemoveModules { field, modules } => {
                 let f = s.fields.iter_mut().find(|f| &f.id == field).ok_or_else(|| err("NOT_FOUND", format!("no field {field}"), i))?;
                 for m in modules { if !f.modules.iter().any(|x| &x.id == m) { return Err(err("NOT_FOUND", format!("no module {m} in {field}"), i)); } }
+                f.module_seq = f.next_module_index();
                 f.modules.retain(|x| !modules.contains(&x.id));
                 f.strings.clear();
                 touched.push(field.clone());
@@ -547,11 +571,60 @@ pub fn apply(scene: &Scene, edits: &[Edit]) -> Result<(Scene, Vec<String>), Edit
                     *slot = r;
                 }
             }
+            Edit::AutoRouteCable { route, routing } => {
+                let mut r = route.clone();
+                r.auto = None;
+                r.path = routing.path(&s).map_err(|m| err("CABLE_ROUTE", m, i))?;
+                if r.id.is_empty() { r.id = s.mint("cab"); }
+                if r.id.contains('/') || s.cable(&r.id).is_some() || s.object(&r.id).is_some() || s.field(&r.id).is_some() { return Err(err("DUPLICATE_ID", format!("{} already exists", r.id), i)); }
+                touched.push(r.id.clone());
+                s.cables.push(r);
+            }
             Edit::RemoveCableRoute { id } => {
                 let n = s.cables.len();
                 s.cables.retain(|c| &c.id != id);
                 if s.cables.len() == n { return Err(err("NOT_FOUND", format!("no cable route {id}"), i)); }
                 touched.push(id.clone());
+            }
+            Edit::SetShadingStep { minutes } => {
+                if minutes.is_some_and(|m| !shade::SHADING_STEPS_MIN.contains(&m)) {
+                    return Err(err("INVALID_ARGUMENT", format!("the shading step must be one of {:?} minutes", shade::SHADING_STEPS_MIN), i));
+                }
+                s.shading_step_min = *minutes;
+            }
+            Edit::AddModule { field, at, portrait, rotate_deg } => {
+                let id = manual::add_module(&mut s, field, &manual::Spot { at: *at, portrait: *portrait, rotate_deg: *rotate_deg }).map_err(|(c, m)| err(c, m, i))?;
+                touched.push(field.clone());
+                touched.push(id);
+            }
+            Edit::MoveModule { field, module, to, dx, dy, rotate_deg } => {
+                manual::move_module(&mut s, field, module, *to, [*dx, *dy], *rotate_deg).map_err(|(c, m)| err(c, m, i))?;
+                touched.push(field.clone());
+                touched.push(module.clone());
+            }
+            Edit::MoveVertex { id, index, to } => {
+                if locked(&s, id) { return Err(err("LAYER_LOCKED", format!("{id} is on a locked layer"), i)); }
+                touched.push(id.clone());
+                touched.extend(manual::edit_vertex(&mut s, id, *index, manual::VertexOp::Move(*to)).map_err(|(c, m)| err(c, m, i))?);
+            }
+            Edit::InsertVertex { id, index, at } => {
+                if locked(&s, id) { return Err(err("LAYER_LOCKED", format!("{id} is on a locked layer"), i)); }
+                let at = match at {
+                    Some(p) => *p,
+                    None => match s.object(id).map(|o| &o.kind) {
+                        Some(Kind::Building { footprint, .. }) if *index < footprint.len() => { let (a, b) = (footprint[*index], footprint[(*index + 1) % footprint.len()]); [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] }
+                        Some(Kind::Building { .. }) => return Err(err("INVALID_ARGUMENT", format!("{id}: corner {index} does not exist"), i)),
+                        Some(_) => return Err(err("NOT_A_BUILDING", format!("{id} is not a building"), i)),
+                        None => return Err(err("NOT_FOUND", format!("no object {id}"), i)),
+                    },
+                };
+                touched.push(id.clone());
+                touched.extend(manual::edit_vertex(&mut s, id, *index, manual::VertexOp::Insert(at)).map_err(|(c, m)| err(c, m, i))?);
+            }
+            Edit::DeleteVertex { id, index } => {
+                if locked(&s, id) { return Err(err("LAYER_LOCKED", format!("{id} is on a locked layer"), i)); }
+                touched.push(id.clone());
+                touched.extend(manual::edit_vertex(&mut s, id, *index, manual::VertexOp::Delete).map_err(|(c, m)| err(c, m, i))?);
             }
             Edit::BindStringRoutes { array, bindings } => {
                 let mut proposed = std::collections::HashMap::new();
@@ -752,3 +825,5 @@ mod library_tests;
 mod shadeviz_tests;
 #[cfg(test)]
 mod cables_tests;
+#[cfg(test)]
+mod manual_tests;

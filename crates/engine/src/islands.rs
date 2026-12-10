@@ -97,6 +97,7 @@ fn merge(total: &mut EnergyResult, next: EnergyResult) {
         generator_to_load_kwh, ev_to_load_kwh, ev_to_grid_kwh, batt_charge_kwh, batt_charge_grid_kwh, batt_discharge_kwh, batt_to_grid_kwh,
         batt_conversion_loss_kwh, self_discharge_kwh, stored_delta_kwh, import_kwh, export_kwh, unserved_kwh, generator_kwh,
         generator_fuel, generator_starts, generator_hours, generator_charge_kwh, shed_noncritical_kwh,
-        self_consumption_rate, battery_full_cycles, battery_capacity_after_pct);
+        self_consumption_rate, battery_full_cycles, battery_capacity_after_pct,
+        transformer_loss_kwh, transformer_no_load_kwh, system_consumption_kwh, transfer_unserved_kwh, pv_blocked_outage_kwh);
     a.max_abs_residual_wh += b.max_abs_residual_wh;
 }

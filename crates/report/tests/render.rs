@@ -243,3 +243,38 @@ fn template_applies_to_every_profile() {
         }
     }
 }
+
+#[test]
+fn template_reorders_sections_per_profile_without_losing_any() {
+    let (p, r) = fixture();
+    let plain = build_view_for(&inp_for(&p, &r, Lang::En), ReportType::CustomerExtended);
+    let ids: Vec<&str> = plain.contents.iter().map(|s| s.id).collect();
+    assert!(ids.len() >= 3, "{ids:?}");
+    let (first, last) = (ids[0], *ids.last().unwrap());
+    // Move the last section to the front and the first to second place; an unknown id is ignored.
+    let t = solarcraft_model::report::ReportTemplate {
+        name: "Order".into(),
+        section_order: [("customer_extended".to_string(), vec![last.to_string(), "no_such_section".to_string(), first.to_string()])].into(),
+        ..Default::default()
+    };
+    let mut v = build_view_for(&inp_for(&p, &r, Lang::En), ReportType::CustomerExtended);
+    v.apply_template(&t).unwrap();
+    let after: Vec<&str> = v.contents.iter().map(|s| s.id).collect();
+    assert_eq!(&after[..2], &[last, first]);
+    let mut a = after.clone(); a.sort_unstable();
+    let mut b = ids.clone(); b.sort_unstable();
+    assert_eq!(a, b, "reordering never drops or adds a section");
+    assert_eq!(&after[2..], &ids[1..ids.len() - 1], "the other sections keep their built-in order");
+    assert!(pdf::render(&v, (2026, 11, 12)).unwrap().starts_with(b"%PDF-") && docx::render(&v).unwrap().starts_with(b"PK"));
+    // Another profile is untouched; a template without an order changes nothing.
+    let mut short = build_view_for(&inp_for(&p, &r, Lang::En), ReportType::CustomerShort);
+    let before: Vec<&str> = short.contents.iter().map(|s| s.id).collect();
+    short.apply_template(&t).unwrap();
+    assert_eq!(short.contents.iter().map(|s| s.id).collect::<Vec<_>>(), before);
+    // Duplicates are refused.
+    let dup = solarcraft_model::report::ReportTemplate { name: "Dup".into(), section_order: [("customer_short".to_string(), vec!["a".to_string(), "a".to_string()])].into(), ..Default::default() };
+    assert!(dup.validate().is_err());
+    // The setting round trips through JSON and is omitted when empty.
+    assert_eq!(serde_json::from_str::<solarcraft_model::report::ReportTemplate>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+    assert!(!serde_json::to_string(&solarcraft_model::report::ReportTemplate { name: "x".into(), ..Default::default() }).unwrap().contains("section_order"));
+}

@@ -22,6 +22,7 @@ mod metering;
 mod demand_minimum;
 mod bankability;
 mod sensitivity;
+pub mod subhourly_demand;
 pub use metering::MeteringBill;
 pub use bankability::{size_debt, Bankability, CashFlowInputs, DebtSizing, DscrYear};
 pub use sensitivity::{reconstruct, sensitivity, Sensitivity, SensitivityCurve, SensitivityPoint, SensitivitySpec, Variable};
@@ -335,9 +336,30 @@ pub(crate) fn cash_flow_phased_with(t: &Tariff, ec: &Economics, plant: &Plant, w
     let calc_for = |year: u32| calcs.iter().rev().find(|c| year >= c.start).unwrap_or(&calcs[0]);
     // Loans: the single legacy loan and the list.
     let loan_terms: Vec<LoanTerms> = ec.loan.iter().map(LoanTerms::from).chain(ec.loans.iter().cloned()).collect();
-    let schedules: Vec<loans::Schedule> = loan_terms.iter().map(|l| loans::schedule(l, investment, n)).collect();
-    let payout: f64 = schedules.iter().map(|s| s.payout).sum();
-    let withheld: f64 = schedules.iter().map(|s| s.withheld).sum();
+    // Operating items shared by the loan sculpting pass and the cash-flow loop.
+    let replacements = |y: u32| -> f64 {
+        let mut repl = 0.0;
+        if ec.inverter_replacement_year > 0 && y.is_multiple_of(ec.inverter_replacement_year) && y < n { repl += inv_repl; }
+        if ec.battery_replacement_year > 0 && y.is_multiple_of(ec.battery_replacement_year) && y < n { repl += bat_repl; }
+        // Residual value of the latest replacement at the end of the period (remaining-life share).
+        if y == n {
+            for (life, cost) in [(ec.inverter_replacement_year, inv_repl), (ec.battery_replacement_year, bat_repl)] {
+                if life > 0 && life < n { let last = (n - 1) / life * life; let rem = (last + life).saturating_sub(n) as f64 / life as f64; repl -= cost * rem; }
+            }
+        }
+        repl
+    };
+    let follow_up_at = |y: u32| -> f64 {
+        ec.follow_ups.iter().map(|f| {
+            (if f.year == y { f.cost() } else { 0.0 }) - if y == n && f.year <= n { f.cost() * f.residual_share(n) } else { 0.0 }
+        }).sum()
+    };
+    let om_at = |y: u32| investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1)
+        + ec.component_om.cost(y, plant.dc_kwp, plant.battery_kwh);
+    let degradation_factors = |y: u32| match yield_factors.filter(|f| y as usize <= f.pv.len()) {
+        Some(f) => (f.savings[y as usize - 1], f.export[y as usize - 1], f.pv[y as usize - 1]),
+        None => { let d = (1.0 - ec.degradation_pct_per_year / 100.0).powi(y as i32 - 1); (d, d, d) }
+    };
     // Taxes.
     let tax = &ec.tax;
     let taxes_on = tax.enabled;
@@ -361,6 +383,20 @@ pub(crate) fn cash_flow_phased_with(t: &Tariff, ec: &Economics, plant: &Plant, w
         }).sum()
     };
     let has_incentives = !ec.incentives.is_empty();
+    let cfads_for_sculpting: Vec<f64> = if loan_terms.iter().any(|l| matches!(l.repayment, solarcraft_model::economics::Repayment::Sculpted { .. })) {
+        (1..=n).map(|y| {
+            let (d_savings, d_export, d_energy) = degradation_factors(y);
+            let calc = calc_for(y);
+            let mut cf = calc.savings(y, d_savings) + calc.export_revenue(y, d_export) - om_at(y) - replacements(y) - follow_up_at(y);
+            if has_incentives {
+                cf += grant_at(y, false) + grant_at(y, true) + bonus_at(y, plant.pv_ac_kwh * d_energy);
+            }
+            cf - vat_effect(om_at(y) + replacements(y) + follow_up_at(y))
+        }).collect()
+    } else { vec![] };
+    let schedules: Vec<loans::Schedule> = loan_terms.iter().map(|l| loans::schedule_with_cfads(l, investment, n, &cfads_for_sculpting)).collect();
+    let payout: f64 = schedules.iter().map(|s| s.payout).sum();
+    let withheld: f64 = schedules.iter().map(|s| s.withheld).sum();
     let vat0 = vat_effect(investment);
     let depreciation = if taxes_on {
         let base = (investment + vat0 - ec.subsidy - grant_at(0, false)).max(0.0);
@@ -385,28 +421,13 @@ pub(crate) fn cash_flow_phased_with(t: &Tariff, ec: &Economics, plant: &Plant, w
     let mut pv_energy = 0.0;
     let mut cum = cf0;
     for y in 1..=n {
-        let d = (1.0 - ec.degradation_pct_per_year / 100.0).powi(y as i32 - 1);
-        let (d_savings, d_export, d_energy) = match yield_factors.filter(|f| y as usize <= f.pv.len()) {
-            Some(f) => (f.savings[y as usize - 1], f.export[y as usize - 1], f.pv[y as usize - 1]),
-            None => (d, d, d),
-        };
+        let (d_savings, d_export, d_energy) = degradation_factors(y);
         let calc = calc_for(y);
         let savings = calc.savings(y, d_savings);
         let export_revenue = calc.export_revenue(y, d_export);
-        let om = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1)
-            + ec.component_om.cost(y, plant.dc_kwp, plant.battery_kwh);
-        let mut repl = 0.0;
-        if ec.inverter_replacement_year > 0 && y % ec.inverter_replacement_year == 0 && y < n { repl += inv_repl; }
-        if ec.battery_replacement_year > 0 && y % ec.battery_replacement_year == 0 && y < n { repl += bat_repl; }
-        // Residual value of the latest replacement at the end of the period (remaining-life share).
-        if y == n {
-            for (life, cost) in [(ec.inverter_replacement_year, inv_repl), (ec.battery_replacement_year, bat_repl)] {
-                if life > 0 && life < n { let last = (n - 1) / life * life; let rem = (last + life).saturating_sub(n) as f64 / life as f64; repl -= cost * rem; }
-            }
-        }
-        let follow_up: f64 = ec.follow_ups.iter().map(|f| {
-            (if f.year == y { f.cost() } else { 0.0 }) - if y == n && f.year <= n { f.cost() * f.residual_share(n) } else { 0.0 }
-        }).sum();
+        let om = om_at(y);
+        let repl = replacements(y);
+        let follow_up: f64 = follow_up_at(y);
         let (mut loan, mut interest, mut principal) = (0.0, 0.0, 0.0);
         for s in &schedules {
             let flow = s.years[y as usize - 1];
@@ -645,7 +666,7 @@ mod tests {
         p.workflow.system = system;
         p.island_plan = Some(IslandPlan { minimum_generator_pct: 0.0, minimum_run_hours: 0, charge_battery: false, start_soc_pct: 0.0, stop_soc_pct: 0.0,
             fuel_price: 2.0, fuel_escalation_pct: 0.0, generator_investment: 1000.0, generator_replacement_year, generator_replacement_cost: 0.0,
-            estimate_replacements: estimate, reference_fuel_per_kwh: reference_fuel });
+            estimate_replacements: estimate, reference_fuel_per_kwh: reference_fuel, extras: None });
         p.economics = Economics { horizon_years: 10, discount_rate_pct: 0.0, cost_fixed: 0.0, cost_per_kwp: 0.0, cost_per_battery_kwh: 0.0,
             om_pct_of_investment: 0.0, ..Default::default() };
         let balance = crate::energy::Balance { generator_fuel: 100.0, generator_kwh: 400.0, load_kwh: 1000.0, load_served_kwh: 900.0, unserved_kwh: 100.0, ..Default::default() };
@@ -681,6 +702,35 @@ mod tests {
         let pv = island(0, false, Some(0.3), OffGrid);
         assert_eq!(pv.fuel_cost_total, 0.0);
         assert_eq!(pv.diesel_reference.unwrap().fuel_cost_total, 6000.0);
+    }
+
+    #[test]
+    fn off_grid_cost_estimates_the_inverter_replacement_and_charges_each_generator_start() {
+        use solarcraft_model::demand::{IslandExtras, IslandPlan};
+        let run = |extras: Option<IslandExtras>, inverter_cost: f64| {
+            let mut p = solarcraft_model::Project::new("p", "Island", 4.0, -74.0);
+            p.workflow.system = solarcraft_model::workflow::SystemType::OffGridGenerator;
+            p.island_plan = Some(IslandPlan { minimum_generator_pct: 0.0, minimum_run_hours: 0, charge_battery: false, start_soc_pct: 0.0, stop_soc_pct: 0.0,
+                fuel_price: 2.0, fuel_escalation_pct: 0.0, generator_investment: 1000.0, generator_replacement_year: 0, generator_replacement_cost: 0.0,
+                estimate_replacements: false, reference_fuel_per_kwh: None, extras });
+            p.economics = Economics { horizon_years: 10, discount_rate_pct: 0.0, cost_fixed: 0.0, cost_per_kwp: 0.0, cost_per_battery_kwh: 0.0,
+                om_pct_of_investment: 0.0, om_escalation_pct: 0.0, inverter_replacement_year: 6, inverter_replacement_cost: inverter_cost, ..Default::default() };
+            let balance = crate::energy::Balance { generator_fuel: 100.0, generator_kwh: 400.0, load_kwh: 1000.0, load_served_kwh: 900.0, generator_starts: 50, ..Default::default() };
+            (installed_inverter_kw(&p), island_cost(&p, 0.0, &balance, &[]).unwrap())
+        };
+        let (kw, plain) = run(None, 0.0);
+        assert!(kw > 1.0 && plain.inverter_replacement_estimated.is_none() && plain.replacement_cost_discounted == 0.0);
+        // Asking for the estimate prices the replacement at 120 per kW of inverter power in year 6.
+        let (_, estimated) = run(Some(IslandExtras { estimate_inverter_replacement: true, ..Default::default() }), 0.0);
+        assert!((estimated.inverter_replacement_estimated.unwrap() - 120.0 * kw).abs() < 1e-9);
+        assert!((estimated.years[5].replacements - 120.0 * kw).abs() < 1e-9);
+        // An entered cost always wins over the estimate.
+        let (_, entered) = run(Some(IslandExtras { estimate_inverter_replacement: true, inverter_cost_per_kw: Some(300.0), ..Default::default() }), 777.0);
+        assert!(entered.inverter_replacement_estimated.is_none() && entered.years[5].replacements == 777.0);
+        // 50 starts a year at 4 each add 200 to the yearly maintenance line.
+        let (_, started) = run(Some(IslandExtras { generator_start_cost: 4.0, ..Default::default() }), 0.0);
+        assert!(started.years.iter().all(|y| (y.maintenance - 200.0).abs() < 1e-9));
+        assert!((started.discounted_cost - plain.discounted_cost - 2000.0).abs() < 1e-9);
     }
 
     #[test]
@@ -786,6 +836,28 @@ mod tests {
     }
 
     #[test]
+    fn sculpted_repayment_holds_the_dscr_at_the_target_every_year() {
+        use solarcraft_model::economics::Repayment;
+        // CFADS 500 a year; debt service 500 / 1.25 = 400; sized debt = PV of 400 at 8 % over 4 years.
+        let sculpted = LoanTerms { name: "bank".into(), repayment: Repayment::Sculpted { target_dscr: 1.25 }, amount: 0.0, investment_share_pct: None, rate_pct: 8.0, years: 4, grace_years: 0, payout_pct: 100.0, payments_per_year: 1 };
+        assert!(sculpted.valid());
+        let r = simple(Economics { loans: vec![sculpted.clone()], ..Default::default() }, flat());
+        let b = r.bankability.as_ref().unwrap();
+        assert!(b.dscr.iter().all(|d| (d.dscr - 1.25).abs() < 1e-9 && (d.debt_service - 400.0).abs() < 1e-9), "{:?}", b.dscr);
+        let debt: f64 = (1..=4).map(|y| 400.0 / 1.08_f64.powi(y)).sum();
+        near(b.debt, debt);
+        // A tighter target gives less debt; the equity cash flow in year 0 pays the rest.
+        let tight = simple(Economics { loans: vec![LoanTerms { repayment: Repayment::Sculpted { target_dscr: 2.0 }, ..sculpted.clone() }], ..Default::default() }, flat());
+        assert!(tight.bankability.as_ref().unwrap().debt < debt);
+        near(tight.years[0].cash_flow, -1000.0 + tight.bankability.as_ref().unwrap().debt);
+        // Invalid targets are refused.
+        assert!(!LoanTerms { repayment: Repayment::Sculpted { target_dscr: 0.0 }, ..sculpted.clone() }.valid());
+        // The serialized form is a tagged object and the plain names keep working.
+        assert_eq!(serde_json::to_value(sculpted.repayment).unwrap(), serde_json::json!({"sculpted": {"target_dscr": 1.25}}));
+        assert_eq!(serde_json::from_value::<Repayment>(serde_json::json!("bullet")).unwrap(), Repayment::Bullet);
+    }
+
+    #[test]
     fn dscr_llcr_and_plcr_follow_the_debt_service() {
         // CFADS 500 a year (savings 400 + export 100); no loan means no bankability section.
         assert!(simple(Economics::default(), flat()).bankability.is_none());
@@ -875,6 +947,23 @@ pub struct IslandFinance {
     pub unserved_kwh_per_year: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diesel_reference: Option<DieselReference>,
+    /// Inverter replacement cost estimated from the installed inverter power (ECO-012), when the
+    /// economics give none and the island plan asks for the estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverter_replacement_estimated: Option<f64>,
+}
+
+/// Installed inverter AC power of an island project, kW: the PV inverter units and the AC battery
+/// inverters of every storage group and island.
+fn installed_inverter_kw(p: &solarcraft_model::Project) -> f64 {
+    use solarcraft_model::plant::Coupling;
+    let pv: f64 = solarcraft_model::derive::electrical(p).inverters.iter().filter_map(|u| p.library.inverter(&u.inverter_id)).map(|i| i.pac_max_w).sum();
+    let banks = p.storage_banks().chain(p.island_clusters.iter().map(|c| &c.storage));
+    let battery: f64 = banks.map(|bank| match &bank.coupling {
+        Coupling::AcCoupled { battery_inverter_id } => p.library.battery_inverter(battery_inverter_id).map_or(0.0, |b| b.p_ac_max_w * f64::from(bank.units.max(1))),
+        _ => 0.0,
+    }).sum();
+    (pv + battery) / 1000.0
 }
 
 /// Repeated representative-year dispatch. Fuel and maintenance prices escalate,
@@ -883,18 +972,18 @@ pub fn island_cost(p: &solarcraft_model::Project, dc_kwp: f64, balance: &crate::
     use solarcraft_model::demand::IslandPlan;
     let ec = &p.economics;
     // Generator plans with their fuel volume, output and requested load; plans without a generator for the reference.
-    struct Source<'a> { plan: &'a IslandPlan, fuel: f64, generator_kwh: f64, load_kwh: f64, generator: bool }
+    struct Source<'a> { plan: &'a IslandPlan, fuel: f64, generator_kwh: f64, load_kwh: f64, generator: bool, starts: f64 }
     let (capacity, sources): (f64, Vec<Source>) = if clusters.is_empty() {
         let plan = p.island_plan.as_ref()?;
         let capacity = p.storage.as_ref().and_then(|s| p.library.battery(&s.battery_id)
             .map(|b| b.capacity_kwh * f64::from(s.units))).unwrap_or(0.0);
         let generator = p.workflow.system == solarcraft_model::workflow::SystemType::OffGridGenerator;
-        (capacity, vec![Source { plan, fuel: balance.generator_fuel, generator_kwh: balance.generator_kwh, load_kwh: balance.load_kwh, generator }])
+        (capacity, vec![Source { plan, fuel: balance.generator_fuel, generator_kwh: balance.generator_kwh, load_kwh: balance.load_kwh, generator, starts: f64::from(balance.generator_starts) }])
     } else {
         let capacity = clusters.iter().map(|c| c.storage_kwh).sum();
         let sources = p.island_clusters.iter().zip(clusters).filter_map(|(config, result)| {
             config.controls.as_ref().map(|plan| Source { plan, fuel: result.balance.generator_fuel, generator_kwh: result.balance.generator_kwh,
-                load_kwh: result.balance.load_kwh, generator: result.fuel_unit.is_some() })
+                load_kwh: result.balance.load_kwh, generator: result.fuel_unit.is_some(), starts: f64::from(result.balance.generator_starts) })
         }).collect();
         (capacity, sources)
     };
@@ -906,6 +995,12 @@ pub fn island_cost(p: &solarcraft_model::Project, dc_kwp: f64, balance: &crate::
     let generator_replacement: Vec<(u32, f64)> = fuel.iter().filter(|s| s.plan.generator_replacement_year > 0).map(|s| {
         (s.plan.generator_replacement_year, if s.plan.generator_replacement_cost > 0.0 { s.plan.generator_replacement_cost } else { s.plan.generator_investment })
     }).collect();
+    // Estimated inverter replacement (ECO-012): only when asked for and the economics enter no cost.
+    let inverter_cost_estimate = sources.iter().filter_map(|s| s.plan.extras.as_ref()).find(|e| e.estimate_inverter_replacement)
+        .filter(|_| ec.inverter_replacement_cost <= 0.0)
+        .map(|e| e.inverter_cost_per_kw.unwrap_or(120.0) * installed_inverter_kw(p));
+    let inverter_cost = inverter_cost_estimate.unwrap_or(ec.inverter_replacement_cost);
+    let start_cost_per_year: f64 = fuel.iter().map(|s| s.plan.extras.as_ref().map_or(0.0, |e| e.generator_start_cost) * s.starts).sum();
     let n = ec.horizon_years;
     let replacements_in = |year: u32| -> f64 {
         let mut total = if estimate {
@@ -916,9 +1011,9 @@ pub fn island_cost(p: &solarcraft_model::Project, dc_kwp: f64, balance: &crate::
                 if year == n && life < n { v -= cost * ((n - 1) / life * life + life).saturating_sub(n) as f64 / life as f64; }
                 v
             };
-            periodic(ec.inverter_replacement_year, ec.inverter_replacement_cost) + periodic(ec.battery_replacement_year, battery_replacement)
+            periodic(ec.inverter_replacement_year, inverter_cost) + periodic(ec.battery_replacement_year, battery_replacement)
         } else {
-            (if year == ec.inverter_replacement_year { ec.inverter_replacement_cost } else { 0.0 })
+            (if year == ec.inverter_replacement_year { inverter_cost } else { 0.0 })
                 + if year == ec.battery_replacement_year { battery_replacement } else { 0.0 }
         };
         for &(life, cost) in &generator_replacement {
@@ -934,7 +1029,8 @@ pub fn island_cost(p: &solarcraft_model::Project, dc_kwp: f64, balance: &crate::
     let mut years = vec![];
     for year in 1..=ec.horizon_years {
         let fuel_cost: f64 = fuel.iter().map(|s| s.plan.fuel_price * s.fuel * (1.0 + s.plan.fuel_escalation_pct / 100.0).powi(year as i32 - 1)).sum();
-        let maintenance = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(year as i32 - 1);
+        let maintenance = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(year as i32 - 1)
+            + start_cost_per_year * (1.0 + ec.om_escalation_pct / 100.0).powi(year as i32 - 1);
         let replacements = replacements_in(year);
         let discount = discount_at(year);
         let discounted_cost = (fuel_cost + maintenance + replacements) / discount;
@@ -978,5 +1074,5 @@ pub fn island_cost(p: &solarcraft_model::Project, dc_kwp: f64, balance: &crate::
         discounted_served_kwh: energy, cost_per_served_kwh, years, lcoe_per_kwh: cost_per_served_kwh, fuel_cost_total: fuel_total,
         fuel_cost_discounted: fuel_discounted, replacement_cost_discounted: replacement_discounted,
         unserved_kwh_per_year: balance.unserved_kwh,
-        diesel_reference: reference.map(|mut r| { r.savings_discounted = r.discounted_cost - cost; r }) })
+        diesel_reference: reference.map(|mut r| { r.savings_discounted = r.discounted_cost - cost; r }), inverter_replacement_estimated: inverter_cost_estimate })
 }

@@ -103,13 +103,15 @@ impl Store {
     }
 
     fn decode(body: &str) -> Result<Project> {
-        let project: Project = serde_json::from_str(body)?;
+        let mut project: Project = serde_json::from_str(body)?;
         if project.schema_version > solarcraft_model::SCHEMA_VERSION {
             return Err(StoreError::NotAProject(format!(
                 "project schema {} requires a newer SolarCraft version (this version supports {})",
                 project.schema_version, solarcraft_model::SCHEMA_VERSION,
             )));
         }
+        // Older revisions load through serde defaults; the next save writes the current revision.
+        project.schema_version = project.schema_version.max(solarcraft_model::SCHEMA_VERSION);
         Ok(project)
     }
 
@@ -382,5 +384,32 @@ mod tests {
         assert!(matches!(store.undo(), Err(StoreError::NotAProject(_))));
         let saved: String = store.conn.query_row("SELECT body FROM project", [], |row| row.get(0)).unwrap();
         assert_eq!(saved, body);
+    }
+
+    #[test]
+    fn unknown_fields_of_a_supported_schema_survive_save_and_undo() {
+        let dir = std::env::temp_dir().join(format!("sc-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.solarcraft");
+        let mut store = Store::create(&path, &Project::new("x", "X", 47.0, 8.0)).unwrap();
+        let mut raw = serde_json::to_value(store.load().unwrap()).unwrap();
+        raw["future_section"] = serde_json::json!({"keep": [1, 2, {"deep": true}]});
+        raw["note_from_other_tool"] = serde_json::json!("hello");
+        store.conn.execute("UPDATE project SET body=?1 WHERE id=1", [raw.to_string()]).unwrap();
+        let mut p = store.load().unwrap();
+        assert_eq!(p.extra.len(), 2);
+        p.name.value = "Renamed".into();
+        store.save(&p, "rename").unwrap();
+        let again = serde_json::to_value(store.load().unwrap()).unwrap();
+        assert_eq!(again["future_section"], raw["future_section"]);
+        assert_eq!(again["note_from_other_tool"], raw["note_from_other_tool"]);
+        store.update("edit", |p| p.site.albedo.value = 0.3).unwrap();
+        assert_eq!(serde_json::to_value(store.load().unwrap()).unwrap()["future_section"], raw["future_section"]);
+        let prev = store.undo().unwrap().unwrap();
+        assert_eq!(prev.extra.len(), 2);
+        // Without unknown fields nothing extra is written.
+        let plain = serde_json::to_value(Project::new("y", "Y", 1.0, 2.0)).unwrap();
+        assert!(plain.get("extra").is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

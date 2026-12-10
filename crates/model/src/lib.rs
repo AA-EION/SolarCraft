@@ -29,6 +29,8 @@ pub mod phases;
 pub mod devices;
 pub mod bom;
 pub mod simmodels;
+pub mod sysext;
+pub mod cellmodel;
 pub use simmodels::{CellTemperatureModel, DiffuseModel, IamModel};
 
 use serde::{Deserialize, Serialize};
@@ -280,8 +282,12 @@ impl Mounting {
     }
 }
 
+fn legacy_mounting() -> Field<Mounting> { Field::default(Mounting::OpenRack) }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimulationSettings {
+    /// Files of schema 1 have no mounting; their Faiman coefficients are the open-rack ones.
+    #[serde(default = "legacy_mounting")]
     pub mounting: Field<Mounting>,
     pub transposition: Field<TranspositionModel>,
     #[serde(default)]
@@ -342,6 +348,9 @@ pub struct Project {
     pub losses: Losses,
     pub simulation: SimulationSettings,
     pub weather: Option<WeatherRef>,
+    /// Recorded correction of the weather (monthly GHI targets, temperature offset, albedo override); see `weather_correct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_correction: Option<climate::WeatherCorrection>,
     /// Additional weather years for inter-annual variability (not used by the default run).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weather_years: Vec<climate::WeatherYearRef>,
@@ -408,6 +417,15 @@ pub struct Project {
     /// Report-only settings (emission factor, carpet plots, pictures); not part of the simulation inputs.
     #[serde(default)]
     pub report: report::ReportSettings,
+    /// Optional system-level models: MV transformer, monitoring and tracker consumption, backup
+    /// transfer time and grid-forming check, heat-pump cooling. Off by default.
+    #[serde(default, skip_serializing_if = "sysext::SystemExtras::is_default")]
+    pub plant_extras: sysext::SystemExtras,
+    /// Unknown top-level fields of a supported schema revision (written by a
+    /// newer patch release or another tool). Kept verbatim and written back on
+    /// save so a round trip never drops them; never read by the engine.
+    #[serde(flatten, default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Project {
@@ -442,11 +460,11 @@ impl Project {
                 mismatch_pct: Field::default(1.0), dc_wiring_pct: Field::default(1.5), ac_wiring_pct: Field::default(0.5), availability_pct: Field::default(0.0),
             },
             simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None, sub_hourly: None, lifetime: None, snow: None },
-            weather: None, weather_years: vec![], uncertainty: None,
+            weather: None, weather_correction: None, weather_years: vec![], uncertainty: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
             additional_storage: vec![], consumer_loads: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
-            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(), ac_phases: Default::default(),
+            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(), ac_phases: Default::default(), plant_extras: Default::default(), extra: Default::default(),
         };
         derive::derive(&mut p);
         p

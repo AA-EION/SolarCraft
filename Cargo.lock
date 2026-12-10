@@ -2951,6 +2951,7 @@ dependencies = [
  "solarcraft-ingetrazo",
  "solarcraft-pv",
  "solarcraft-shading",
+ "tiff",
 ]
 
 [[package]]

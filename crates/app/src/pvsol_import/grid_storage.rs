@@ -217,7 +217,7 @@ fn prepare(project: &Project, root: Node<'_, '_>, node: Node<'_, '_>, db: &Value
         cells: Some(cells), converter: None,
         unverified: json!({"boost_soc": [system["SocBoostStart"], system["SocBoostEnd"]], "float_soc_start": system["SocFloatStart"]})
             .as_object().unwrap().clone(),
-        datasheet_ref: String::new(),
+        datasheet_ref: String::new(), cell_model: None,
     };
     let (coupling, hybrid_port) = if ac {
         if xml_dc || xml_link {

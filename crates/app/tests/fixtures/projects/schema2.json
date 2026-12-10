@@ -1,0 +1,290 @@
+{
+ "schema_version": 2,
+ "id": "prj-18eff3573c6c6b0e",
+ "name": {
+  "value": "Corpus house",
+  "origin": "user"
+ },
+ "customer": {
+  "name": "",
+  "address": "",
+  "email": "",
+  "phone": "",
+  "notes": ""
+ },
+ "mode": "easy",
+ "site": {
+  "name": {
+   "value": "",
+   "origin": "default"
+  },
+  "latitude": {
+   "value": 47.0,
+   "origin": "user"
+  },
+  "longitude": {
+   "value": 8.0,
+   "origin": "user"
+  },
+  "elevation": {
+   "value": 0.0,
+   "origin": "default"
+  },
+  "albedo": {
+   "value": 0.2,
+   "origin": "default"
+  },
+  "utc_offset_h": null
+ },
+ "arrays": [
+  {
+   "id": "array-1",
+   "name": {
+    "value": "Array 1",
+    "origin": "default"
+   },
+   "tilt": {
+    "value": 41.0,
+    "origin": "derived"
+   },
+   "azimuth": {
+    "value": 180.0,
+    "origin": "derived"
+   },
+   "target_kwp": {
+    "value": 9.999,
+    "origin": "derived"
+   },
+   "module_id": {
+    "value": "generic-mod-400-mono",
+    "origin": "default"
+   },
+   "modules_per_string": {
+    "value": 5,
+    "origin": "derived"
+   },
+   "strings": {
+    "value": 5,
+    "origin": "derived"
+   },
+   "inverter_id": {
+    "value": "generic-inv-8kw",
+    "origin": "derived"
+   },
+   "inverter_count": {
+    "value": 1,
+    "origin": "derived"
+   },
+   "roof": null
+  }
+ ],
+ "losses": {
+  "soiling_pct": {
+   "value": 2.0,
+   "origin": "default"
+  },
+  "module_quality_pct": {
+   "value": 0.0,
+   "origin": "default"
+  },
+  "lid_pct": {
+   "value": 1.0,
+   "origin": "default"
+  },
+  "mismatch_pct": {
+   "value": 1.0,
+   "origin": "default"
+  },
+  "dc_wiring_pct": {
+   "value": 1.5,
+   "origin": "default"
+  },
+  "ac_wiring_pct": {
+   "value": 0.5,
+   "origin": "default"
+  },
+  "availability_pct": {
+   "value": 0.0,
+   "origin": "default"
+  }
+ },
+ "simulation": {
+  "mounting": {
+   "value": "roof_mounted",
+   "origin": "derived"
+  },
+  "transposition": {
+   "value": "perez",
+   "origin": "default"
+  },
+  "pv_model": "single_diode",
+  "faiman_u0": {
+   "value": 24.691358024691358,
+   "origin": "derived"
+  },
+  "faiman_u1": {
+   "value": 0.0,
+   "origin": "derived"
+  }
+ },
+ "weather": null,
+ "library": {
+  "modules": [
+   {
+    "catalog_ref": null,
+    "id": "generic-mod-400-mono",
+    "manufacturer": "Generic",
+    "model": "400 W mono 72-cell",
+    "provenance": "generic",
+    "technology": "mono-c-Si",
+    "cells_in_series": 72,
+    "length_m": 2.0,
+    "width_m": 1.0,
+    "v_oc": 48.9,
+    "i_sc": 10.6,
+    "v_mp": 40.4,
+    "i_mp": 9.9,
+    "alpha_sc": 0.0053,
+    "beta_voc": -0.14,
+    "gamma_pmp": -0.36,
+    "model_params": {
+     "i_l_ref": 10.616445186288114,
+     "i_o_ref": 3.822767782975944e-11,
+     "r_s": 0.2819255575401538,
+     "r_sh_ref": 181.7194944061947,
+     "a_ref": 1.8576068964200478,
+     "adjust": 5.222600953264536,
+     "fit_exact": true,
+     "fit_acceptable": true,
+     "pmp_rel_err": -9.266403914703178e-14,
+     "gamma_abs_err": -4.634070904785403e-13,
+     "beta_voc_abs_err": -0.0071719518814431504,
+     "low_light_pmp_rel_err": null
+    },
+    "max_system_voltage_v": 1000.0,
+    "bypass_diodes": 3,
+    "bypass_diode_voltage_v": null,
+    "half_cell": false,
+    "voc_initial_increase": null,
+    "requires_transformer_inverter": false,
+    "nameplate_w": null,
+    "description": "",
+    "bifaciality": null,
+    "low_light": null,
+    "thickness_m": null,
+    "weight_kg": null,
+    "datasheet_ref": ""
+   }
+  ],
+  "inverters": [
+   {
+    "catalog_ref": null,
+    "id": "generic-inv-8kw",
+    "manufacturer": "Generic",
+    "model": "string inverter 8 kW",
+    "provenance": "generic",
+    "pac_max_w": 8000.0,
+    "eta_nominal": 0.965,
+    "mppt_v_min": 160.0,
+    "mppt_v_max": 850.0,
+    "v_dc_max": 1000.0,
+    "mppt_count": 3,
+    "i_max_per_mppt": 32.0,
+    "night_w": 1.0,
+    "pdc_max_w": null,
+    "efficiency_curve": [],
+    "battery_port": null,
+    "inputs": [],
+    "pdc_nominal_w": null,
+    "v_dc_nominal": null,
+    "phases": null,
+    "standby_w": null,
+    "transformer": null,
+    "start_power_w": null,
+    "eta_change_per_100v": null,
+    "mpp_matching": null,
+    "mppt_interconnection": null,
+    "i_dc_max": null,
+    "i_sc_dc_max": null,
+    "dc_connectors": null,
+    "v_ac": null,
+    "datasheet_ref": ""
+   }
+  ],
+  "batteries": [],
+  "battery_inverters": [],
+  "generators": []
+ },
+ "electrical": {
+  "manual": false,
+  "inverters": []
+ },
+ "grid": {
+  "feed_in": "surplus",
+  "export_limit_kw": null,
+  "phases": 1,
+  "voltage_v": 230.0
+ },
+ "loads": {
+  "profile": {
+   "kind": "none"
+  },
+  "annual_kwh": 4000.0,
+  "critical_fraction": 0.3
+ },
+ "storage": null,
+ "hourly_cables": {
+  "dc_pct": null,
+  "ac_pct": null,
+  "routed": []
+ },
+ "ev": null,
+ "fleet": null,
+ "heating": null,
+ "heat_store": null,
+ "island_plan": null,
+ "island_clusters": [],
+ "tariff": {
+  "name": "Flat tariff",
+  "currency": "EUR",
+  "import_price": 0.3,
+  "tou": [],
+  "export": {
+   "kind": "fixed",
+   "price": 0.08
+  },
+  "fixed_per_month": 0.0,
+  "demand_charge_per_kw_month": 0.0,
+  "import_escalation_pct": 2.0,
+  "export_escalation_pct": 0.0,
+  "zones": null,
+  "catalog_ref": null
+ },
+ "economics": {
+  "horizon_years": 20,
+  "discount_rate_pct": 4.0,
+  "cost_fixed": 1500.0,
+  "cost_per_kwp": 1100.0,
+  "cost_per_battery_kwh": 450.0,
+  "om_pct_of_investment": 1.0,
+  "om_escalation_pct": 2.0,
+  "inverter_replacement_year": 13,
+  "inverter_replacement_cost": 0.0,
+  "battery_replacement_year": 12,
+  "battery_replacement_cost": 0.0,
+  "degradation_pct_per_year": 0.4,
+  "subsidy": 0.0,
+  "loan": null
+ },
+ "variants": [],
+ "report": {
+  "grid_co2_g_per_kwh": 480.0,
+  "show_co2_equivalents": true,
+  "car_g_co2_per_km": 120.0,
+  "tree_kg_co2_per_year": 21.0,
+  "heatmap_channels": [
+   "pv_ac"
+  ],
+  "pictures": []
+ }
+}

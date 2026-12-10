@@ -69,6 +69,11 @@ pub struct Sensitivity {
     pub notes: Vec<String>,
 }
 
+impl SensitivityPoint {
+    /// The point of a cash flow computed for `step`.
+    pub fn of(step: f64, f: &Finance) -> Self { point(step, f) }
+}
+
 fn point(step: f64, f: &Finance) -> SensitivityPoint { SensitivityPoint { step, npv: f.npv, irr_pct: f.irr_pct, payback_years: f.payback_years, lcoe_per_kwh: f.lcoe_per_kwh } }
 
 fn retotal(b: &mut Bill) { b.total = b.energy + b.demand + b.fixed + b.minimum_charge + b.capacity - b.export_credit; }
@@ -164,6 +169,22 @@ pub fn reconstruct(p: &Project, f: &Finance, plant: Plant) -> Result<CashFlowInp
         return Err("the stored simulation results no longer match the economics; run the simulation again".into());
     }
     Ok(inputs)
+}
+
+impl Sensitivity {
+    /// Replace the yield curve by points from full re-simulations (`resimulate: true`): each
+    /// `(step, finance)` is the cash flow of a run with the yield changed by `step` percent.
+    /// The base point is kept at step zero.
+    pub fn set_resimulated_yield(&mut self, runs: &[(f64, SensitivityPoint)]) {
+        self.curves.retain(|c| c.variable != Variable::Yield);
+        let mut points: Vec<SensitivityPoint> = runs.iter().filter(|(s, _)| *s != 0.0).map(|(_, p)| p.clone()).collect();
+        points.push(self.base.clone());
+        points.sort_by(|a, b| a.step.total_cmp(&b.step));
+        let (low, high) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p.npv), h.max(p.npv)));
+        self.curves.push(SensitivityCurve { variable: Variable::Yield, unit: Variable::Yield.unit().into(), npv_low: low, npv_high: high, npv_swing: high - low, points });
+        self.curves.sort_by(|a, b| b.npv_swing.total_cmp(&a.npv_swing));
+        self.notes.push("The yield curve re-runs the simulation with the irradiance scaled by the step, so dispatch, clipping, battery use and self-consumption respond; the other curves rescale the stored bills.".into());
+    }
 }
 
 /// Sensitivity curves of the stored cash flow.

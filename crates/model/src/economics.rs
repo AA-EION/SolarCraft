@@ -103,7 +103,7 @@ impl Taxes {
 
 // ---------------------------------------------------------------- loans
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Repayment {
     /// Constant payment (interest plus principal).
@@ -113,6 +113,11 @@ pub enum Repayment {
     EqualPrincipal,
     /// Interest only, the whole principal falls due at the end of the term.
     Bullet,
+    /// Sculpted: each year's debt service is the year's CFADS (owner's operating cash flow before
+    /// income tax and debt service) divided by `target_dscr`; the principal is what remains after
+    /// interest. A nominal amount of zero sizes the loan to the debt the CFADS can carry over the
+    /// repayment years. Annual payments; the last year repays any remaining balance.
+    Sculpted { target_dscr: f64 },
 }
 
 fn full_payout() -> f64 { 100.0 }
@@ -157,6 +162,7 @@ impl LoanTerms {
             && self.investment_share_pct.is_none_or(|s| ok(s, 0.0, 1000.0))
             && (1..=100).contains(&self.years) && self.grace_years < self.years
             && matches!(self.payments_per_year, 1 | 2 | 4 | 12)
+            && match self.repayment { Repayment::Sculpted { target_dscr } => target_dscr.is_finite() && (0.5..=100.0).contains(&target_dscr), _ => true }
     }
 }
 

@@ -12,6 +12,9 @@
 //!   the kWh values in shortest round-trip form; `import` reads those header lines back, so a profile
 //!   survives export and import with identical values and metadata. Explicit parameters override
 //!   header lines.
+//! * **Monthly totals.** `monthly` scales a profile shape (a built-in shape or a stored profile) so that
+//!   every calendar month adds up to the entered kWh, keeping the shape within each month, and stores
+//!   the result as a new user profile that `apply` then uses like any other.
 //! * `apply` puts a profile into a project as its base load, an island's load or a consumer's load.
 //!   Applying changes the project (one undoable edit) and nothing else.
 use crate::{e, Result};
@@ -172,6 +175,54 @@ pub fn export(db: &Path, id: &str, output: &Path) -> Result<Value> {
     Ok(json!({"file": output, "values": values.len(), "sha256": m["sha256"]}))
 }
 
+/// Days per month of the non-leap reference year.
+const MONTH_DAYS: [usize; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/// Scale `values` (kWh per interval of `step_minutes`, a full non-leap year) so that every month sums to
+/// its entry of `monthly_kwh`. The shape inside a month is kept; a month with a target but no shape energy
+/// is an error.
+pub fn scale_to_monthly(values: &[f64], step_minutes: u32, monthly_kwh: &[f64]) -> Result<Vec<f64>> {
+    if monthly_kwh.len() != 12 || monthly_kwh.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return Err(e("INVALID_ARGUMENT", "monthly_kwh must hold 12 non-negative numbers (January to December)"));
+    }
+    let per_hour = (60 / step_minutes.max(1)) as usize;
+    if values.len() != 8760 * per_hour { return Err(e("INVALID_ARGUMENT", "the profile must cover a full non-leap year")); }
+    let mut month_end = [0usize; 12];
+    let mut hours = 0;
+    for (m, d) in MONTH_DAYS.iter().enumerate() { hours += d * 24; month_end[m] = hours * per_hour; }
+    let month_of = |i: usize| month_end.iter().position(|end| i < *end).unwrap_or(11);
+    let mut sums = [0.0; 12];
+    for (i, v) in values.iter().enumerate() { sums[month_of(i)] += v; }
+    for (m, target) in monthly_kwh.iter().enumerate() {
+        if *target > 0.0 && sums[m] <= 0.0 { return Err(e("INVALID_ARGUMENT", format!("month {} has no consumption in the shape, so it cannot be scaled to {target} kWh", m + 1))); }
+    }
+    Ok(values.iter().enumerate().map(|(i, v)| { let m = month_of(i); if sums[m] > 0.0 { v * monthly_kwh[m] / sums[m] } else { 0.0 } }).collect())
+}
+
+/// Store a profile shape scaled to 12 monthly totals as a new user profile. `shape` is a built-in id
+/// (`builtin:residential`) or the id of a stored profile.
+pub fn monthly(db: &Path, shape: &str, monthly_kwh: &[f64], meta: &Meta) -> Result<Value> {
+    let (values, step, shape_name, local_year) = if let Some(kind) = builtin_by_id(shape) {
+        // Wh per hour of a 1000 kWh year; only the shape matters.
+        let hourly = solarcraft_engine::loads::synthetic(kind, 1000.0, 47.0);
+        (hourly.iter().map(|w| w / 1000.0).collect::<Vec<_>>(), 60u32, builtin(kind).1.to_string(), None)
+    } else {
+        let (m, v) = load(db, shape)?;
+        (v, m["step_minutes"].as_u64().unwrap_or(60) as u32, m["name"].as_str().unwrap_or(shape).to_string(), m["local_year"].as_i64())
+    };
+    let scaled = scale_to_monthly(&values, step, monthly_kwh)?;
+    let name = meta.name.clone().unwrap_or_else(|| format!("{shape_name} scaled to monthly totals"));
+    let mut text = format!("# {SCHEMA}\n# unit: kWh\n# step_minutes: {step}\n");
+    if let Some(y) = local_year { text.push_str(&format!("# local_year: {y}\n")); }
+    for v in &scaled { text.push_str(&format!("{v}\n")); }
+    let mut meta = meta.clone();
+    meta.name = Some(name.clone());
+    meta.unit = Some("kwh".into());
+    if meta.description.is_none() { meta.description = Some(format!("Shape of {shape_name}; monthly totals {}", monthly_kwh.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(", "))); }
+    if meta.tags.is_none() { meta.tags = Some(vec!["monthly-totals".into()]); }
+    import_text(db, &text, &format!("{name}.csv"), &meta, 0.0)
+}
+
 /// Apply a profile to a project. Built-in shapes set the project's synthetic profile (`annual_kwh`
 /// optional, base load only); user profiles store the series as the base load, `island` load or
 /// `consumer` load.
@@ -186,7 +237,7 @@ pub fn apply(db: &Path, project: &Path, id: &str, annual_kwh: Option<f64>, islan
         return Ok(json!({"applied": id, "annual_kwh": p.loads.annual_kwh, "kind": "synthetic"}));
     }
     let (meta, values) = load(db, id)?;
-    let series = crate::load_import::Series { values, step_minutes: meta["step_minutes"].as_u64().unwrap_or(60) as u32, local_year: meta["local_year"].as_i64().map(|y| y as i32) };
+    let series = crate::load_import::Series { values, step_minutes: meta["step_minutes"].as_u64().unwrap_or(60) as u32, local_year: meta["local_year"].as_i64().map(|y| y as i32), leap: None };
     let mut r = crate::plant_ops::apply_series(project, series, meta["name"].as_str().unwrap_or(id), island, consumer)?;
     r["applied"] = json!(id);
     Ok(r)
@@ -195,6 +246,31 @@ pub fn apply(db: &Path, project: &Path, id: &str, annual_kwh: Option<f64>, islan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monthly_totals_scale_the_shape_month_by_month() {
+        let dir = std::env::temp_dir().join(format!("sc-consumption-monthly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("m.sqlite");
+        let totals = [500.0, 450.0, 400.0, 350.0, 300.0, 250.0, 250.0, 260.0, 300.0, 350.0, 420.0, 520.0];
+        let s = monthly(&db, "builtin:residential", &totals, &Meta { name: Some("Bills".into()), ..Meta::default() }).unwrap();
+        assert!((s["annual_kwh"].as_f64().unwrap() - totals.iter().sum::<f64>()).abs() < 1e-6);
+        assert_eq!(s["name"], "Bills");
+        let (_, values) = load(&db, s["id"].as_str().unwrap()).unwrap();
+        let mut start = 0;
+        for (m, days) in MONTH_DAYS.iter().enumerate() {
+            let sum: f64 = values[start..start + days * 24].iter().sum();
+            assert!((sum - totals[m]).abs() < 1e-6, "month {m}: {sum}");
+            start += days * 24;
+        }
+        // A stored profile works as the shape too, at its own resolution; the shape inside a month is kept.
+        let again = monthly(&db, s["id"].as_str().unwrap(), &[100.0; 12], &Meta::default()).unwrap();
+        let (_, scaled) = load(&db, again["id"].as_str().unwrap()).unwrap();
+        assert!((scaled[0] / values[0] - 100.0 / totals[0]).abs() < 1e-9);
+        assert!(monthly(&db, "builtin:flat", &[1.0; 11], &Meta::default()).is_err());
+        assert!(scale_to_monthly(&[0.0; 8760], 60, &[1.0; 12]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn csv_round_trip_is_lossless_and_search_finds_metadata() {

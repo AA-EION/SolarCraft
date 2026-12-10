@@ -448,6 +448,7 @@ fn plant_issues(p: &Project, push: &mut Push) {
     if p.heat_store.as_ref().is_some_and(|store| !store.valid() || p.heating.is_none()) {
         push("HEAT_STORE", Severity::Error, "/heat_store".into(), "Thermal storage requires valid capacity, heat limits and a configured heat pump.".into());
     }
+    extras_issues(p, push);
     if let Some(plan) = p.island_plan.as_ref().filter(|_| system.islanded() && p.island_clusters.is_empty()) {
         if !plan.valid() || p.economics.horizon_years == 0 || p.economics.horizon_years > 50
             || !(-99.0..=100.0).contains(&p.economics.discount_rate_pct) {
@@ -647,6 +648,64 @@ fn validate_strategy(st: &crate::plant::Storage, base: &str, banks: bool, island
         }
         if sg.delayed_charge.is_some() || !matches!(st.grid_service, GridService::None) || islanded {
             push("STORAGE_STRATEGY_CONFLICT", Severity::Error, format!("{base}/strategy/optimized"), "Optimised dispatch replaces delayed charging and grid services and needs a grid connection; switch those off.".into());
+        }
+    }
+}
+
+/// Optional system-level and cell-level models (ELEC-007/008/012, STO-001/003/008/010).
+fn extras_issues(p: &Project, push: &mut Push) {
+    use crate::plant::Coupling;
+    let x = &p.plant_extras;
+    if x.transformer.as_ref().is_some_and(|t| !t.valid()) {
+        push("TRANSFORMER", Severity::Error, "/plant_extras/transformer".into(), "A transformer needs a positive rating and no-load and load losses of at most 10 % of the rating.".into());
+    }
+    if x.consumption.as_ref().is_some_and(|c| !c.valid()) {
+        push("SYSTEM_CONSUMPTION", Severity::Error, "/plant_extras/consumption".into(), "Monitoring and tracker consumption must be finite and non-negative.".into());
+    }
+    if x.backup.as_ref().is_some_and(|b| !b.valid()) {
+        push("BACKUP_BEHAVIOUR", Severity::Error, "/plant_extras/backup".into(), "The backup transfer time must be between 0 and 3600 s.".into());
+    }
+    if x.cooling.as_ref().is_some_and(|c| !c.valid()) {
+        push("COOLING", Severity::Error, "/plant_extras/cooling".into(), "Check the cooling set point (15-35 C), load, capacity, EER (1-12) and the daily hours.".into());
+    }
+    if x.backup.is_some() || p.storage_banks().any(|s| !s.outages.is_empty()) {
+        let forming = p.storage_banks().any(|bank| match &bank.coupling {
+            Coupling::Integrated => true,
+            Coupling::AcCoupled { battery_inverter_id } => p.library.battery_inverter(battery_inverter_id).is_some_and(|b| b.grid_forming.unwrap_or(true)),
+            Coupling::DcHybrid { unit_id } => crate::derive::electrical(p).inverters.iter().find(|u| &u.id == unit_id)
+                .and_then(|u| p.library.inverter(&u.inverter_id)).is_some_and(|i| i.grid_forming.unwrap_or(i.battery_port.is_some())),
+        });
+        if !forming && p.storage_banks().any(|s| !s.outages.is_empty()) && !p.workflow.system.islanded() {
+            push("BACKUP_NO_GRID_FORMING", Severity::Warning, "/storage/coupling".into(),
+                "No grid-forming device (battery inverter, hybrid inverter or integrated system) can supply the outage, so PV cannot operate in it. Set plant_extras.backup.require_grid_forming to model the lost PV energy.".into());
+        }
+    }
+    for (i, inv) in p.library.inverters.iter().enumerate() {
+        if inv.voltage_efficiency.as_ref().is_some_and(|v| !v.valid()) {
+            push("INVERTER_VOLTAGE_EFFICIENCY", Severity::Error, format!("/library/inverters/{i}/voltage_efficiency"), "Voltage-dependent efficiency needs one to three curves with ascending DC voltage, ascending load fractions and efficiencies from 0 to 1.".into());
+        }
+    }
+    for (i, b) in p.library.batteries.iter().enumerate() {
+        let invalid = match &b.cell_model {
+            Some(crate::cellmodel::CellModel::LeadAcid(l)) => !l.valid(),
+            Some(crate::cellmodel::CellModel::Ecm(e)) => !e.valid(),
+            None => false,
+        };
+        if invalid {
+            push("BATTERY_CELL_MODEL", Severity::Error, format!("/library/batteries/{i}/cell_model"), "Check the cell model parameters against their documented ranges (Peukert exponent, KiBaM c and k, efficiencies, Wohler curve, OCV table, resistance, C-rates).".into());
+        }
+        if b.cell_model.is_some() && !p.additional_storage.is_empty() && p.storage_banks().any(|s| s.battery_id == b.id) {
+            push("BATTERY_CELL_MODEL_BANKS", Severity::Warning, format!("/library/batteries/{i}/cell_model"), "Cell models apply fully to a single battery group; with several groups only their power limits and ageing apply.".into());
+        }
+    }
+    if let Some(st) = &p.storage {
+        if let Some(cc) = &st.strategy.charge_controller {
+            let unit_ok = crate::derive::electrical(p).inverters.iter().any(|u| u.id == cc.unit_id);
+            if !cc.valid() || !unit_ok || !matches!(st.coupling, Coupling::AcCoupled { .. } | Coupling::Integrated) || !p.additional_storage.is_empty()
+                || matches!(&st.coupling, Coupling::DcHybrid { unit_id } if *unit_id == cc.unit_id) {
+                push("CHARGE_CONTROLLER", Severity::Error, "/storage/strategy/charge_controller".into(),
+                    "PV-generator coupling needs an existing inverter unit, an efficiency of 50-100 %, a positive current limit, a battery with AC coupling or an integrated converter for discharge, and a single battery group.".into());
+            }
         }
     }
 }

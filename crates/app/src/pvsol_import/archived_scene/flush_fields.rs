@@ -92,7 +92,7 @@ pub(super) fn read(
             name: parent.name.clone(), array_id: Some(array.id.clone()), mount: Mount::Roof { face: shape.id, standoff: STANDOFF },
             module: module.clone(), layout: FieldLayout { orientation: Orientation::Landscape, gap_x, gap_y, ..Default::default() },
             modules, strings: vec![], inverter_at: None,
-            source: Some(Source { format: "pvsol_visual3d".into(), file: GEOMETRY.into(), external_id: id, local_geometry: false }) });
+            source: Some(Source { format: "pvsol_visual3d".into(), file: GEOMETRY.into(), external_id: id, local_geometry: false }), module_seq: 0 });
     }
     if !removed.is_empty() || slots.len() != installed { return None; }
     let bindings = super::super::archived_routes::bindings(project, wiring, &HashMap::from([(area.clone(), 0)]))?;

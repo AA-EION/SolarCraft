@@ -40,10 +40,12 @@ pub mod pvsol_import;
 pub mod results_export;
 pub mod scene_extras;
 pub mod scene_ops;
+pub mod site_ops;
 pub mod sizing_ops;
 pub mod ui_strings;
 mod ui_strings_extra;
 pub mod userlib;
+pub mod weather_corrections;
 pub mod workbook_import;
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +103,8 @@ pub(crate) fn attach_weather(path: &Path, w: Weather) -> Result<WeatherSummary> 
     let hash = s.put_blob("weather", "application/vnd.solarcraft.weather+json", &bytes).map_err(|x| e("PROJECT_SAVE", x))?;
     let wref = WeatherRef { hash, provider: w.provenance.provider.clone(), summary: format!("{} — {:.0} kWh/m²·yr GHI, {} h", w.provenance.dataset, qc.annual_ghi_kwh_m2, qc.hours) };
     p.weather = Some(wref.clone());
+    // A new source weather replaces any recorded correction; restore the albedo it overrode.
+    if let Some(c) = p.weather_correction.take() { if let Some(a) = c.previous_albedo { p.site.albedo = a; } }
     if w.elevation.is_finite() && !p.site.elevation.is_user() { p.site.elevation.derive(w.elevation); }
     save(&mut s, &p, &format!("weather {}", w.provenance.provider))?;
     Ok(WeatherSummary { weather_ref: wref, qc, latitude: w.latitude, longitude: w.longitude, elevation: w.elevation, notes: w.provenance.notes.clone(), licence: w.provenance.licence.clone() })

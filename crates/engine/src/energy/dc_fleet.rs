@@ -282,6 +282,7 @@ impl<'a> DcFleet<'a> {
             result.conversion_loss += hour.conversion_loss;
             bank.state.throughput += hour.dc_discharge;
             result.self_discharge += bank.state.dissipate(bank.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
+            bank.state.cell_step();
             bank.meter.record(hour.dc_charge + hour.reverse, hour.grid_charge, hour.dc_discharge, 100.0 * bank.state.soc());
         }
         result

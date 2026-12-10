@@ -60,7 +60,7 @@ impl<'a> Bank<'a> {
                     catalog_ref: None, provenance: Provenance::Generic,
                     p_ac_max_w: c.p_rated_w * copies, efficiency_curve: c.efficiency_curve.clone(),
                     standby_w: c.standby_w * copies, battery_v_min: None, battery_v_max: None,
-                    battery_i_max: None, datasheet_ref: String::new(),
+                    battery_i_max: None, datasheet_ref: String::new(), grid_forming: None,
                 };
                 (Cow::Owned(converter), c.p_charge_max_w * copies, c.p_discharge_max_w * copies)
             }
@@ -139,6 +139,7 @@ impl<'a> Bank<'a> {
     fn finish(&mut self, hour: BankHour<'_>) -> f64 {
         self.state.throughput += hour.discharge_wh;
         let loss = self.state.dissipate(self.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
+        self.state.cell_step();
         self.meter.record(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, 100.0 * self.state.soc());
         loss
     }

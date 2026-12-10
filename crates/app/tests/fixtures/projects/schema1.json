@@ -1,0 +1,174 @@
+{
+ "schema_version": 1,
+ "id": "prj-18eff3573c6c6b0e",
+ "name": {
+  "value": "Corpus house",
+  "origin": "user"
+ },
+ "customer": {
+  "name": "",
+  "address": "",
+  "email": "",
+  "phone": "",
+  "notes": ""
+ },
+ "mode": "easy",
+ "site": {
+  "name": {
+   "value": "",
+   "origin": "default"
+  },
+  "latitude": {
+   "value": 47.0,
+   "origin": "user"
+  },
+  "longitude": {
+   "value": 8.0,
+   "origin": "user"
+  },
+  "elevation": {
+   "value": 0.0,
+   "origin": "default"
+  },
+  "albedo": {
+   "value": 0.2,
+   "origin": "default"
+  }
+ },
+ "arrays": [
+  {
+   "id": "array-1",
+   "name": {
+    "value": "Array 1",
+    "origin": "default"
+   },
+   "tilt": {
+    "value": 41.0,
+    "origin": "derived"
+   },
+   "azimuth": {
+    "value": 180.0,
+    "origin": "derived"
+   },
+   "target_kwp": {
+    "value": 9.999,
+    "origin": "derived"
+   },
+   "module_id": {
+    "value": "generic-mod-400-mono",
+    "origin": "default"
+   },
+   "modules_per_string": {
+    "value": 5,
+    "origin": "derived"
+   },
+   "strings": {
+    "value": 5,
+    "origin": "derived"
+   },
+   "inverter_id": {
+    "value": "generic-inv-8kw",
+    "origin": "derived"
+   },
+   "inverter_count": {
+    "value": 1,
+    "origin": "derived"
+   }
+  }
+ ],
+ "losses": {
+  "soiling_pct": {
+   "value": 2.0,
+   "origin": "default"
+  },
+  "module_quality_pct": {
+   "value": 0.0,
+   "origin": "default"
+  },
+  "lid_pct": {
+   "value": 1.0,
+   "origin": "default"
+  },
+  "mismatch_pct": {
+   "value": 1.0,
+   "origin": "default"
+  },
+  "dc_wiring_pct": {
+   "value": 1.5,
+   "origin": "default"
+  },
+  "ac_wiring_pct": {
+   "value": 0.5,
+   "origin": "default"
+  },
+  "availability_pct": {
+   "value": 0.0,
+   "origin": "default"
+  }
+ },
+ "simulation": {
+  "transposition": {
+   "value": "perez",
+   "origin": "default"
+  },
+  "faiman_u0": {
+   "value": 25.0,
+   "origin": "default"
+  },
+  "faiman_u1": {
+   "value": 6.84,
+   "origin": "default"
+  }
+ },
+ "weather": null,
+ "library": {
+  "modules": [
+   {
+    "id": "generic-mod-400-mono",
+    "manufacturer": "Generic",
+    "model": "400 W mono 72-cell",
+    "provenance": "generic",
+    "technology": "mono-c-Si",
+    "cells_in_series": 72,
+    "length_m": 2.0,
+    "width_m": 1.0,
+    "v_oc": 48.9,
+    "i_sc": 10.6,
+    "v_mp": 40.4,
+    "i_mp": 9.9,
+    "alpha_sc": 0.0053,
+    "beta_voc": -0.14,
+    "gamma_pmp": -0.36,
+    "model_params": {
+     "i_l_ref": 10.616445186288114,
+     "i_o_ref": 3.822767782975944e-11,
+     "r_s": 0.2819255575401538,
+     "r_sh_ref": 181.7194944061947,
+     "a_ref": 1.8576068964200478,
+     "adjust": 5.222600953264536,
+     "fit_exact": true,
+     "fit_acceptable": true,
+     "pmp_rel_err": -9.266403914703178e-14,
+     "gamma_abs_err": -4.634070904785403e-13,
+     "beta_voc_abs_err": -0.0071719518814431504
+    }
+   }
+  ],
+  "inverters": [
+   {
+    "id": "generic-inv-8kw",
+    "manufacturer": "Generic",
+    "model": "string inverter 8 kW",
+    "provenance": "generic",
+    "pac_max_w": 8000.0,
+    "eta_nominal": 0.965,
+    "mppt_v_min": 160.0,
+    "mppt_v_max": 850.0,
+    "v_dc_max": 1000.0,
+    "mppt_count": 3,
+    "i_max_per_mppt": 32.0,
+    "night_w": 1.0
+   }
+  ]
+ }
+}

@@ -6,6 +6,46 @@ pub(crate) struct Series {
     pub values: Vec<f64>,
     pub step_minutes: u32,
     pub local_year: Option<i32>,
+    /// Set when the source was a 366-day leap year and 29 February was dropped or folded.
+    pub leap: Option<LeapReport>,
+}
+
+/// How a leap year's 29 February is brought onto the model's 365-day calendar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LeapDay {
+    /// Remove 29 February (the default; a typical year has no leap day). The energy of that day is not used.
+    #[default]
+    Drop,
+    /// Add 29 February to 28 February interval by interval, so the annual energy is conserved.
+    Fold,
+}
+
+impl LeapDay {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "drop" | "" => Ok(Self::Drop),
+            "fold" => Ok(Self::Fold),
+            other => Err(e("LOAD_LEAP", format!("leap_day must be drop or fold, received '{other}'."))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeapReport {
+    pub handling: LeapDay,
+    /// Energy (kWh, or the series unit) of the 29 February intervals.
+    pub energy: f64,
+    pub intervals: usize,
+}
+
+impl LeapReport {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"handling": match self.handling { LeapDay::Drop => "drop", LeapDay::Fold => "fold" }, "leap_day_energy": self.energy, "intervals": self.intervals,
+            "note": match self.handling {
+                LeapDay::Drop => "29 February was removed; the annual total excludes that day.",
+                LeapDay::Fold => "29 February was added to 28 February interval by interval; the annual total is unchanged.",
+            }})
+    }
 }
 
 fn number(value: &str) -> Option<f64> {
@@ -30,8 +70,17 @@ pub(crate) fn parse(text: &str, unit: &str, utc_offset_h: f64) -> Result<Series>
     parse_values(text, unit, utc_offset_h, false)
 }
 
+/// As [`parse`], with an explicit leap-day policy for 366-day files.
+pub(crate) fn parse_leap(text: &str, unit: &str, utc_offset_h: f64, leap: LeapDay) -> Result<Series> {
+    parse_all(text, unit, utc_offset_h, false, leap)
+}
+
 /// As [`parse`]; with `signed` negative values are accepted (price series).
 pub(crate) fn parse_values(text: &str, unit: &str, utc_offset_h: f64, signed: bool) -> Result<Series> {
+    parse_all(text, unit, utc_offset_h, signed, LeapDay::Drop)
+}
+
+fn parse_all(text: &str, unit: &str, utc_offset_h: f64, signed: bool, leap: LeapDay) -> Result<Series> {
     let in_kw = match unit.trim().to_ascii_lowercase().as_str() {
         "kw" => true,
         "kwh" => false,
@@ -76,9 +125,10 @@ pub(crate) fn parse_values(text: &str, unit: &str, utc_offset_h: f64, signed: bo
         }
         values.push(value);
     }
-    let step_minutes = match values.len() {
-        8760 => 60, 17520 => 30, 35040 => 15, 105120 => 5, 525600 => 1,
-        n => return Err(e("LOAD_PARSE", format!("{n} values. Expected one 365-day year at 60, 30, 15, 5 or 1-minute intervals."))),
+    let (step_minutes, leap_year) = match values.len() {
+        8760 => (60, false), 17520 => (30, false), 35040 => (15, false), 105120 => (5, false), 525600 => (1, false),
+        8784 => (60, true), 17568 => (30, true), 35136 => (15, true), 105408 => (5, true), 527040 => (1, true),
+        n => return Err(e("LOAD_PARSE", format!("{n} values. Expected one 365-day year (or a 366-day leap year) at 60, 30, 15, 5 or 1-minute intervals."))),
     };
     let local_year = if let Some((_, first)) = times.first() {
         let year = first.year();
@@ -94,7 +144,7 @@ pub(crate) fn parse_values(text: &str, unit: &str, utc_offset_h: f64, signed: bo
         }
         let end = times.last().and_then(|(_, time)| time.checked_add_signed(step));
         if end != midnight(year + 1) {
-            return Err(e("LOAD_TIME", "Timestamped data must cover a full non-leap calendar year in the site's standard time."));
+            return Err(e("LOAD_TIME", "Timestamped data must cover one full calendar year (365 days, or 366 in a leap year) in the site's standard time."));
         }
         Some(year)
     } else { None };
@@ -102,7 +152,18 @@ pub(crate) fn parse_values(text: &str, unit: &str, utc_offset_h: f64, signed: bo
         let hours = f64::from(step_minutes) / 60.0;
         for value in &mut values { *value *= hours; }
     }
-    Ok(Series { values, step_minutes, local_year })
+    let leap_report = if leap_year {
+        // 29 February is day index 59 (31 + 28 days before it) of a leap year.
+        let per_day = 24 * 60 / step_minutes as usize;
+        let (start, end) = (59 * per_day, 60 * per_day);
+        let day: Vec<f64> = values.drain(start..end).collect();
+        let energy = day.iter().sum();
+        if leap == LeapDay::Fold {
+            for (slot, extra) in values[58 * per_day..59 * per_day].iter_mut().zip(&day) { *slot += extra; }
+        }
+        Some(LeapReport { handling: leap, energy, intervals: day.len() })
+    } else { None };
+    Ok(Series { values, step_minutes, local_year, leap: leap_report })
 }
 
 #[cfg(test)]
@@ -129,5 +190,37 @@ mod tests {
         assert_eq!(parse(&make(-1), "kWh", -4.0).err().unwrap().code, "LOAD_TIME");
         assert_eq!(parse("", "watts", 0.0).err().unwrap().code, "LOAD_UNIT");
         assert_eq!(parse(&"2\n".repeat(35040), "kW", 0.0).unwrap().values[0], 0.5);
+    }
+
+    #[test]
+    fn leap_year_files_drop_or_fold_29_february_and_report_it() {
+        use std::fmt::Write;
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let mut csv = String::from("timestamp,value\n");
+        for interval in 0..8784 {
+            let t = start + TimeDelta::hours(interval);
+            // 29 February (day index 59) carries 5 kWh per hour, other days 1 kWh.
+            let v = if (59 * 24..60 * 24).contains(&interval) { 5.0 } else { 1.0 };
+            writeln!(csv, "{},{v}", t.format("%Y-%m-%dT%H:%M:%S")).unwrap();
+        }
+        let dropped = parse_leap(&csv, "kWh", 0.0, LeapDay::Drop).unwrap();
+        assert_eq!((dropped.values.len(), dropped.step_minutes, dropped.local_year), (8760, 60, Some(2024)));
+        assert_eq!(dropped.values.iter().sum::<f64>(), 8760.0);
+        let report = dropped.leap.unwrap();
+        assert_eq!((report.handling, report.energy, report.intervals), (LeapDay::Drop, 120.0, 24));
+        // The default policy drops.
+        assert_eq!(parse(&csv, "kWh", 0.0).unwrap().values.iter().sum::<f64>(), 8760.0);
+        let folded = parse_leap(&csv, "kWh", 0.0, LeapDay::Fold).unwrap();
+        assert_eq!(folded.values.iter().sum::<f64>(), 8760.0 + 120.0, "energy is conserved");
+        assert_eq!(folded.values[58 * 24], 6.0);
+        assert_eq!(folded.values[59 * 24], 1.0);
+        assert_eq!(folded.leap.unwrap().to_json()["handling"], "fold");
+        // Untimed 15-minute leap-year data is recognised by its count; a non-leap file has no report.
+        let quarter = parse_leap(&"1\n".repeat(35136), "kWh", 0.0, LeapDay::Drop).unwrap();
+        assert_eq!((quarter.values.len(), quarter.step_minutes), (35040, 15));
+        assert!(parse(&"1\n".repeat(35040), "kWh", 0.0).unwrap().leap.is_none());
+        // A timestamped file that stops after 365 days of a leap year is still refused.
+        assert_eq!(parse(&csv.lines().take(1 + 8760).collect::<Vec<_>>().join("\n"), "kWh", 0.0).err().unwrap().code, "LOAD_TIME");
+        assert_eq!(LeapDay::parse("nope").err().unwrap().code, "LOAD_LEAP");
     }
 }

@@ -124,3 +124,15 @@ npx gltf-validator out/sample.glb
 | ported `core/triangulate.py` | roof-plane keep-out triangulation (`crates/geometry`) |
 
 `gltape`, `instances`, `boxes` and `occlusion` are vendored and compiled but not used yet. Upstream updates follow `crates/ingetrazo/PORTING.md`.
+
+## Site and layout tools
+
+- **Terrain from a DEM** (`scene_import_dem`): ESRI ASCII, XYZ text (regular or scattered, inverse-distance fill) and north-up GeoTIFF (scale plus tie point; uncompressed, LZW or Deflate). The DEM is cropped and resampled to the site into the scene terrain grid; heights are relative to the site elevation, which is read from the DEM.
+- **Horizon from terrain** (`terrain_horizon`): ray-marches the DEM (or the scene terrain, within its extent) with earth-curvature drop `d^2 / 2R` and optional refraction, and writes the existing site horizon profile. Nothing outside the DEM is assumed.
+- **OSM footprints**: `scene_import` format `osm` reads a local .osm file (building ways and simple multipolygons; `building:levels`, `height`, `roof:shape`). No network access.
+- **Coordinates** (`parse_coordinates`): decimal, degrees-minutes-seconds with hemisphere letters or signs, and UTM.
+- **Manual layout**: scene ops `add_module`, `move_module` (collision, keep-out and outline checks), `move_vertex`, `insert_vertex`, `delete_vertex` (simple-polygon and opening checks; modules re-projected or dropped), and `scene_select` for hit-testing modules. All are scene transactions and undo with the scene history. Module ids may be reissued after removing the highest-numbered module.
+- **Automatic cable routing**: `auto_route_cable` finds the shortest path around openings and keep-outs on a roof face (visibility graph), leaves the outline and drops to the inverter. Obstacle detection is vertex-based.
+- **DXF sheet** (`scene_dxf_sheet`): frame, title block, north arrow and scaled dimension groups drawn as LINE plus TEXT in blocks (not DIMENSION entities).
+- **Sub-hourly shading**: `set_shading_step` (5, 10, 12, 15, 20 or 30 minutes; default off). Beam shading is averaged over the sub-steps of each hour; electrical substring tracing remains hourly.
+- **Plan tracing** (`scene_trace_plan`): two reference points and a known distance, georeferenced points, or four-point rectification; traced polygons become buildings.

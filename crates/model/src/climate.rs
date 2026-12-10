@@ -81,6 +81,27 @@ impl DstRule {
     pub fn is_none(&self) -> bool { matches!(self, DstRule::None) }
 }
 
+/// A recorded, reversible correction of the project's weather (SITE-008). The source series stays in
+/// the project file under `original.hash`; `revert` points the project back to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherCorrection {
+    /// Target monthly GHI sums, kWh/m²; `None` months keep their values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghi_monthly_kwh_m2: Option<[Option<f64>; 12]>,
+    #[serde(default)]
+    pub temperature_offset_c: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo: Option<f64>,
+    /// Factors the monthly scaling applied to GHI, DNI and DHI.
+    pub ghi_factors: [f64; 12],
+    /// The weather the correction started from.
+    pub original: crate::WeatherRef,
+    /// The site albedo before the override (value and origin), restored on revert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_albedo: Option<crate::Field<f64>>,
+    pub applied_unix: i64,
+}
+
 /// An additional weather year stored in the project (see `import_weather_years`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeatherYearRef {

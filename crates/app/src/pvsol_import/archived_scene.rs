@@ -430,7 +430,7 @@ fn read_field(project: &Project, root: Node<'_, '_>, scene: Node<'_, '_>, carrie
     let field = ModuleField { id: "visual3d-field-1".into(), name: array.name.value.clone(), array_id: Some(array.id.clone()),
         mount: Mount::Roof { face: format!("{}/f0", mounted.id), standoff },
         module: ModuleDims { length, width, bypass_diodes: catalog_module.bypass_diodes.unwrap_or(3) },
-        layout: FieldLayout { orientation, ..FieldLayout::default() }, modules, strings, inverter_at: None,
+        layout: FieldLayout { orientation, ..FieldLayout::default() }, modules, strings, inverter_at: None, module_seq: 0,
         source: Some(Source { format: "pvsol_visual3d".into(), file: STRING_PLAN.into(),
             external_id: area_id, local_geometry: false }),
     };

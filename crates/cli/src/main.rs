@@ -88,6 +88,9 @@ enum Cmd {
     /// User equipment library: export, import (CSV/JSON with header mapping and duplicate detection).
     #[command(subcommand)]
     Library(LibraryCmd),
+    /// Consumption library: list, import, export, apply a profile to a project, or scale a shape to monthly totals.
+    #[command(subcommand)]
+    Consumption(ConsumptionCmd),
     /// Catalog revisions newer than the ones pinned in the project, with a field-by-field diff.
     EquipmentUpdates { file: PathBuf, #[arg(long)] catalog: Option<PathBuf> },
     /// Update a pinned equipment record to a newer catalog revision.
@@ -110,7 +113,9 @@ enum Cmd {
     /// Add an equipment record (module, inverter, battery, battery_inverter) from a JSON file to the project.
     Equipment { file: PathBuf, kind: String, spec: PathBuf },
     /// Import a metered consumption series (one value per line; kWh per interval or kW with --unit kw).
-    Load { file: PathBuf, source: PathBuf, #[arg(long, default_value = "kwh")] unit: String },
+    Load { file: PathBuf, source: PathBuf, #[arg(long, default_value = "kwh")] unit: String,
+        /// Leap-year (366-day) files: `drop` 29 February (default) or `fold` it into 28 February.
+        #[arg(long, default_value = "drop")] leap_day: String },
     /// Show the inverter/MPPT stringing and its checks.
     Stringing { file: PathBuf },
     /// Bill of materials: modules, inverters, optimizers, batteries, cables, connectors, mounting and protection devices.
@@ -126,7 +131,9 @@ enum Cmd {
     /// One-at-a-time sensitivity of NPV, IRR, payback and LCOE on the stored cash flow (tornado data).
     Sensitivity { file: PathBuf, /// Variables: investment, electricity_price, feed_in_price, yield, interest_rate, escalation, om, discount_rate (default all).
         #[arg(long, value_delimiter = ',')] variables: Option<Vec<String>>, /// Steps in percent (percentage points for rates), e.g. -20,-10,10,20.
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)] steps: Option<Vec<f64>> },
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)] steps: Option<Vec<f64>>,
+        /// Re-run the simulation with scaled irradiance for the yield curve instead of scaling the stored bills.
+        #[arg(long)] resimulate: bool },
     /// Largest loan that keeps the minimum debt service coverage ratio at the target.
     SizeDebt { file: PathBuf, #[arg(long)] target_dscr: f64, #[arg(long)] rate: f64, #[arg(long)] years: u32,
         #[arg(long, default_value = "annuity")] repayment: String, #[arg(long, default_value_t = 0)] grace_years: u32 },
@@ -172,6 +179,24 @@ enum LibraryCmd {
 }
 
 #[derive(Subcommand)]
+enum ConsumptionCmd {
+    /// List built-in shapes (`builtin:residential`, ...) and imported profiles; filter by words and category.
+    List { query: Option<String>, #[arg(long)] category: Option<String>, #[arg(long)] profiles: Option<PathBuf> },
+    /// Import a CSV (one value per line or `timestamp,value`, a full year; `#` header lines carry metadata) with metadata.
+    Import { source: PathBuf, #[arg(long)] name: Option<String>, #[arg(long)] description: Option<String>, #[arg(long)] category: Option<String>, #[arg(long)] country: Option<String>,
+        #[arg(long, value_delimiter = ',')] tags: Option<Vec<String>>, #[arg(long)] unit: Option<String>, #[arg(long, allow_hyphen_values = true)] utc_offset_h: Option<f64>, #[arg(long)] profiles: Option<PathBuf> },
+    /// Write a stored profile as CSV with its metadata (lossless round trip with `import`).
+    Export { id: String, output: PathBuf, #[arg(long)] profiles: Option<PathBuf> },
+    /// Apply a profile to a project as base load, island load (--island) or consumer load (--consumer); built-in shapes take --annual-kwh.
+    Apply { file: PathBuf, id: String, #[arg(long)] annual_kwh: Option<f64>, #[arg(long)] island: Option<String>, #[arg(long)] consumer: Option<String>, #[arg(long)] profiles: Option<PathBuf> },
+    /// Scale a profile shape to 12 monthly kWh totals (January to December) and store it as a new profile.
+    Monthly { shape: String, #[arg(long, value_delimiter = ',', required = true)] kwh: Vec<f64>, #[arg(long)] name: Option<String>, #[arg(long)] description: Option<String>,
+        #[arg(long)] category: Option<String>, #[arg(long)] profiles: Option<PathBuf> },
+    /// Delete a stored profile.
+    Delete { id: String, #[arg(long)] profiles: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
 enum TemplateCmd {
     /// Save the project's design as a template.
     Save { file: PathBuf, name: String, #[arg(long, default_value = "")] description: String, #[arg(long)] dir: Option<PathBuf>, #[arg(long)] include_scene: bool, #[arg(long)] overwrite: bool },
@@ -190,6 +215,9 @@ enum WeatherCmd {
     /// Import an EPW file or saved PVGIS TMY JSON.
     Import { file: PathBuf, source: PathBuf },
 }
+
+/// Progress goes to stderr, and only to a terminal, never into JSON output or a pipe.
+fn show_progress(json: bool) -> bool { !json && std::io::IsTerminal::is_terminal(&std::io::stderr()) }
 
 fn print<T: serde::Serialize>(json: bool, v: &T, human: impl FnOnce()) {
     if json { println!("{}", serde_json::to_string_pretty(v).unwrap()); } else { human(); }
@@ -239,8 +267,8 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
             });
         }
         Cmd::Simulate { file } => {
-            let r = app::simulate(&file, |f| { if !j { eprint!("\rSimulating… {:>3.0} %", f * 100.0); } true })?;
-            if !j { eprintln!(); }
+            let r = app::simulate(&file, |f| { if show_progress(j) { eprint!("\rSimulating… {:>3.0} %", f * 100.0); } true })?;
+            if show_progress(j) { eprintln!(); }
             print(j, &app::api::summary(&r), || {
                 let a = &r.annual;
                 println!("{:.0} kWh/yr  ·  {:.0} kWh/kWp  ·  PR {:.1} %  ·  {:.2} kWp DC / {:.1} kW AC", a.ac_kwh, a.specific_yield_kwh_kwp, a.performance_ratio * 100.0, a.dc_kwp, a.ac_kw);
@@ -252,8 +280,8 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
         }
         Cmd::Sizing { file, pv, battery, generator, lolp } => {
             let r = app::sizing_ops::offgrid_sizing(&file, &serde_json::json!({"pv_kwp": pv, "battery_kwh": battery, "generator_kva": generator, "target_lolp": lolp}),
-                |f| { if !j { eprint!("\rSweeping… {:>3.0} %", f * 100.0); } true })?;
-            if !j { eprintln!(); }
+                |f| { if show_progress(j) { eprint!("\rSweeping… {:>3.0} %", f * 100.0); } true })?;
+            if show_progress(j) { eprintln!(); }
             print(j, &r, || {
                 let rows = r["candidates"].as_array().cloned().unwrap_or_default();
                 for (i, c) in rows.iter().enumerate() {
@@ -322,6 +350,28 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                     if !ig.is_empty() { println!("    not imported: {ig}"); }
                 }
                 for x in r["errors"].as_array().into_iter().flatten() { println!("ERROR    {}: {}", x["file"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or("")); }
+            });
+        }
+        Cmd::Consumption(cmd) => {
+            let with = |mut p: Value, profiles: &Option<PathBuf>| { if let Some(l) = profiles { p["profiles"] = json!(l); } p };
+            let r = match cmd {
+                ConsumptionCmd::List { query, category, profiles } => api("consumption_list", with(json!({"query": query, "category": category}), &profiles))?,
+                ConsumptionCmd::Import { source, name, description, category, country, tags, unit, utc_offset_h, profiles } =>
+                    api("consumption_import", with(json!({"source": source, "name": name, "description": description, "category": category, "country": country, "tags": tags, "unit": unit, "utc_offset_h": utc_offset_h}), &profiles))?,
+                ConsumptionCmd::Export { id, output, profiles } => api("consumption_export", with(json!({"id": id, "output": output}), &profiles))?,
+                ConsumptionCmd::Apply { file, id, annual_kwh, island, consumer, profiles } =>
+                    api("consumption_apply", with(json!({"file": file, "id": id, "annual_kwh": annual_kwh, "island": island, "consumer": consumer}), &profiles))?,
+                ConsumptionCmd::Monthly { shape, kwh, name, description, category, profiles } =>
+                    api("consumption_monthly", with(json!({"shape": shape, "monthly_kwh": kwh, "name": name, "description": description, "category": category}), &profiles))?,
+                ConsumptionCmd::Delete { id, profiles } => api("consumption_delete", with(json!({"id": id}), &profiles))?,
+            };
+            print(j, &r, || {
+                if let Some(list) = r["profiles"].as_array() {
+                    for x in list {
+                        println!("{:<22} {:<34} {:<12} {:>10} kWh  {}", x["id"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or(""), x["category"].as_str().unwrap_or(""),
+                            x["annual_kwh"].as_f64().map_or("-".to_string(), |v| format!("{v:.0}")), x["description"].as_str().unwrap_or(""));
+                    }
+                } else { println!("{}", serde_json::to_string_pretty(&r).unwrap()); }
             });
         }
         Cmd::Library(cmd) => match cmd {
@@ -404,7 +454,13 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
             let r = app::plant_ops::add_equipment(&file, &kind, &rec)?;
             print(j, &r, || println!("Added {kind} {} ({} {})", r["id"].as_str().unwrap_or(""), r["manufacturer"].as_str().unwrap_or(""), r["model"].as_str().unwrap_or("")));
         }
-        Cmd::Load { file, source, unit } => { let r = app::plant_ops::import_load_series(&file, &source, &unit)?; print(j, &r, || println!("Imported {} values ({} min) — {:.0} kWh/yr", r["values"], r["step_minutes"], r["annual_kwh"].as_f64().unwrap_or(0.0))); }
+        Cmd::Load { file, source, unit, leap_day } => {
+            let r = app::plant_ops::import_load_with_leap(&file, &source, &unit, None, None, &leap_day)?;
+            print(j, &r, || {
+                println!("Imported {} values ({} min) — {:.0} kWh/yr", r["values"], r["step_minutes"], r["annual_kwh"].as_f64().unwrap_or(0.0));
+                if let Some(l) = r.get("leap_day") { println!("Leap day: {}", l["note"].as_str().unwrap_or("")); }
+            });
+        }
         Cmd::Stringing { file } => {
             let r = app::plant_ops::stringing(&file)?;
             print(j, &r, || {
@@ -464,8 +520,10 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
                 println!("Investment {:.0} · NPV {:.0} · IRR {} · payback {} · LCOE {:.3}/kWh", f.investment, f.npv, f.irr_pct.map_or("—".into(), |x| format!("{x:.1} %")), f.payback_years.map_or("—".into(), |x| format!("{x:.1} y")), f.lcoe_per_kwh);
             });
         }
-        Cmd::Sensitivity { file, variables, steps } => {
-            let r = app::finance_ops::sensitivity(&file, &serde_json::json!({"variables": variables, "steps": steps}))?;
+        Cmd::Sensitivity { file, variables, steps, resimulate } => {
+            let r = app::finance_ops::sensitivity(&file, &serde_json::json!({"variables": variables, "steps": steps, "resimulate": resimulate}),
+                &mut |f| { if show_progress(j) { eprint!("\rRe-simulating… {:>3.0} %", f * 100.0); } true })?;
+            if resimulate && show_progress(j) { eprintln!(); }
             print(j, &r, || {
                 println!("Base NPV {:.0} {}", r["base"]["npv"].as_f64().unwrap_or(0.0), r["currency"].as_str().unwrap_or(""));
                 for c in r["curves"].as_array().into_iter().flatten() {

@@ -41,7 +41,7 @@ fn island(lat: f64, lon: f64, annual_kwh: f64, generator: bool) -> Project {
         generator_id = Some("gen".to_string());
         p.island_plan = Some(solarcraft_model::demand::IslandPlan { minimum_generator_pct: 0.0, minimum_run_hours: 0, charge_battery: false, start_soc_pct: 0.0, stop_soc_pct: 0.0,
             fuel_price: 1.0, fuel_escalation_pct: 0.0, generator_investment: 3000.0, generator_replacement_year: 0, generator_replacement_cost: 0.0,
-            estimate_replacements: false, reference_fuel_per_kwh: None });
+            estimate_replacements: false, reference_fuel_per_kwh: None, extras: None });
     }
     p.storage = Some(Storage {
         battery_id, units: 1, coupling: Coupling::AcCoupled { battery_inverter_id: "ac".into() }, model: BatteryModel::Simple,

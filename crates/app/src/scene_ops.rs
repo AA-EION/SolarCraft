@@ -305,9 +305,19 @@ pub fn import(path: &Path, source: &Path, options: &Value, preview: bool) -> Res
         if ok { std::fs::read(p).ok() } else { None }
     };
     let name = source.file_name().and_then(|x| x.to_str()).unwrap_or("import");
-    let imp = io::import(&bytes, f, name, options, &resource).map_err(|x| e("SCENE_IMPORT", x))?;
     let (mut st, mut p) = open(path)?;
     let scene = scene_of(&p);
+    // OpenStreetMap files are placed on the project's own origin unless the caller says otherwise.
+    let mut with_origin = options.clone();
+    if f == Format::Osm && options.get("origin").is_none() {
+        let g = &scene.georef;
+        let (lat, lon) = if g.latitude == 0.0 && g.longitude == 0.0 { (p.site.latitude.value, p.site.longitude.value) } else { (g.latitude, g.longitude) };
+        if !(lat == 0.0 && lon == 0.0) {
+            if !with_origin.is_object() { with_origin = json!({}); }
+            with_origin["origin"] = json!({"latitude": lat, "longitude": lon, "true_north_deg": g.true_north_deg});
+        }
+    }
+    let imp = io::import(&bytes, f, name, &with_origin, &resource).map_err(|x| e("SCENE_IMPORT", x))?;
     let relink = options.get("relink").and_then(Value::as_bool).unwrap_or(false);
     let source_path = source.canonicalize().map_err(|x| e("SCENE_IMPORT", x))?;
     let source_key = solarcraft_store::sha256_hex(source_path.to_string_lossy().as_bytes());

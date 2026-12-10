@@ -175,7 +175,7 @@ fn serve_connection<S: ServerHandler + 'static>(shared: &Arc<Shared<S>>, mut str
     if req.path.split('?').next() != Some("/mcp") && req.path.split('?').next() != Some("/mcp/") { respond(&mut stream, 404, &[], &error_body(-32601, "the MCP endpoint is /mcp")); return Ok(()); }
     let session_header = req.headers.get("mcp-session-id").cloned();
     match req.method.as_str() {
-        "GET" => respond(&mut stream, 405, &[("Allow", "POST, DELETE".into())], &error_body(-32601, "this server does not offer a GET stream")),
+        "GET" => respond(&mut stream, 405, &[("Allow", "POST, DELETE".into())], &error_body(-32601, "this server has no unsolicited messages, so it offers no GET stream; progress of a call streams on that call's POST response")),
         "DELETE" => {
             let Some(id) = session_header else { respond(&mut stream, 400, &[], &error_body(-32600, "Mcp-Session-Id header required")); return Ok(()); };
             let removed = { let mut s = shared.sessions.lock().unwrap_or_else(|e| e.into_inner()); let n = s.len(); s.retain(|(k, _)| *k != id); s.len() != n };
@@ -227,8 +227,13 @@ fn post<S: ServerHandler + 'static>(shared: &Arc<Shared<S>>, stream: &mut TcpStr
     let mut line = msg.to_string();
     line.push('\n');
     let want = msg.get("id").cloned();
+    // A call with a progress token from a client that accepts event streams is answered as a stream: the request's own
+    // notifications (progress) as events, then the result (MCP-004). Other calls get one JSON body as before.
+    let streaming = wants_reply && msg["params"]["_meta"].get("progressToken").is_some_and(|t| !t.is_null())
+        && req.headers.get("accept").is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
     let mut b = bridge.lock().unwrap_or_else(|e| e.into_inner());
     let b = &mut *b;
+    let mut opened = false;
     let outcome: Result<Option<String>, &'static str> = shared.handle.block_on(async {
         b.tx.write_all(line.as_bytes()).await.map_err(|_| "session closed")?;
         b.tx.flush().await.map_err(|_| "session closed")?;
@@ -238,18 +243,43 @@ fn post<S: ServerHandler + 'static>(shared: &Arc<Shared<S>>, stream: &mut TcpStr
                 let mut out = String::new();
                 if b.rx.read_line(&mut out).await.map_err(|_| "session closed")? == 0 { return Err("session closed"); }
                 let Ok(v) = serde_json::from_str::<Value>(&out) else { continue };
-                // Skip server notifications and requests; the answer is the message with our id.
-                if v.get("method").is_none() && v.get("id") == want.as_ref() { return Ok(Some(out)); }
+                let is_answer = v.get("method").is_none() && v.get("id") == want.as_ref();
+                if streaming {
+                    // Notifications about this request go out as they happen; unrelated server requests are skipped.
+                    let notification = v.get("method").is_some() && v.get("id").is_none();
+                    if is_answer || notification {
+                        if !opened { open_stream(stream, &headers); opened = true; }
+                        write_event(stream, out.trim_end());
+                    }
+                    if is_answer { return Ok(None); }
+                } else if is_answer { return Ok(Some(out)); }
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(CALL_TIMEOUT_S), read).await.map_err(|_| "timed out")?
     });
     match outcome {
         Ok(Some(body)) => respond(stream, 200, &headers, body.trim_end().as_bytes()),
+        Ok(None) if streaming && opened => {}
         Ok(None) => respond(stream, 202, &headers, b""),
+        Err("timed out") if opened => write_event(stream, &String::from_utf8_lossy(&error_body(-32003, "the tool call timed out"))),
         Err("timed out") => respond(stream, 504, &[], &error_body(-32003, "the tool call timed out")),
+        Err(m) if opened => write_event(stream, &String::from_utf8_lossy(&error_body(-32003, m))),
         Err(m) => respond(stream, 503, &[], &error_body(-32003, m)),
     }
+}
+
+/// Start a `text/event-stream` answer. The body ends when the connection closes.
+fn open_stream(stream: &mut TcpStream, extra: &[(&str, String)]) {
+    let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n");
+    for (k, v) in extra { head.push_str(&format!("{k}: {v}\r\n")); }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_event(stream: &mut TcpStream, json: &str) {
+    let _ = stream.write_all(format!("event: message\ndata: {json}\n\n").as_bytes());
+    let _ = stream.flush();
 }
 
 #[cfg(test)]
@@ -341,6 +371,27 @@ mod tests {
         // Without a key nothing is stored.
         let plain = json!({"file": "idem.solarcraft", "name": "Idem", "latitude": 4.7, "longitude": -74.0});
         assert_eq!(call(15, plain)["result"]["isError"], json!(true));
+
+        // A call with a progress token from a client that accepts event streams streams its progress, then the result.
+        let made = rpc(addr, Some(&sid), json!({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "create_project", "arguments": {"file": "sse.solarcraft", "name": "Sse", "latitude": 47.0, "longitude": 8.0, "target_kwp": 4}}})).2;
+        assert_ne!(made["result"]["isError"], json!(true), "{made}");
+        let weather = rpc(addr, Some(&sid), json!({"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "use_demo_weather", "arguments": {"file": "sse.solarcraft"}}})).2;
+        assert_ne!(weather["result"]["isError"], json!(true), "{weather}");
+        let stream_call = json!({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "simulate", "arguments": {"file": "sse.solarcraft"}, "_meta": {"progressToken": "sse-1"}}});
+        let (st, hd, body) = send(addr, "POST", &[("Authorization", &auth), ("Host", "127.0.0.1"), ("Mcp-Session-Id", &sid), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")], &stream_call.to_string());
+        assert_eq!(st, 200);
+        assert_eq!(hd["content-type"], "text/event-stream");
+        let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: ")).map(|d| serde_json::from_str(d).unwrap()).collect();
+        let progress: Vec<f64> = events.iter().filter(|e| e["method"] == "notifications/progress").map(|e| e["params"]["progress"].as_f64().unwrap()).collect();
+        assert!(progress.len() >= 3 && progress.windows(2).all(|w| w[1] > w[0]) && *progress.last().unwrap() == 100.0, "{progress:?}");
+        let last = events.last().unwrap();
+        assert_eq!(last["id"], 32);
+        assert!(last["result"]["structuredContent"]["annual"]["ac_kwh"].as_f64().unwrap() > 1000.0, "{last}");
+        // Without Accept for streams the same call answers as one JSON body, as before.
+        let (st, hd, body) = send(addr, "POST", &[("Authorization", &auth), ("Host", "127.0.0.1"), ("Mcp-Session-Id", &sid), ("Content-Type", "application/json")], &stream_call.to_string());
+        assert_eq!(st, 200);
+        assert_eq!(hd["content-type"], "application/json");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 32);
 
         // Ending the session.
         assert_eq!(send(addr, "DELETE", &[("Authorization", &auth), ("Host", "127.0.0.1"), ("Mcp-Session-Id", &sid)], "").0, 200);
