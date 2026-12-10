@@ -136,6 +136,147 @@ impl CellTemperatureModel {
     }
 }
 
+
+fn d_step() -> u32 { 1 }
+fn d_seed() -> u64 { 1 }
+fn d_dwell() -> f64 { 6.0 }
+
+/// Optional sub-hourly storage and self-consumption check (SIM-011, SITE-009).
+/// The hourly simulation is unchanged; with this set, the PV output and the loads of
+/// every hour are also run through a simplified self-consumption balance at `step_min`
+/// minutes, using irradiance synthesised from the hourly values (`solarcraft_pv::minute`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubHourly {
+    /// Step in minutes: a divisor of 60 from 1 to 30.
+    #[serde(default = "d_step")]
+    pub step_min: u32,
+    /// Seed of the irradiance synthesis; the same seed gives the same minutes.
+    #[serde(default = "d_seed")]
+    pub seed: u64,
+    /// Mean dwell time of a cloud or sun state in minutes.
+    #[serde(default = "d_dwell")]
+    pub dwell_min: f64,
+    /// Interpolate the load linearly between hours (hourly energy preserved) instead of repeating it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interpolate_load: bool,
+}
+
+impl Default for SubHourly { fn default() -> Self { Self { step_min: 1, seed: 1, dwell_min: 6.0, interpolate_load: false } } }
+
+impl SubHourly {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.step_min == 0 || self.step_min > 30 || 60 % self.step_min != 0 { return Err("The sub-hourly step must divide 60 minutes and be at most 30 minutes (1, 2, 3, 5, 6, 10, 12, 15, 20 or 30).".into()); }
+        if !self.dwell_min.is_finite() || !(1.0..=60.0).contains(&self.dwell_min) { return Err("The cloud dwell time must be between 1 and 60 minutes.".into()); }
+        Ok(())
+    }
+}
+
+fn d_calendar_fade() -> f64 { 1.0 }
+fn d_eol() -> f64 { 60.0 }
+
+/// Lifetime yield table (SIM-013): per-year degradation of the PV output and battery capacity fade.
+/// With this set, the grid-connected energy balance is repeated for every year of the economic
+/// horizon and the cash flow uses the resulting per-year savings and feed-in instead of the
+/// single degradation factor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lifetime {
+    /// Yearly PV degradation, %; `None` takes `economics.degradation_pct_per_year`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degradation_pct_per_year: Option<f64>,
+    /// First-year loss (light-induced degradation beyond the `losses.lid_pct` already in the
+    /// simulated year), %. Applies from year 1.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first_year_loss_pct: f64,
+    /// Linear (`1 - d (y - 1)`) instead of compound (`(1 - d)^(y - 1)`) degradation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub linear: bool,
+    /// Battery calendar fade, % of nominal capacity per year, on top of the cycle fade
+    /// (20 % over `cycle_life` equivalent full cycles).
+    #[serde(default = "d_calendar_fade")]
+    pub battery_calendar_fade_pct_per_year: f64,
+    /// The remaining capacity never falls below this share of nominal, %.
+    #[serde(default = "d_eol")]
+    pub battery_floor_pct: f64,
+}
+
+fn is_zero(v: &f64) -> bool { *v == 0.0 }
+
+impl Default for Lifetime {
+    fn default() -> Self { Self { degradation_pct_per_year: None, first_year_loss_pct: 0.0, linear: false, battery_calendar_fade_pct_per_year: 1.0, battery_floor_pct: 60.0 } }
+}
+
+impl Lifetime {
+    /// Fraction of the first year's PV output remaining in `year` (1-based).
+    pub fn pv_factor(&self, year: u32, economics_degradation_pct: f64) -> f64 {
+        let d = self.degradation_pct_per_year.unwrap_or(economics_degradation_pct) / 100.0;
+        let age = f64::from(year.saturating_sub(1));
+        let aging = if self.linear { (1.0 - d * age).max(0.0) } else { (1.0 - d).powf(age) };
+        (1.0 - self.first_year_loss_pct / 100.0) * aging
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        let d = self.degradation_pct_per_year.unwrap_or(0.0);
+        if !d.is_finite() || !(0.0..=5.0).contains(&d) { return Err("Yearly degradation must be between 0 and 5 %.".into()); }
+        if !self.first_year_loss_pct.is_finite() || !(0.0..=10.0).contains(&self.first_year_loss_pct) { return Err("The first-year loss must be between 0 and 10 %.".into()); }
+        if !self.battery_calendar_fade_pct_per_year.is_finite() || !(0.0..=10.0).contains(&self.battery_calendar_fade_pct_per_year) { return Err("Battery calendar fade must be between 0 and 10 % per year.".into()); }
+        if !self.battery_floor_pct.is_finite() || !(0.0..=100.0).contains(&self.battery_floor_pct) { return Err("The battery capacity floor must be between 0 and 100 %.".into()); }
+        Ok(())
+    }
+}
+
+fn d_event_cm() -> f64 { 2.0 }
+fn d_threshold() -> f64 { 1.0 }
+fn d_slide_t() -> f64 { -80.0 }
+fn d_slide_a() -> f64 { 0.197 }
+fn d_strings() -> u32 { 3 }
+
+/// Snow cover loss (SIM-014). An approximation: coverage builds when the hourly snowfall reaches the
+/// threshold and slides off at a rate that grows with the tilt once the air temperature exceeds a
+/// limit that falls with the plane-of-array irradiance (Marion et al. 2013; coefficients of the
+/// hourly form of Ryberg and Freeman 2017). Weather files carry no snowfall, so it is an input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snow {
+    /// Hourly snowfall in cm, in weather-row order (8760 values). Takes precedence over the monthly totals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snowfall_cm: Vec<f32>,
+    /// Monthly snowfall totals in cm used when no hourly series is given; placed deterministically
+    /// on cold, overcast hours in events of `event_cm`.
+    #[serde(default)]
+    pub monthly_snowfall_cm: [f64; 12],
+    #[serde(default = "d_event_cm")]
+    pub event_cm: f64,
+    /// Hourly snowfall in cm that fully covers the modules.
+    #[serde(default = "d_threshold")]
+    pub threshold_cm_per_h: f64,
+    #[serde(default = "d_slide_t")]
+    pub can_slide_coefficient: f64,
+    #[serde(default = "d_slide_a")]
+    pub slide_amount_coefficient: f64,
+    /// Cell strings (bypass substrings) per module that snow blocks one after the other from the lower edge.
+    #[serde(default = "d_strings")]
+    pub strings_per_module: u32,
+}
+
+impl Default for Snow {
+    fn default() -> Self {
+        Self { snowfall_cm: vec![], monthly_snowfall_cm: [0.0; 12], event_cm: 2.0, threshold_cm_per_h: 1.0, can_slide_coefficient: -80.0, slide_amount_coefficient: 0.197, strings_per_module: 3 }
+    }
+}
+
+impl Snow {
+    pub fn has_snowfall(&self) -> bool { self.snowfall_cm.iter().any(|v| *v > 0.0) || self.monthly_snowfall_cm.iter().any(|v| *v > 0.0) }
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.snowfall_cm.is_empty() && self.snowfall_cm.len() != 8760 { return Err("The hourly snowfall series needs 8760 values.".into()); }
+        if self.snowfall_cm.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 100.0) { return Err("Hourly snowfall values must be between 0 and 100 cm.".into()); }
+        if self.monthly_snowfall_cm.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 3000.0) { return Err("Monthly snowfall must be between 0 and 3000 cm.".into()); }
+        if !self.event_cm.is_finite() || !(0.1..=50.0).contains(&self.event_cm) { return Err("The snowfall event size must be between 0.1 and 50 cm.".into()); }
+        if !self.threshold_cm_per_h.is_finite() || !(0.05..=50.0).contains(&self.threshold_cm_per_h) { return Err("The snow coverage threshold must be between 0.05 and 50 cm per hour.".into()); }
+        if !self.can_slide_coefficient.is_finite() || self.can_slide_coefficient >= 0.0 { return Err("The sliding coefficient must be negative.".into()); }
+        if !self.slide_amount_coefficient.is_finite() || !(0.0..=2.0).contains(&self.slide_amount_coefficient) { return Err("The slide amount coefficient must be between 0 and 2 per hour.".into()); }
+        if self.strings_per_module == 0 || self.strings_per_module > 20 { return Err("Strings per module must be between 1 and 20.".into()); }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

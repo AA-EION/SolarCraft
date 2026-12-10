@@ -28,15 +28,24 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Closed += (_, _) => _sceneClosing = true;
+        Closed += (_, _) => { _sceneClosing = true; CloseAutosave(); };
         try
         {
-            var ui = Api.Invoke("ui_strings", new { lang = CultureInfo.CurrentUICulture.Name })!.AsObject();
+            var ui = Api.Invoke("ui_strings", new { lang = UiLanguage() })!.AsObject();
             foreach (var kv in ui) _s[kv.Key] = kv.Value!.GetValue<string>();
         }
         catch (Exception ex) { ShowError(ex.Message); }
         ApplyStrings();
+        if (Program.ScreenshotDir is null) Activated += OnFirstActivated;
         if (Program.ScreenshotDir is string shots) DispatcherQueue.TryEnqueue(async () => Environment.ExitCode = await CaptureAll(shots) ? 0 : 1);
+    }
+
+    private bool _recoveryChecked;
+    private void OnFirstActivated(object sender, WindowActivatedEventArgs e)
+    {
+        if (_recoveryChecked) return;
+        _recoveryChecked = true;
+        DispatcherQueue.TryEnqueue(CheckRecovery);
     }
 
     private string T(string k) => _s.TryGetValue(k, out var v) ? v : k;
@@ -44,7 +53,7 @@ public sealed partial class MainWindow : Window
     private void ApplyStrings()
     {
         Title = T("app_title");
-        NewButton.Label = T("new_project"); OpenButton.Label = T("open_project"); UndoButton.Label = T("undo"); RedoButton.Label = T("redo"); RecentButton.Label = T("open_recent"); RefreshRecent();
+        NewButton.Label = T("new_project"); OpenButton.Label = T("open_project"); UndoButton.Label = T("undo"); RedoButton.Label = T("redo"); RecentButton.Label = T("open_recent"); OptionsButton.Label = T("opt_title"); RefreshRecent();
         SimulateButton.Label = T("simulate"); CancelButton.Label = T("cancel");
         RunResultsButton.Content = T("simulate"); ResultsClimateButton.Content = T("workflow_site");
         NavSetup.Content = T("workflow_setup"); NavSystem.Content = T("workflow_system"); NavOutput.Content = T("workflow_output");
@@ -155,7 +164,7 @@ public sealed partial class MainWindow : Window
         _roofArray = 0;
         _previewSections = null;
         _reportExclusions.Clear();
-        Nav.IsEnabled = true; UndoButton.IsEnabled = true; RedoButton.IsEnabled = true; SimulateButton.IsEnabled = true; RefreshRecent();
+        Nav.IsEnabled = true; UndoButton.IsEnabled = true; RedoButton.IsEnabled = true; SimulateButton.IsEnabled = true; RefreshRecent(); StartAutosave();
         WelcomePage.Visibility = Visibility.Collapsed;
         Nav.Visibility = Visibility.Visible;
         Reload();

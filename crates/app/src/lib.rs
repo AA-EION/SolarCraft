@@ -15,6 +15,11 @@ use solarcraft_weather::{QcReport, Weather};
 use std::path::Path;
 
 pub mod api;
+pub mod autosave;
+pub mod categories;
+pub mod consumption;
+pub mod diagnostics;
+pub mod shared_library;
 pub mod bom_ops;
 pub mod chart_ops;
 pub mod catalog_ops;
@@ -23,6 +28,7 @@ pub mod curves;
 pub mod equipment_import;
 pub mod finance_ops;
 pub mod library_exchange;
+pub mod map_ops;
 mod load_import;
 pub mod photo;
 pub mod pictures;
@@ -57,6 +63,7 @@ pub(crate) fn save(s: &mut Store, p: &Project, op: &str) -> Result<()> { s.save(
 pub fn create_project(path: &Path, name: &str, lat: f64, lon: f64, target_kwp: Option<f64>) -> Result<Project> {
     let id = format!("prj-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let mut p = Project::new(&id, name, lat, lon);
+    report_ops::apply_new_project_options(&mut p);
     projects_ops::apply_defaults(&mut p, &projects_ops::user_defaults());
     if let Some(k) = target_kwp { p.set_by_pointer("/arrays/0/target_kwp", Value::from(k)).map_err(|m| e("INVALID_VALUE", m))?; }
     Store::create(path, &p).map_err(|x| e("PROJECT_CREATE", x))?;

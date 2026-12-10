@@ -249,6 +249,9 @@ pub struct RoofPhoto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Losses {
     pub soiling_pct: Field<f64>,
+    /// Soiling by calendar month (%, January first); replaces `soiling_pct` when set (SIM-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soiling_monthly_pct: Option<[f64; 12]>,
     pub module_quality_pct: Field<f64>,
     pub lid_pct: Field<f64>,
     pub mismatch_pct: Field<f64>,
@@ -308,6 +311,15 @@ pub struct SimulationSettings {
     /// Thermal-mass time constant in minutes; the cell temperature lags the steady state (SIM-006).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_time_constant_min: Option<f64>,
+    /// Sub-hourly self-consumption check with synthesised minute irradiance (SIM-011, SITE-009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_hourly: Option<simmodels::SubHourly>,
+    /// Multi-year yield table feeding the cash flow (SIM-013).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<simmodels::Lifetime>,
+    /// Snow cover loss (SIM-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snow: Option<simmodels::Snow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -426,10 +438,10 @@ impl Project {
                 site_shade: None, archived_shading: None, bifacial_rows: None,
             }],
             losses: Losses {
-                soiling_pct: Field::default(2.0), module_quality_pct: Field::default(0.0), lid_pct: Field::default(1.0),
+                soiling_pct: Field::default(2.0), soiling_monthly_pct: None, module_quality_pct: Field::default(0.0), lid_pct: Field::default(1.0),
                 mismatch_pct: Field::default(1.0), dc_wiring_pct: Field::default(1.5), ac_wiring_pct: Field::default(0.5), availability_pct: Field::default(0.0),
             },
-            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None },
+            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None, sub_hourly: None, lifetime: None, snow: None },
             weather: None, weather_years: vec![], uncertainty: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
@@ -510,11 +522,15 @@ impl Project {
                     site.entry(pointer.rsplit('/').next().unwrap_or_default().to_string()).or_insert(serde_json::Value::Null);
                 }
             }
+            "/losses/soiling_monthly_pct" => {
+                if let Some(losses) = doc.get_mut("losses").and_then(serde_json::Value::as_object_mut) { losses.entry("soiling_monthly_pct").or_insert(serde_json::Value::Null); }
+            }
             "/uncertainty" | "/ac_phases" => {
                 if let Some(root) = doc.as_object_mut() { root.entry(pointer[1..].to_string()).or_insert(serde_json::Value::Null); }
             }
             // Simulation model selections are omitted from the JSON while at their defaults.
-            "/simulation/diffuse_model" | "/simulation/diffuse_model_all_sources" | "/simulation/iam" | "/simulation/cell_temperature" | "/simulation/thermal_time_constant_min" => {
+            "/simulation/diffuse_model" | "/simulation/diffuse_model_all_sources" | "/simulation/iam" | "/simulation/cell_temperature" | "/simulation/thermal_time_constant_min"
+            | "/simulation/sub_hourly" | "/simulation/lifetime" | "/simulation/snow" => {
                 let key = pointer.rsplit('/').next().unwrap_or_default();
                 let default = match key {
                     "diffuse_model" => serde_json::to_value(DiffuseModel::default()),

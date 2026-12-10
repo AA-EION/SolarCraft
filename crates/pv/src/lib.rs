@@ -11,6 +11,8 @@ pub mod empirical;
 pub mod iam;
 pub mod inverter;
 pub mod irradiance;
+pub mod minute;
+pub mod snow;
 pub mod spa;
 mod spa_tables;
 pub mod temperature;

@@ -15,7 +15,7 @@
 //!   (case-insensitive). Version is `unverified.version`, else the catalog reference's version.
 //!   `on_duplicate`: `skip` (default), `new_revision` (adds a revision to the existing record),
 //!   `keep_both` (new id) or `fail` (nothing is written).
-use crate::plant_ops::{canonical_equipment_opts, KINDS};
+use crate::plant_ops::{canonical_equipment_opts, is_library_kind};
 use crate::userlib;
 use crate::{e, Result};
 use rusqlite::params;
@@ -70,7 +70,7 @@ fn csv_cell(s: &str) -> String { if s.contains([',', '"', '\n', '\r']) { format!
 
 /// Export the library (or the selected records) to JSON or CSV. `selection` lists `(kind, id)`.
 pub fn export(lib: &Path, output: &Path, format: &str, kind: Option<&str>, selection: Option<&[(String, String)]>, all_revisions: bool) -> Result<Value> {
-    if let Some(k) = kind { if !KINDS.contains(&k) { return Err(e("INVALID_ARGUMENT", format!("unknown kind '{k}'"))); } }
+    if let Some(k) = kind { if !is_library_kind(k) { return Err(e("INVALID_ARGUMENT", format!("unknown kind '{k}'"))); } }
     let rs = rows(lib, kind, selection, all_revisions && format == "json")?;
     let bytes = match format {
         "json" => {
@@ -161,7 +161,7 @@ fn set_path(root: &mut Value, path: &str, v: Value) {
 fn cell_value(path: &str, raw: &str, decimal_comma_ok: bool) -> Option<Value> {
     let t = raw.trim();
     if t.is_empty() { return None; }
-    if STRING_PATHS.contains(&path) { return Some(Value::String(t.to_string())); }
+    if STRING_PATHS.contains(&path) || crate::categories::is_text_field(path) { return Some(Value::String(t.to_string())); }
     if t.starts_with('[') || t.starts_with('{') { return serde_json::from_str(t).ok().or_else(|| Some(Value::String(t.into()))); }
     match t { "true" | "TRUE" | "True" => return Some(json!(true)), "false" | "FALSE" | "False" => return Some(json!(false)), _ => {} }
     let n = if decimal_comma_ok && t.matches(',').count() == 1 && !t.contains('.') { t.replace(',', ".") } else { t.to_string() };
@@ -239,7 +239,7 @@ fn from_csv(text: &str, o: &ImportOptions) -> Result<Parsed> {
             if let Some(v) = cell_value(path, cell, delim != ',') { set_path(&mut rec, path, v); }
         }
         let Some(kind) = kind else { errors.push(json!({"row": line, "message": "no kind: add a kind column or pass kind"})); continue };
-        if !KINDS.contains(&kind.as_str()) { errors.push(json!({"row": line, "message": format!("unknown kind '{kind}'")})); continue; }
+        if !is_library_kind(&kind) { errors.push(json!({"row": line, "message": format!("unknown kind '{kind}'")})); continue; }
         if let Some(v) = version { if rec.get("catalog_ref").is_none() && has_unverified(&kind) { set_path(&mut rec, "unverified.version", json!(v)); } }
         if rec["id"].as_str().is_none_or(str::is_empty) {
             let id = slug(&format!("{kind} {} {} {}", rec["manufacturer"].as_str().unwrap_or(""), rec["model"].as_str().unwrap_or(""), record_version(&rec)));
@@ -265,6 +265,8 @@ fn known_field(p: &str) -> bool {
         let samples = [serde_json::to_value(&lib.modules[0]), serde_json::to_value(InverterSpec::generic(5.0)), serde_json::to_value(BatterySpec::generic_lfp(10.0)), serde_json::to_value(BatteryInverterSpec::generic(5.0))];
         let mut set: BTreeSet<String> = samples.into_iter().flatten().filter_map(|v| v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>())).flatten().collect();
         set.extend(["unverified", "phases", "rated_va", "max_va", "voltage_v", "fuel_unit", "fuel_curve"].map(String::from));
+        set.extend(crate::categories::field_names().map(String::from));
+        set.insert("provenance".into());
         set
     }).contains(p)
 }
@@ -275,7 +277,7 @@ fn from_json(v: &Value, o: &ImportOptions) -> Result<Parsed> {
     for (n, x) in arr.iter().enumerate() {
         let kind = x.get("kind").and_then(Value::as_str).or(o.kind.as_deref());
         match (kind, x.get("record")) {
-            (Some(k), Some(r)) if KINDS.contains(&k) => candidates.push((n + 1, k.to_string(), r.clone())),
+            (Some(k), Some(r)) if is_library_kind(k) => candidates.push((n + 1, k.to_string(), r.clone())),
             _ => errors.push(json!({"row": n + 1, "message": "item needs a valid kind and a record"})),
         }
     }
@@ -345,7 +347,7 @@ fn restore(lib: &Path, text: &str, o: &ImportOptions) -> Result<Value> {
     let (mut written, mut present) = (0, 0);
     for it in items {
         let (Some(kind), Some(id), Some(rev)) = (it["kind"].as_str(), it["id"].as_str(), it["rev"].as_i64()) else { return Err(e("PARSE", "backup item without kind, id and rev")); };
-        if !KINDS.contains(&kind) { return Err(e("PARSE", format!("unknown kind '{kind}'"))); }
+        if !is_library_kind(kind) { return Err(e("PARSE", format!("unknown kind '{kind}'"))); }
         if o.dry_run { continue; }
         let n = tx.execute("INSERT OR IGNORE INTO item(kind,id,rev,body,source,updated_unix,deleted) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![kind, id, rev, it["record"].to_string(), it["source"].as_str().unwrap_or("imported"), it["updated_unix"].as_i64().unwrap_or_else(now), i64::from(it["deleted"].as_bool().unwrap_or(false))]).map_err(|x| e("LIBRARY", x))?;

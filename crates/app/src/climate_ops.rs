@@ -47,7 +47,7 @@ impl WeatherImportOptions {
             o.years = v.as_array().ok_or_else(|| bad("'years' must be an array of integers"))?.iter()
                 .map(|y| y.as_i64().map(|y| y as i32).ok_or_else(|| bad("'years' must be an array of integers"))).collect::<Result<_>>()?;
         }
-        if !["auto", "epw", "pvgis", "tmy3", "csv", "wbv"].contains(&o.format.as_str()) { return Err(bad("'format' must be auto, epw, pvgis, tmy3, csv or wbv")); }
+        if !["auto", "epw", "pvgis", "tmy3", "csv", "dwd", "wbv"].contains(&o.format.as_str()) { return Err(bad("'format' must be auto, epw, pvgis, tmy3, csv, dwd or wbv")); }
         Ok(o)
     }
 }
@@ -65,13 +65,14 @@ pub fn read_weather_file(file: &Path, site: &Site, o: &WeatherImportOptions) -> 
     }
     let text = String::from_utf8_lossy(&bytes);
     let kind = match o.format.as_str() {
-        "epw" => TextFormat::Epw, "pvgis" => TextFormat::PvgisJson, "tmy3" => TextFormat::Tmy3, "csv" => TextFormat::Csv,
+        "epw" => TextFormat::Epw, "pvgis" => TextFormat::PvgisJson, "tmy3" => TextFormat::Tmy3, "csv" => TextFormat::Csv, "dwd" => TextFormat::DwdTry,
         _ => solarcraft_weather::detect_format(&text),
     };
     Ok(match kind {
         TextFormat::PvgisJson => vec![solarcraft_weather::parse_pvgis_tmy(&text, &name).map_err(parse)?],
         TextFormat::Epw => vec![solarcraft_weather::parse_epw(&text, &name).map_err(parse)?],
         TextFormat::Tmy3 => vec![solarcraft_weather::parse_tmy3(&text, &name).map_err(parse)?],
+        TextFormat::DwdTry => vec![solarcraft_weather::parse_dwd_try(&text, &name, Some((site.latitude.value, site.longitude.value, site.elevation.value))).map_err(parse)?],
         TextFormat::Csv => {
             let csv = CsvOptions { latitude: site.latitude.value, longitude: site.longitude.value, elevation: site.elevation.value,
                 utc_offset_h: o.utc_offset_h.unwrap_or_else(|| site.utc_offset()), stamp: o.stamp, year: o.year };

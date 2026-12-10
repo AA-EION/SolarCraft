@@ -6,7 +6,14 @@
 //! - only `.solarcraft` project files are created or modified;
 //! - no command execution; the only network call (PVGIS) needs
 //!   `confirm_network: true` and sends only site coordinates;
-//! - edits support `dry_run` previews, and every saved change can be undone.
+//! - edits support `dry_run` previews, and every saved change can be undone;
+//! - mutating tools accept an `idempotency_key`: repeating a call with the same key and arguments
+//!   returns the stored result, the same key with different arguments is refused;
+//! - an optional local Streamable HTTP transport (`--http`, off by default) is bound to
+//!   127.0.0.1 and needs a bearer token from a file; see `docs/mcp/http.md`.
+mod http;
+mod idempotency;
+
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -16,12 +23,28 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use solarcraft_app as app;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 struct SolarCraftMcp {
-    #[expect(dead_code, reason = "read by the tool_handler macro")]
     tool_router: ToolRouter<Self>,
     workspace: PathBuf,
+    /// Results of calls made with an `idempotency_key`, shared by every session of this server.
+    idem: Arc<Mutex<idempotency::Store>>,
+}
+
+/// Tools that never change anything on disk; they ignore `idempotency_key`.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "list_projects", "get_project", "validate", "explain", "get_results", "get_stringing", "get_bill_of_materials", "get_protection_devices", "get_phase_balance",
+    "results_hours", "chart_list", "report_template_list", "results_channels", "results_heatmap", "results_environment", "iv_curves", "report_picture_list",
+    "cash_flow", "sensitivity", "compare_variants", "library_list", "catalog_search", "catalog_details", "scene_get", "scene_library", "scene_rules",
+    "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables", "scene_shading", "scene_render", "equipment_updates", "list_templates",
+    "user_defaults", "history", "size_debt", "offgrid_sizing", "compare_pvsol", "consumption_list", "category_search", "library_search_merged",
+];
+
+/// The argument every mutating tool accepts (added to the advertised input schemas).
+fn idempotency_property() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 200, "description": "Optional. Repeating the call with the same key and the same arguments returns the stored result instead of running again; the same key with different arguments is an error."})
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -131,6 +154,60 @@ struct TemplateNewArgs {
 
 #[derive(Deserialize, JsonSchema)]
 struct TemplateIdArgs { id: String }
+
+#[derive(Deserialize, JsonSchema)]
+struct ConsumptionListArgs {
+    /// Words that must occur in name, description, category, country or tags.
+    query: Option<String>,
+    /// residential, commercial, industrial, agriculture, public or other.
+    category: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConsumptionImportArgs {
+    /// CSV file within the workspace: one value per line or `timestamp,value`, a full year. `#` header lines may carry name, description, category, country, tags, unit.
+    source: String,
+    name: Option<String>,
+    description: Option<String>,
+    category: Option<String>,
+    country: Option<String>,
+    tags: Option<Vec<String>>,
+    /// `kWh` (default) or `kW`.
+    unit: Option<String>,
+    /// Standard-time UTC offset used to check timestamps (default 0).
+    utc_offset_h: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ConsumptionApplyArgs {
+    file: String,
+    /// Profile id from consumption_list (`builtin:residential`, `up-...`).
+    id: String,
+    /// Built-in shapes only: annual consumption in kWh.
+    annual_kwh: Option<f64>,
+    /// Apply a stored series to this island instead of the base load.
+    island: Option<String>,
+    /// Apply a stored series to this consumer load id.
+    consumer: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CategorySaveArgs {
+    /// tracker, mounting_system, fuse, circuit_breaker, spd, cable, heat_pump, boiler or hot_water_tank.
+    category: String,
+    /// Record with id, manufacturer, model and the category's fields (see the category schemas).
+    record: Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CategorySearchArgs {
+    /// tracker, mounting_system, fuse, circuit_breaker, spd, cable, heat_pump, boiler or hot_water_tank; all when omitted.
+    category: Option<String>,
+    query: Option<String>,
+    /// Field filters: exact text or number, or {min, max}.
+    filters: Option<Value>,
+    limit: Option<u64>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct ExampleArgs {
@@ -677,7 +754,10 @@ impl SolarCraftMcp {
 
 #[tool_router]
 impl SolarCraftMcp {
-    fn new(workspace: PathBuf) -> Self { Self { tool_router: Self::tool_router(), workspace } }
+    fn new(workspace: PathBuf) -> Self {
+        let idem = idempotency::Store::new(Some(workspace.join(".solarcraft-config").join("idempotency.json")));
+        Self { tool_router: Self::tool_router(), workspace, idem: Arc::new(Mutex::new(idem)) }
+    }
 
     #[tool(description = "List SolarCraft project files (.solarcraft) in the workspace.")]
     async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
@@ -1244,6 +1324,34 @@ impl SolarCraftMcp {
         self.api("apply_equipment_update", json!({"catalog": self.catalog(), "file": f, "kind": a.kind, "id": a.id, "to_version": a.to_version, "force": a.force}))
     }
 
+    #[tool(description = "List consumption load profiles: built-in synthetic shapes (builtin:residential, office, retail, flat) and profiles imported into the workspace consumption library, with metadata.")]
+    async fn consumption_list(&self, Parameters(a): Parameters<ConsumptionListArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("consumption_list", json!({"profiles": self.profiles(), "query": a.query, "category": a.category}))
+    }
+
+    #[tool(description = "Import a consumption CSV (a full year of kWh or kW values) into the workspace consumption library with metadata. Importing the same content and name again replaces it. Side effect: writes the library.")]
+    async fn consumption_import(&self, Parameters(a): Parameters<ConsumptionImportArgs>) -> Result<CallToolResult, ErrorData> {
+        let src = self.path(&a.source, false, true)?;
+        self.api("consumption_import", json!({"profiles": self.profiles(), "source": src, "name": a.name, "description": a.description, "category": a.category, "country": a.country, "tags": a.tags, "unit": a.unit, "utc_offset_h": a.utc_offset_h}))
+    }
+
+    #[tool(description = "Apply a consumption profile to a project: a built-in shape sets the synthetic profile (optionally with annual_kwh); a stored series becomes the base, island or consumer load. One undoable change.")]
+    async fn consumption_apply(&self, Parameters(a): Parameters<ConsumptionApplyArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("consumption_apply", json!({"profiles": self.profiles(), "file": f, "id": a.id, "annual_kwh": a.annual_kwh, "island": a.island, "consumer": a.consumer}))
+    }
+
+    #[tool(description = "Search the workspace equipment library for catalog categories (trackers, mounting systems, fuses, circuit breakers, SPDs, cables, heat pumps, boilers, hot water tanks) by words and field filters. Save records with category_save.")]
+    async fn category_search(&self, Parameters(a): Parameters<CategorySearchArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("category_search", json!({"library": self.library(), "include_shared": false, "category": a.category, "query": a.query, "filters": a.filters, "limit": a.limit}))
+    }
+
+    #[tool(description = "Save a catalog-category record (tracker, mounting system, fuse, circuit breaker, SPD, cable, heat pump, boiler, hot water tank) to the workspace equipment library; validated against the category schema, a new revision when the id exists. Side effect: writes the library.")]
+    async fn category_save(&self, Parameters(a): Parameters<CategorySaveArgs>) -> Result<CallToolResult, ErrorData> {
+        if !app::categories::is_category(&a.category) { return Err(ErrorData::invalid_params(format!("'{}' is not a catalog category; use {}", a.category, app::categories::kinds().join(", ")), None)); }
+        self.api("library_save", json!({"library": self.library(), "kind": a.category, "record": a.record}))
+    }
+
     #[tool(description = "Save the project's design as a template (no weather, results, customer data, photos or scene unless include_scene) in the workspace templates folder.")]
     async fn save_template(&self, Parameters(a): Parameters<TemplateSaveArgs>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
@@ -1291,6 +1399,7 @@ impl SolarCraftMcp {
 
 impl SolarCraftMcp {
     fn library(&self) -> PathBuf { self.workspace.join("library.sqlite") }
+    fn profiles(&self) -> PathBuf { self.workspace.join("consumption.sqlite") }
     fn catalog(&self) -> PathBuf { self.workspace.join("catalog.sqlite") }
     fn api(&self, method: &str, params: Value) -> Result<CallToolResult, ErrorData> {
         match app::api::dispatch(method, &params, &mut |_| true) { Ok(v) => ok(v), Err(e) => app_err(e) }
@@ -1299,6 +1408,56 @@ impl SolarCraftMcp {
 
 #[tool_handler]
 impl ServerHandler for SolarCraftMcp {
+    async fn call_tool(&self, mut request: rmcp::model::CallToolRequestParams, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        // `idempotency_key` is handled here, before the tool sees its arguments.
+        let key = match request.arguments.as_mut().and_then(|a| a.remove("idempotency_key")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(k)) => { idempotency::validate_key(&k).map_err(|m| ErrorData::invalid_params(m, None))?; Some(k) }
+            Some(_) => return Err(ErrorData::invalid_params("idempotency_key must be a string".to_string(), None)),
+        };
+        let tool = request.name.to_string();
+        let Some(key) = key.filter(|_| !READ_ONLY_TOOLS.contains(&tool.as_str())) else {
+            return self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await;
+        };
+        let args = request.arguments.clone().map(Value::Object).unwrap_or(Value::Null);
+        let fingerprint = idempotency::fingerprint(&tool, &args);
+        match self.idem.lock().unwrap_or_else(|e| e.into_inner()).begin(&key, &tool, &fingerprint) {
+            idempotency::Begin::Replay(stored) => {
+                if let Ok(result) = serde_json::from_value::<CallToolResult>(stored) { return Ok(rmcp::model::CallToolResponse::Complete(result)); }
+                // A stored result that no longer parses is treated as absent and run again below.
+            }
+            idempotency::Begin::Mismatch(message) => return Err(ErrorData::invalid_params(message, Some(json!({"idempotency_key": key})))),
+            idempotency::Begin::InFlight => return Err(ErrorData::invalid_params(format!("a call with idempotency_key '{key}' is still running"), None)),
+            idempotency::Begin::Fresh => {}
+        }
+        let outcome = self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, request, context)).await;
+        let stored = match &outcome {
+            Ok(rmcp::model::CallToolResponse::Complete(r)) if r.is_error != Some(true) => serde_json::to_value(r).ok(),
+            _ => None,
+        };
+        self.idem.lock().unwrap_or_else(|e| e.into_inner()).finish(&key, &tool, &fingerprint, stored);
+        outcome
+    }
+
+    async fn list_tools(&self, _request: Option<rmcp::model::PaginatedRequestParams>, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let supports_cache_hints = context.protocol_version().is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let tools = self.tool_router.list_all().into_iter().map(|mut tool| {
+            if !READ_ONLY_TOOLS.contains(&tool.name.as_ref()) {
+                let mut schema = (*tool.input_schema).clone();
+                match schema.get_mut("properties").and_then(Value::as_object_mut) {
+                    Some(props) => { props.insert("idempotency_key".into(), idempotency_property()); }
+                    None => { schema.insert("properties".into(), json!({"idempotency_key": idempotency_property()})); }
+                }
+                tool.input_schema = Arc::new(schema);
+            }
+            tool
+        }).collect();
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE), tools, meta: None, next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0), cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
@@ -1306,14 +1465,32 @@ impl ServerHandler for SolarCraftMcp {
     }
 }
 
+/// Value of `--flag value`.
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str) }
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let ws = args.iter().position(|a| a == "--workspace").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let ws = flag_value(&args, "--workspace").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
     let ws = ws.canonicalize().map_err(|e| format!("workspace {}: {e}", ws.display()))?;
     eprintln!("solarcraft-mcp: workspace {}", ws.display());
     // Recent projects, defaults and templates stay inside the workspace unless the operator chose a folder.
     if std::env::var_os("SOLARCRAFT_CONFIG").is_none() { std::env::set_var("SOLARCRAFT_CONFIG", ws.join(".solarcraft-config")); }
+    if args.iter().any(|a| a == "--http") {
+        // Optional local Streamable HTTP transport (MCP-004); stdio is not served in this mode.
+        let token_file = flag_value(&args, "--http-token-file").ok_or("--http needs --http-token-file <file> holding the bearer token")?;
+        let cfg = http::HttpConfig {
+            bind: flag_value(&args, "--http-bind").unwrap_or(http::DEFAULT_BIND).parse().map_err(|e| format!("--http-bind: {e}"))?,
+            token: http::load_token(Path::new(token_file))?,
+            allow_remote: args.iter().any(|a| a == "--http-allow-remote"),
+            allowed_hosts: args.iter().enumerate().filter(|(_, a)| *a == "--http-allowed-host").filter_map(|(i, _)| args.get(i + 1).cloned()).collect(),
+        };
+        let template = SolarCraftMcp::new(ws);
+        let running = http::start(cfg, move || template.clone(), tokio::runtime::Handle::current())?;
+        eprintln!("solarcraft-mcp: Streamable HTTP on http://{}/mcp (bearer token required)", running.addr);
+        tokio::task::spawn_blocking(move || running.wait()).await?;
+        return Ok(());
+    }
     let service = SolarCraftMcp::new(ws).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())

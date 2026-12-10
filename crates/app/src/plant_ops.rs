@@ -15,6 +15,9 @@ use std::path::Path;
 /// Equipment kinds shared by the project library, the user library and the catalog.
 pub const KINDS: [&str; 5] = ["module", "inverter", "battery", "battery_inverter", "generator"];
 
+/// Whether the user library can hold records of `kind`: project equipment or a catalog category (CAT-013).
+pub fn is_library_kind(kind: &str) -> bool { KINDS.contains(&kind) || crate::categories::is_category(kind) }
+
 fn positive(v: f64, name: &str) -> Result<()> { if v.is_finite() && v > 0.0 { Ok(()) } else { Err(e("EQUIPMENT_INVALID", format!("{name} must be positive"))) } }
 
 /// Check an equipment record and return it in canonical form (modules are fitted).
@@ -68,7 +71,8 @@ pub fn canonical_equipment_opts(kind: &str, record: &Value, fit: bool) -> Result
             positive(g.rated_va, "rated_va")?; positive(g.max_va, "max_va")?;
             serde_json::to_value(g).unwrap_or_default()
         }
-        _ => return Err(e("INVALID_ARGUMENT", format!("unknown equipment kind '{kind}' (use {})", KINDS.join(", ")))),
+        k if crate::categories::is_category(k) => crate::categories::canonical(k, record)?,
+        _ => return Err(e("INVALID_ARGUMENT", format!("unknown equipment kind '{kind}' (use {}, {})", KINDS.join(", "), crate::categories::kinds().join(", ")))),
     })
 }
 
@@ -130,17 +134,25 @@ pub fn import_consumer_load(path: &Path, file: &Path, unit: &str, consumer: &str
 
 fn import_profile(path: &Path, file: &Path, unit: &str, island: Option<&str>, consumer: Option<&str>) -> Result<Value> {
     let text = std::fs::read_to_string(file).map_err(|x| e("FILE_READ", format!("{}: {x}", file.display())))?;
+    let (s, p) = open(path)?;
+    let series = crate::load_import::parse(&text, unit, p.site.utc_offset())?;
+    drop((s, p));
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    apply_series(path, series, &name, island, consumer)
+}
+
+/// Store a parsed consumption series in the project and make it the base, island or consumer load.
+pub(crate) fn apply_series(path: &Path, series: crate::load_import::Series, name: &str, island: Option<&str>, consumer: Option<&str>) -> Result<Value> {
     let (mut s, mut p) = open(path)?;
     let id = island.map(|name| p.island_clusters.iter().position(|c| c.name == name)
         .ok_or_else(|| e("NOT_FOUND", format!("Unknown island '{name}'.")))).transpose()?;
     let consumer_id = consumer.map(|id| p.consumer_loads.iter().position(|c| c.id == id)
         .ok_or_else(|| e("NOT_FOUND", format!("Unknown consumer '{id}'.")))).transpose()?;
-    let series = crate::load_import::parse(&text, unit, p.site.utc_offset())?;
     let total: f64 = series.values.iter().sum();
     if !total.is_finite() { return Err(e("LOAD_PARSE", "Annual consumption exceeds the supported numeric range.")); }
     let bytes = serde_json::to_vec(&series.values).map_err(|x| e("ENCODE", x))?;
     let hash = s.put_blob("load", "application/vnd.solarcraft.load+json", &bytes).map_err(|x| e("PROJECT_SAVE", x))?;
-    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = name.to_string();
     let profile = LoadProfile::Series { blob: hash, name: name.clone(), step_minutes: series.step_minutes, values: series.values.len(), local_year: series.local_year };
     let operation = if let Some(i) = consumer_id {
         let load = &mut p.consumer_loads[i];

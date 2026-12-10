@@ -4,7 +4,7 @@
 //! work offline, keep every revision, and are copied into a project when
 //! selected (so projects stay portable and never depend on the library or a
 //! subscription).
-use crate::plant_ops::{canonical_equipment, KINDS};
+use crate::plant_ops::{canonical_equipment, is_library_kind};
 use crate::{e, open, save, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -57,7 +57,11 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
 pub fn list(lib: &Path, kind: Option<&str>, query: Option<&str>) -> Result<Vec<Item>> { list_limited(lib, kind, query, 200) }
 
 pub fn list_limited(lib: &Path, kind: Option<&str>, query: Option<&str>, limit: usize) -> Result<Vec<Item>> {
-    let c = conn(lib)?;
+    query_items(&conn(lib)?, kind, query, limit)
+}
+
+/// The query behind [`list_limited`], on an already open connection (read-only shared libraries use it too).
+pub(crate) fn query_items(c: &Connection, kind: Option<&str>, query: Option<&str>, limit: usize) -> Result<Vec<Item>> {
     let words: Vec<String> = query.unwrap_or("").split_whitespace().map(|w| format!("%{}%", w.to_lowercase())).collect();
     let mut sql = "SELECT i.kind,i.id,i.rev,i.body,i.source,i.updated_unix FROM item i JOIN (SELECT kind,id,MAX(rev) r FROM item GROUP BY kind,id) m ON i.kind=m.kind AND i.id=m.id AND i.rev=m.r WHERE i.deleted=0".to_string();
     let mut args: Vec<String> = vec![];
@@ -122,6 +126,7 @@ pub fn delete(lib: &Path, kind: &str, id: &str) -> Result<()> {
 
 /// Copy a library record into a project (the project keeps its own copy).
 pub fn pin(lib: &Path, project: &Path, kind: &str, id: &str) -> Result<Value> {
+    if crate::categories::is_category(kind) { return Err(e("NOT_PINNABLE", format!("{kind} records are reference data; the project model has no slot for them yet"))); }
     let it = get(lib, kind, id)?;
     // Imported modules are fitted when first used.
     let rec = canonical_equipment(kind, &it.record)?;
@@ -140,7 +145,7 @@ pub fn import_file(lib: &Path, file: &Path, source: &str) -> Result<Vec<Item>> {
     let arr = arr.as_array().ok_or_else(|| e("PARSE", "expected an array of {kind, record}"))?;
     let mut out = vec![];
     for x in arr {
-        let kind = x.get("kind").and_then(Value::as_str).filter(|k| KINDS.contains(k)).ok_or_else(|| e("PARSE", "item without a valid kind"))?;
+        let kind = x.get("kind").and_then(Value::as_str).filter(|k| is_library_kind(k)).ok_or_else(|| e("PARSE", "item without a valid kind"))?;
         out.push(put(lib, kind, x.get("record").unwrap_or(&Value::Null), source)?);
     }
     Ok(out)

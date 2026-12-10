@@ -44,16 +44,16 @@ pub struct CsvOptions {
     pub year: Option<i32>,
 }
 
-struct Row {
-    start: i64,
-    month: u32,
-    day: u32,
-    ghi: f64,
-    dni: Option<f64>,
-    dhi: Option<f64>,
-    temp: f64,
-    wind: Option<f64>,
-    pressure: f64,
+pub(crate) struct Row {
+    pub(crate) start: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) ghi: f64,
+    pub(crate) dni: Option<f64>,
+    pub(crate) dhi: Option<f64>,
+    pub(crate) temp: f64,
+    pub(crate) wind: Option<f64>,
+    pub(crate) pressure: f64,
 }
 
 /// Year (UTC) of the middle of the series, used to label multi-year data.
@@ -127,14 +127,14 @@ fn parse_timestamp(s: &str) -> Option<(i64, u32, u32, u32, u32, Option<f64>)> {
     ((1..=12).contains(&mo) && (1..=31).contains(&day) && h <= 24 && m < 60).then_some((y, mo, day, h, m, offset))
 }
 
-fn local_start(y: i64, mo: u32, d: u32, h: u32, m: u32, stamp: Stamp) -> i64 {
+pub(crate) fn local_start(y: i64, mo: u32, d: u32, h: u32, m: u32, stamp: Stamp) -> i64 {
     stamp.to_start(days_from_civil(y, mo, d) * 86400 + i64::from(h) * 3600 + i64::from(m) * 60)
 }
 
-struct Meta { latitude: f64, longitude: f64, elevation: f64, provenance: Provenance }
+pub(crate) struct Meta { pub(crate) latitude: f64, pub(crate) longitude: f64, pub(crate) elevation: f64, pub(crate) provenance: Provenance }
 
 /// Validate, drop 29 February, derive missing components and build the hourly series.
-fn finish(mut rows: Vec<Row>, meta: Meta, contiguous: bool, label: &str) -> Result<Weather, WeatherError> {
+pub(crate) fn finish(mut rows: Vec<Row>, meta: Meta, contiguous: bool, label: &str) -> Result<Weather, WeatherError> {
     let mut notes = meta.provenance.notes.clone();
     if contiguous {
         // A leap-year file that already omits 29 February jumps from 28 February 23:00 to 1 March 00:00.
@@ -189,7 +189,7 @@ fn finish(mut rows: Vec<Row>, meta: Meta, contiguous: bool, label: &str) -> Resu
     Ok(Weather { latitude: meta.latitude, longitude: meta.longitude, elevation: meta.elevation, horizon_applied: false, provenance, hours })
 }
 
-fn user_provenance(provider: &str, dataset: String, source: &str, notes: Vec<String>) -> Provenance {
+pub(crate) fn user_provenance(provider: &str, dataset: String, source: &str, notes: Vec<String>) -> Provenance {
     Provenance { provider: provider.into(), dataset, url: source.into(), retrieved_unix: crate::now(), licence: "As supplied by the user; check the file's source licence.".into(), notes }
 }
 
@@ -222,7 +222,7 @@ pub fn parse_tmy3(text: &str, source_name: &str) -> Result<Weather, WeatherError
     let col = |aliases: &[&str]| find_column(&columns, aliases);
     let starts = |prefix: &str| columns.iter().position(|c| lower(c).starts_with(prefix));
     let (ghi_c, dni_c, dhi_c, temp_c, wind_c, pres_c) = if nsrdb {
-        (col(&["ghi"]), col(&["dni"]), col(&["dhi"]), col(&["temperature", "temp"]), col(&["windspeed"]), col(&["pressure"]))
+        (col(&["ghi"]), col(&["dni"]), col(&["dhi"]), col(&["temperature", "temp", "tdry"]), col(&["windspeed", "wspd"]), col(&["pressure", "pres"]))
     } else {
         (starts("ghi (w"), starts("dni (w"), starts("dhi (w"), starts("dry-bulb"), starts("wspd"), starts("pressure"))
     };
@@ -327,7 +327,7 @@ pub fn parse_generic_csv(text: &str, source_name: &str, o: &CsvOptions) -> Resul
 
 /// File layouts recognised by [`detect_format`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextFormat { PvgisJson, Epw, Tmy3, Csv }
+pub enum TextFormat { PvgisJson, Epw, Tmy3, Csv, DwdTry }
 
 pub fn detect_format(text: &str) -> TextFormat {
     let t = text.trim_start_matches('\u{feff}').trim_start();
@@ -335,6 +335,7 @@ pub fn detect_format(text: &str) -> TextFormat {
     let mut lines = t.lines();
     let first = lines.next().unwrap_or("");
     if first.starts_with("LOCATION,") { return TextFormat::Epw; }
+    if crate::dwd::looks_like_dwd_try(t) { return TextFormat::DwdTry; }
     let second = lines.next().unwrap_or("");
     let f1 = split_csv(first, ',');
     let nsrdb = f1.first().is_some_and(|f| lower(f) == "source") && f1.iter().any(|f| lower(f) == "latitude");
@@ -474,6 +475,18 @@ mod tests {
         // 00:30 local at UTC−4 is the midpoint of 04:00–05:00 UTC.
         assert_eq!(w.hours[0].unix_mid, days_from_civil(2020, 1, 1) * 86400 + 4 * 3600 + 1800);
         assert_eq!((w.hours[8].ghi, w.hours[8].dni, w.hours[8].dhi, w.elevation), (450.0, 200.0, 50.0, 100.0));
+    }
+
+    #[test]
+    fn sam_csv_column_names_are_read_like_nsrdb() {
+        // SAM weather files share the NSRDB metadata lines but name columns Tdry, Pres, Wspd.
+        let mut s = String::from("Source,Location ID,City,State,Country,Latitude,Longitude,Time Zone,Elevation\nSAM,1,X,Y,Z,10.5,-70.25,-4,100\nYear,Month,Day,Hour,Minute,GHI,DNI,DHI,Tdry,Pres,Wspd\n");
+        for day in days_from_civil(2019, 1, 1)..days_from_civil(2020, 1, 1) {
+            let (y, m, d) = civil_from_days(day);
+            for h in 0..24 { s.push_str(&format!("{y},{m},{d},{h},30,{},{},50,21.5,990,4.25\n", if (7..18).contains(&h) { 450 } else { 0 }, if (7..18).contains(&h) { 200 } else { 0 })); }
+        }
+        let w = parse_tmy3(&s, "sam.csv").unwrap();
+        assert_eq!((w.hours[8].temp_air, w.hours[8].wind, w.hours[8].pressure), (21.5, 4.25, 99_000.0));
     }
 
     #[test]

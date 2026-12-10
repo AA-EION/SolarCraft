@@ -33,19 +33,76 @@ fn write(p: &Path, v: &Value) -> Result<()> {
     std::fs::write(p, serde_json::to_vec_pretty(v).unwrap_or_default()).map_err(|x| e("FILE_WRITE", format!("{}: {x}", p.display())))
 }
 
-// ---------------------------------------------------------------- UI settings
+// ---------------------------------------------------------------- UI settings and options (PRJ-006, PRJ-018)
 
-/// `ui_settings`: language, unit system and default template, plus what the shells need to build pickers.
+/// Diagnostics levels: what the local error log records (CAT-012).
+pub const DIAGNOSTICS_LEVELS: [&str; 3] = ["off", "errors", "verbose"];
+/// Autosave snapshot interval bounds in seconds (0 turns snapshots off).
+pub const AUTOSAVE_MIN_S: u64 = 5;
+pub const AUTOSAVE_MAX_S: u64 = 3600;
+pub const AUTOSAVE_DEFAULT_S: u64 = 60;
+const MAX_LIBRARY_FOLDERS: usize = 16;
+/// Simulation model choices a user can make a default for new projects.
+pub const DEFAULT_MODEL_KEYS: [&str; 4] = ["diffuse_model", "transposition", "iam", "cell_temperature"];
+/// Currencies offered by the pickers; any ISO 4217 style code (three capital letters) is accepted.
+const COMMON_CURRENCIES: [&str; 12] = ["EUR", "USD", "GBP", "CHF", "BRL", "COP", "MXN", "CLP", "PLN", "CZK", "TRY", "AUD"];
+
+pub(crate) fn saved_settings() -> Value { read(&settings_file()).unwrap_or_else(|| json!({})) }
+
+/// Library folders chosen in the options (extra user-library folders searched with the personal library).
+pub fn library_folders() -> Vec<PathBuf> {
+    saved_settings()["library_folders"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default()
+}
+
+/// The company-shared library folder and whether the user may write to it.
+pub fn shared_library() -> Option<(PathBuf, bool)> {
+    let s = saved_settings();
+    let path = s["shared_library_path"].as_str().filter(|p| !p.is_empty())?;
+    Some((PathBuf::from(path), s["shared_library_writable"].as_bool().unwrap_or(false)))
+}
+
+pub fn diagnostics_level() -> String {
+    saved_settings()["diagnostics_level"].as_str().filter(|l| DIAGNOSTICS_LEVELS.contains(l)).unwrap_or("errors").to_string()
+}
+
+pub fn autosave_interval_s() -> u64 { saved_settings()["autosave_interval_s"].as_u64().unwrap_or(AUTOSAVE_DEFAULT_S) }
+
+/// Options that only seed new projects (currency, default simulation models). Never touches an existing
+/// project, so stored results and `inputs_hash` are unaffected.
+pub(crate) fn apply_new_project_options(p: &mut solarcraft_model::Project) {
+    let s = saved_settings();
+    if let Some(c) = s["currency"].as_str() { let _ = p.set_by_pointer("/tariff/currency", json!(c)); }
+    if let Some(m) = s["default_models"].as_object() { for (k, v) in m { let _ = p.set_by_pointer(&format!("/simulation/{k}"), v.clone()); } }
+}
+
+/// `ui_settings`: the per-user options document (language, units, currency, default template, autosave
+/// interval, default simulation models, library folders, company-shared library, diagnostics level), plus
+/// what the shells need to build pickers.
 pub fn ui_settings() -> Value {
-    let saved = read(&settings_file()).unwrap_or_else(|| json!({}));
+    let saved = saved_settings();
+    let folders: Vec<Value> = library_folders().iter().map(|f| json!({"path": f, "exists": f.is_dir()})).collect();
     json!({
         "settings": {
             "language": saved["language"].as_str().unwrap_or("en"),
             "unit_system": saved["unit_system"].as_str().unwrap_or("metric"),
             "default_template": saved["default_template"],
+            "currency": saved["currency"],
+            "autosave_interval_s": saved["autosave_interval_s"].as_u64().unwrap_or(AUTOSAVE_DEFAULT_S),
+            "default_models": saved.get("default_models").filter(|m| m.is_object()).cloned().unwrap_or_else(|| json!({})),
+            "library_folders": saved.get("library_folders").filter(|m| m.is_array()).cloned().unwrap_or_else(|| json!([])),
+            "shared_library_path": saved["shared_library_path"],
+            "shared_library_writable": saved["shared_library_writable"].as_bool().unwrap_or(false),
+            "diagnostics_level": diagnostics_level(),
         },
         "languages": crate::ui_strings::LANGUAGES.iter().map(|(tag, name)| json!({"tag": tag, "name": name})).collect::<Vec<_>>(),
         "unit_systems": ["metric", "imperial"],
+        "saved_keys": saved.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+        "currencies": COMMON_CURRENCIES,
+        "diagnostics_levels": DIAGNOSTICS_LEVELS,
+        "limits": {"autosave_interval_s": {"off": 0, "min": AUTOSAVE_MIN_S, "max": AUTOSAVE_MAX_S, "default": AUTOSAVE_DEFAULT_S}, "library_folders": MAX_LIBRARY_FOLDERS},
+        "default_model_keys": DEFAULT_MODEL_KEYS,
+        "library_folder_status": folders,
+        "settings_file": settings_file(),
         "units": {
             "metric": {"length": "m", "area": "m²", "temperature": "°C", "wind": "m/s", "cable": "mm²"},
             "imperial": {"length": "ft", "area": "ft²", "temperature": "°F", "wind": "mph", "cable": "AWG/kcmil"},
@@ -55,8 +112,20 @@ pub fn ui_settings() -> Value {
     })
 }
 
+fn path_string(v: &Value, what: &str) -> Result<String> {
+    let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad(format!("{what} must be a non-empty path")))?;
+    if s.contains('\0') { return Err(bad(format!("{what} contains an invalid character"))); }
+    Ok(s.to_string())
+}
+
+/// Save options; every key is optional, `null` clears a key. Unknown keys are refused so a typo cannot be lost silently.
 pub fn set_ui_settings(params: &Value) -> Result<Value> {
-    let mut saved = read(&settings_file()).unwrap_or_else(|| json!({}));
+    const KEYS: [&str; 10] = ["language", "unit_system", "default_template", "currency", "autosave_interval_s", "default_models", "library_folders", "shared_library_path", "shared_library_writable", "diagnostics_level"];
+    if let Some(obj) = params.as_object() {
+        if let Some(k) = obj.keys().find(|k| !KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "idempotency_key")) { return Err(bad(format!("unknown option '{k}'; use {}", KEYS.join(", ")))); }
+    }
+    let mut saved = saved_settings();
+    let remove = |saved: &mut Value, k: &str| { saved.as_object_mut().map(|o| o.remove(k)); };
     if let Some(lang) = params.get("language") {
         let tag = lang.as_str().unwrap_or("");
         if !crate::ui_strings::LANGUAGES.iter().any(|(t, _)| t.eq_ignore_ascii_case(tag)) { return Err(bad("language must be one of en, es, de, pt-BR, fr, it, pl, cs, tr")); }
@@ -69,8 +138,57 @@ pub fn set_ui_settings(params: &Value) -> Result<Value> {
     if let Some(t) = params.get("default_template") {
         match t.as_str() {
             Some(name) => { get_template(name)?; saved["default_template"] = json!(name); }
-            None if t.is_null() => { saved.as_object_mut().map(|o| o.remove("default_template")); }
+            None if t.is_null() => remove(&mut saved, "default_template"),
             None => return Err(bad("default_template must be a template name or null")),
+        }
+    }
+    if let Some(c) = params.get("currency") {
+        if c.is_null() { remove(&mut saved, "currency"); } else {
+            let code = c.as_str().unwrap_or("").trim().to_ascii_uppercase();
+            if code.len() != 3 || !code.chars().all(|ch| ch.is_ascii_uppercase()) { return Err(bad("currency must be a three-letter code such as EUR or USD")); }
+            saved["currency"] = json!(code);
+        }
+    }
+    if let Some(a) = params.get("autosave_interval_s") {
+        if a.is_null() { remove(&mut saved, "autosave_interval_s"); } else {
+            let n = a.as_u64().ok_or_else(|| bad("autosave_interval_s must be a whole number of seconds"))?;
+            if n != 0 && !(AUTOSAVE_MIN_S..=AUTOSAVE_MAX_S).contains(&n) { return Err(bad(format!("autosave_interval_s must be 0 (off) or {AUTOSAVE_MIN_S} to {AUTOSAVE_MAX_S} seconds"))); }
+            saved["autosave_interval_s"] = json!(n);
+        }
+    }
+    if let Some(m) = params.get("default_models") {
+        if m.is_null() { remove(&mut saved, "default_models"); } else {
+            let obj = m.as_object().ok_or_else(|| bad("default_models must be an object"))?;
+            let mut scratch = solarcraft_model::Project::new("scratch", "scratch", 4.711, -74.072);
+            let mut clean = serde_json::Map::new();
+            for (k, v) in obj {
+                if !DEFAULT_MODEL_KEYS.contains(&k.as_str()) { return Err(bad(format!("unknown model choice '{k}'; use {}", DEFAULT_MODEL_KEYS.join(", ")))); }
+                if v.is_null() { continue; }
+                scratch.set_by_pointer(&format!("/simulation/{k}"), v.clone()).map_err(|x| bad(format!("default_models.{k}: {x}")))?;
+                clean.insert(k.clone(), v.clone());
+            }
+            saved["default_models"] = Value::Object(clean);
+        }
+    }
+    if let Some(f) = params.get("library_folders") {
+        if f.is_null() { remove(&mut saved, "library_folders"); } else {
+            let arr = f.as_array().ok_or_else(|| bad("library_folders must be a list of folder paths"))?;
+            if arr.len() > MAX_LIBRARY_FOLDERS { return Err(bad(format!("at most {MAX_LIBRARY_FOLDERS} library folders"))); }
+            let mut out: Vec<String> = vec![];
+            for x in arr { let s = path_string(x, "library folder")?; if !out.contains(&s) { out.push(s); } }
+            saved["library_folders"] = json!(out);
+        }
+    }
+    if let Some(p) = params.get("shared_library_path") {
+        if p.is_null() { remove(&mut saved, "shared_library_path"); remove(&mut saved, "shared_library_writable"); } else { saved["shared_library_path"] = json!(path_string(p, "shared_library_path")?); }
+    }
+    if let Some(w) = params.get("shared_library_writable") {
+        saved["shared_library_writable"] = json!(w.as_bool().ok_or_else(|| bad("shared_library_writable must be true or false"))?);
+    }
+    if let Some(d) = params.get("diagnostics_level") {
+        if d.is_null() { remove(&mut saved, "diagnostics_level"); } else {
+            let level = d.as_str().filter(|l| DIAGNOSTICS_LEVELS.contains(l)).ok_or_else(|| bad("diagnostics_level must be off, errors or verbose"))?;
+            saved["diagnostics_level"] = json!(level);
         }
     }
     write(&settings_file(), &saved)?;

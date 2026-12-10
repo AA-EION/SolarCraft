@@ -9,6 +9,7 @@
       <AppBarButton x:Name="UndoButton" Icon="Undo" Click="OnUndo" IsEnabled="False" />
       <AppBarButton x:Name="RedoButton" Icon="Redo" Click="OnRedo" IsEnabled="False" />
       <AppBarButton x:Name="RecentButton" Icon="Clock" />
+      <AppBarButton x:Name="OptionsButton" Icon="Setting" Click="OnOptions" />
       <AppBarSeparator />
       <AppBarButton x:Name="SimulateButton" Icon="Play" Click="OnSimulate" IsEnabled="False" />
       <AppBarButton x:Name="CancelButton" Icon="Cancel" Click="OnCancel" Visibility="Collapsed" />

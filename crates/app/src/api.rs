@@ -41,11 +41,16 @@ pub const METHODS: &[&str] = &[
     "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
     "cash_flow", "sensitivity", "size_debt", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
     "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
+    "map_providers", "map_provider_set", "map_provider_remove", "map_tile_fetch", "map_tile",
     "report_picture_add", "report_picture_update", "report_picture_remove", "report_picture_list",
     "report_preview", "report_template_list", "report_template_save", "report_template_delete", "report_template_apply", "ui_settings", "set_ui_settings", "chart", "chart_save", "chart_list", "chart_delete", "catalog_audit", "catalog_import", "catalog_search", "catalog_details", "catalog_history", "catalog_pin", "catalog_apply_tariff", "catalog_coverage", "library_list", "library_get", "library_save", "library_delete", "library_history", "library_pin", "library_import", "library_import_workbook", "library_count",
     "import_pan", "import_ond", "import_equipment_file", "library_export", "library_import_data", "equipment_updates", "apply_equipment_update",
     "save_template", "list_templates", "delete_template", "create_from_template", "user_defaults", "set_user_defaults",
     "redo", "restore_backup", "recent_projects", "clear_recent_projects", "open_project", "example_projects",
+    "autosave_session_open", "autosave_session_close", "autosave_tick", "recovery_list", "recovery_restore", "recovery_discard",
+    "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search",
+    "diagnostics", "diagnostics_errors", "diagnostics_clear_errors", "app_data_status", "app_data_migrate",
+    "catalog_notifications", "consumption_list", "consumption_get", "consumption_import", "consumption_export", "consumption_delete", "consumption_apply",
 ];
 
 /// Project sections that `set_section` replaces as a whole (validated on save).
@@ -68,10 +73,28 @@ fn sel(p: &Value, k: &str) -> Option<(String, String, Option<i64>)> {
     let o = p.get(k)?;
     Some((o.get("family")?.as_str()?.to_string(), o.get("id")?.as_str()?.to_string(), o.get("version").and_then(Value::as_i64)))
 }
+fn map_store(p: &Value) -> PathBuf { p.get("store").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::map_ops::default_store) }
+fn map_cache(p: &Value) -> PathBuf { p.get("cache").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::map_ops::default_cache) }
 fn bad(m: impl std::fmt::Display) -> AppError { AppError { code: "INVALID_ARGUMENT", message: m.to_string() } }
 
 /// Dispatch `method` with JSON `params`. `progress(fraction) -> continue?` is used by long methods.
 pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> bool) -> Result<Value, AppError> {
+    let result = dispatch_inner(method, params, progress);
+    if let Err(error) = &result {
+        // The local error log (CAT-012) never sees an unknown method name from an arbitrary client.
+        if error.code != "UNKNOWN_METHOD" { app::diagnostics::log_error(method, error, &params.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()); }
+    }
+    result
+}
+
+fn consumption_path(p: &Value) -> PathBuf { p.get("profiles").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(app::consumption::default_path) }
+fn libraries_for(p: &Value) -> Vec<(String, PathBuf)> {
+    let mut libs = vec![("local".to_string(), lib_path(p))];
+    if p.get("include_shared").and_then(Value::as_bool).unwrap_or(true) { libs.extend(app::shared_library::configured_libraries().into_iter().map(|l| (l.tag, l.path))); }
+    libs
+}
+
+fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> bool) -> Result<Value, AppError> {
     match method {
         "version" => Ok(json!({"core": env!("CARGO_PKG_VERSION"), "engine": solarcraft_engine::ENGINE_VERSION, "methods": METHODS})),
         "ui_strings" => Ok(v(&crate::ui_strings::strings(params.get("lang").and_then(Value::as_str).unwrap_or("en")))),
@@ -178,6 +201,11 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         "results_heatmap" => app::results_export::heatmap(&path(params, "file")?, params),
         "results_environment" => app::results_export::environment(&path(params, "file")?),
         "iv_curves" => app::curves::iv_curves(&path(params, "file")?, params),
+        "map_providers" => app::map_ops::list(&map_store(params)),
+        "map_provider_set" => app::map_ops::set(&map_store(params), params),
+        "map_provider_remove" => app::map_ops::remove(&map_store(params), &s(params, "id")?),
+        "map_tile_fetch" => app::map_ops::fetch_tiles(&map_store(params), &map_cache(params), params),
+        "map_tile" => app::map_ops::render(&map_store(params), &map_cache(params), params),
         "report_picture_add" => app::pictures::add(&path(params, "file")?, params),
         "report_picture_update" => app::pictures::update(&path(params, "file")?, params),
         "report_picture_remove" => app::pictures::remove(&path(params, "file")?, params),
@@ -283,8 +311,18 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
         }
         "catalog_audit" => app::catalog_ops::audit(&path(params, "source")?),
         "catalog_import" => app::catalog_ops::import(&path(params, "source")?, &cat_path(params)),
+        "catalog_search" if flag(params, "include_libraries") => {
+            // Catalog hits plus user, shared and folder library records of the matching kind, each tagged with its source.
+            let mut out = app::catalog_ops::search(&cat_path(params), params.get("family").and_then(Value::as_str), params.get("query").and_then(Value::as_str).unwrap_or(""), params.get("available_only").and_then(Value::as_bool).unwrap_or(false), params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize)?;
+            let kind = match params.get("family").and_then(Value::as_str) { Some(f) => Some(app::catalog_ops::kind_of(f).ok_or_else(|| bad(format!("family '{f}' has no user-library equivalent")))?), None => None };
+            let merged = app::shared_library::merge_sources(&libraries_for(params), kind, params.get("query").and_then(Value::as_str), params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize)?;
+            out["library_hits"] = merged["items"].clone();
+            out["library_conflicts"] = merged["conflicts"].clone();
+            Ok(out)
+        }
         "catalog_search" => app::catalog_ops::search(&cat_path(params), params.get("family").and_then(Value::as_str), params.get("query").and_then(Value::as_str).unwrap_or(""), params.get("available_only").and_then(Value::as_bool).unwrap_or(false), params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize),
         "catalog_details" => app::catalog_ops::details(&cat_path(params), &s(params, "family")?, &s(params, "id")?, params.get("version").and_then(Value::as_i64)),
+        "catalog_notifications" => app::catalog_ops::notifications(&cat_path(params), opt_path(params, "file").as_deref(), flag(params, "acknowledge")),
         "catalog_history" => app::catalog_ops::history(&cat_path(params)),
         "catalog_pin" => app::catalog_ops::pin(&cat_path(params), &path(params, "file")?, &s(params, "family")?, &s(params, "id")?, params.get("version").and_then(Value::as_i64)),
         "catalog_apply_tariff" => {
@@ -371,6 +409,39 @@ pub fn dispatch(method: &str, params: &Value, progress: &mut dyn FnMut(f64) -> b
             let ids: Vec<String> = params.get("ids").map(|x| serde_json::from_value(x.clone())).transpose().map_err(|e| bad(format!("ids: {e}")))?.unwrap_or_default();
             app::projects_ops::example_projects(opt_path(params, "dir").as_deref(), &ids, flag(params, "overwrite"))
         }
+        // Autosave and crash recovery (PRJ-007).
+        "autosave_session_open" => app::autosave::session_open(&path(params, "file")?),
+        "autosave_session_close" => app::autosave::session_close(&s(params, "session")?),
+        "autosave_tick" => app::autosave::tick(&s(params, "session")?, flag(params, "force")),
+        "recovery_list" => app::autosave::recovery_list(params.get("stale_after_s").and_then(Value::as_i64)),
+        "recovery_restore" => app::autosave::recovery_restore(&s(params, "session")?, params.get("snapshot").and_then(Value::as_str), opt_path(params, "dest").as_deref(), flag(params, "overwrite")),
+        "recovery_discard" => app::autosave::recovery_discard(&s(params, "session")?),
+        // Company-shared and folder libraries (CAT-003).
+        "library_search_merged" => app::shared_library::merge_sources(&libraries_for(params), params.get("kind").and_then(Value::as_str), params.get("query").and_then(Value::as_str), params.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize),
+        "shared_library_status" => app::shared_library::status(&lib_path(params)),
+        "shared_library_publish" => app::shared_library::publish(&lib_path(params), &s(params, "kind")?, &s(params, "id")?, flag(params, "force")),
+        "shared_library_pull" => app::shared_library::pull(&lib_path(params), &s(params, "kind")?, &s(params, "id")?),
+        // Catalog categories (CAT-013).
+        "category_schemas" => Ok(app::categories::schemas()),
+        "category_search" => {
+            let hits = app::categories::search(&libraries_for(params), params.get("category").and_then(Value::as_str), params.get("query").and_then(Value::as_str).unwrap_or(""), params.get("filters").unwrap_or(&Value::Null), params.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize)?;
+            Ok(json!({"items": hits}))
+        }
+        // Diagnostics and app data (CAT-012).
+        "diagnostics" => app::diagnostics::bundle(&path(params, "output")?, &app::diagnostics::BundleOptions {
+            project: opt_path(params, "file"), include_customer_data: flag(params, "include_customer_data"), overwrite: flag(params, "overwrite"),
+            library: params.get("library").and_then(Value::as_str).map(PathBuf::from), catalog: params.get("catalog").and_then(Value::as_str).map(PathBuf::from) }),
+        "diagnostics_errors" => Ok(json!({"errors": app::diagnostics::last_errors(params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize), "level": app::report_ops::diagnostics_level()})),
+        "diagnostics_clear_errors" => app::diagnostics::clear_errors(),
+        "app_data_status" => Ok(app::diagnostics::app_data_status()),
+        "app_data_migrate" => app::diagnostics::app_data_migrate(),
+        // Consumption database (STO-015).
+        "consumption_list" => app::consumption::list(&consumption_path(params), params.get("query").and_then(Value::as_str), params.get("category").and_then(Value::as_str)),
+        "consumption_get" => app::consumption::get(&consumption_path(params), &s(params, "id")?),
+        "consumption_import" => app::consumption::import(&consumption_path(params), &path(params, "source")?, &app::consumption::Meta::from_params(params)?, params.get("utc_offset_h").and_then(Value::as_f64).unwrap_or(0.0)),
+        "consumption_export" => app::consumption::export(&consumption_path(params), &s(params, "id")?, &path(params, "output")?),
+        "consumption_delete" => app::consumption::delete(&consumption_path(params), &s(params, "id")?),
+        "consumption_apply" => app::consumption::apply(&consumption_path(params), &path(params, "file")?, &s(params, "id")?, params.get("annual_kwh").and_then(Value::as_f64), params.get("island").and_then(Value::as_str), params.get("consumer").and_then(Value::as_str)),
         _ => Err(AppError { code: "UNKNOWN_METHOD", message: format!("unknown method '{method}'") }),
     }
 }

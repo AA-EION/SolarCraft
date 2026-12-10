@@ -229,3 +229,72 @@ pub fn apply_equipment_update(catalog: &Path, project: &Path, kind: &str, id: &s
     save(&mut s, &p, &op)?;
     Ok(json!({"kind": kind, "id": id, "new_id": new_id, "from_version": cref.version, "to_version": target, "changes": changes, "repointed": references, "replaced_local_edits": local, "history": op, "results_invalidated": true}))
 }
+
+// ---------------------------------------------------------------- update notification (CAT-007)
+
+/// `catalog_notifications`: changelog events of `catalog` newer than the user's cursor (the last
+/// event they acknowledged), optionally marked with the pinned records of `project` they concern.
+/// With `acknowledge` the cursor moves to the newest event, so the next call reports only later ones.
+/// The cursor is per catalog file and lives in the configuration folder.
+pub fn notifications(catalog: &Path, project: Option<&Path>, acknowledge: bool) -> Result<Value> {
+    notifications_with(catalog, &crate::projects_ops::config_dir().join("catalog_cursor.json"), project, acknowledge)
+}
+
+pub(crate) fn notifications_with(catalog: &Path, cursor_file: &Path, project: Option<&Path>, acknowledge: bool) -> Result<Value> {
+    let key = catalog.canonicalize().unwrap_or_else(|_| catalog.to_path_buf()).display().to_string();
+    let mut doc: Value = std::fs::read_to_string(cursor_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let cursor = doc[&key].as_i64().unwrap_or(0);
+    if !catalog.is_file() { return Err(e("NOT_FOUND", format!("no catalog at {}", catalog.display()))); }
+    let c = rusqlite::Connection::open_with_flags(catalog, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|x| e("CATALOG", x))?;
+    let mut st = c.prepare("SELECT event_id, family_code, guid, version, entry_tag, publish_date, name, company_name FROM changelog WHERE event_id > ?1 ORDER BY event_id").map_err(|x| e("CATALOG", x))?;
+    let events: Vec<Value> = st.query_map([cursor], |r| Ok(json!({"event_id": r.get::<_, i64>(0)?, "family_code": r.get::<_, Option<i64>>(1)?, "guid": r.get::<_, Option<String>>(2)?,
+        "version": r.get::<_, Option<i64>>(3)?, "entry_tag": r.get::<_, Option<i64>>(4)?, "publish_date": r.get::<_, Option<String>>(5)?, "name": r.get::<_, Option<String>>(6)?, "company_name": r.get::<_, Option<String>>(7)?})))
+        .map_err(|x| e("CATALOG", x))?.filter_map(|x| x.ok()).collect();
+    let latest = events.iter().filter_map(|x| x["event_id"].as_i64()).max().unwrap_or(cursor);
+    let mut out = events;
+    if let Some(project) = project {
+        let p = crate::get_project(project)?;
+        let pinned: Vec<(String, i64)> = library_records(&p).into_iter().filter_map(|(_, r)| Some((r["catalog_ref"]["id"].as_str()?.to_string(), r["catalog_ref"]["version"].as_i64()?))).collect();
+        for ev in &mut out {
+            let hit = pinned.iter().any(|(id, v)| ev["guid"].as_str() == Some(id.as_str()) && ev["version"].as_i64().is_some_and(|n| n > *v));
+            ev["affects_project"] = json!(hit);
+        }
+    }
+    let total = out.len();
+    let affected = out.iter().filter(|x| x["affects_project"] == json!(true)).count();
+    out.truncate(200);
+    if acknowledge && latest > cursor {
+        doc[&key] = json!(latest);
+        if let Some(d) = cursor_file.parent() { let _ = std::fs::create_dir_all(d); }
+        std::fs::write(cursor_file, serde_json::to_vec_pretty(&doc).unwrap_or_default()).map_err(|x| e("FILE_WRITE", x))?;
+    }
+    Ok(json!({"new_events": total, "affects_project": affected, "events": out, "cursor": if acknowledge { latest } else { cursor }, "latest_event_id": latest, "acknowledged": acknowledge}))
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    #[test]
+    fn events_after_the_cursor_are_reported_until_acknowledged() {
+        let dir = std::env::temp_dir().join(format!("sc-catnote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cat = dir.join("catalog.sqlite");
+        let c = rusqlite::Connection::open(&cat).unwrap();
+        c.execute_batch("CREATE TABLE changelog(event_id INTEGER, family_code INTEGER, guid TEXT, version INTEGER, entry_tag INTEGER, publish_date TEXT, name TEXT, company_name TEXT, raw_json TEXT, PRIMARY KEY(event_id));
+            INSERT INTO changelog VALUES(1, 1, 'g-a', 2, 1, '2026-01-01', 'Module A', 'Acme', '{}'), (2, 1, 'g-b', 1, 1, '2026-01-02', 'Module B', 'Acme', '{}');").unwrap();
+        drop(c);
+        let cursor = dir.join("cursor.json");
+        let r = notifications_with(&cat, &cursor, None, false).unwrap();
+        assert_eq!((r["new_events"].as_u64(), r["latest_event_id"].as_i64()), (Some(2), Some(2)));
+        assert_eq!(notifications_with(&cat, &cursor, None, false).unwrap()["new_events"], 2, "looking does not acknowledge");
+        assert_eq!(notifications_with(&cat, &cursor, None, true).unwrap()["cursor"], 2);
+        assert_eq!(notifications_with(&cat, &cursor, None, false).unwrap()["new_events"], 0);
+        rusqlite::Connection::open(&cat).unwrap().execute("INSERT INTO changelog VALUES(3, 1, 'g-a', 3, 2, '2026-02-01', 'Module A', 'Acme', '{}')", []).unwrap();
+        let r = notifications_with(&cat, &cursor, None, false).unwrap();
+        assert_eq!((r["new_events"].as_u64(), r["events"][0]["guid"].as_str()), (Some(1), Some("g-a")));
+        assert_eq!(notifications_with(&dir.join("nope.sqlite"), &cursor, None, false).unwrap_err().code, "NOT_FOUND");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -122,7 +122,7 @@ pub fn figure_png(view: &View, index: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Fill the incidence-angle, cell-temperature and irradiance-split model names (SIM-002/005/006).
-fn simulation_models_text(l: Lang, template: &str, p: &Project) -> String {
+fn simulation_models_text(l: Lang, template: &str, p: &Project, r: &solarcraft_engine::SimResult) -> String {
     use solarcraft_model::{CellTemperatureModel as T, DiffuseModel as D, IamModel as I};
     let sim = &p.simulation;
     let n = |v: f64, d: usize| l.num(v, d);
@@ -155,6 +155,31 @@ fn simulation_models_text(l: Lang, template: &str, p: &Project) -> String {
         text.push(' ');
         text += &tr(l, &format!("Irradiance split: {name} for weather that carries only global irradiance."), &format!("Separación de la irradiancia: {name} para clima que solo contiene irradiancia global."),
             &format!("Strahlungsaufteilung: {name} für Wetterdaten, die nur Globalstrahlung enthalten."), &format!("Separação da irradiância: {name} para clima que só contém irradiância global."));
+    }
+    if let Some(snow) = &r.snow {
+        let months = i18n::month_abbr(l);
+        let worst = (0..12).max_by(|&a, &b| snow.monthly_loss_pct[a].total_cmp(&snow.monthly_loss_pct[b])).unwrap_or(0);
+        text.push(' ');
+        text += &tr(l, &format!("Snow cover loss (sliding approximation after Marion et al. 2013): {} % of the annual irradiation, worst month {} at {} %.", n(snow.annual_loss_pct, 1), months[worst], n(snow.monthly_loss_pct[worst], 1)),
+            &format!("Pérdida por nieve (aproximación de deslizamiento según Marion et al. 2013): {} % de la irradiación anual, peor mes {} con {} %.", n(snow.annual_loss_pct, 1), months[worst], n(snow.monthly_loss_pct[worst], 1)),
+            &format!("Schneeverlust (Abrutsch-Näherung nach Marion et al. 2013): {} % der Jahreseinstrahlung, ungünstigster Monat {} mit {} %.", n(snow.annual_loss_pct, 1), months[worst], n(snow.monthly_loss_pct[worst], 1)),
+            &format!("Perda por neve (aproximação de deslizamento segundo Marion et al. 2013): {} % da irradiação anual, pior mês {} com {} %.", n(snow.annual_loss_pct, 1), months[worst], n(snow.monthly_loss_pct[worst], 1)));
+    }
+    if let Some(sub) = &r.sub_hourly {
+        let (a, b) = (&sub.sub_hourly, &sub.hourly);
+        text.push(' ');
+        text += &tr(l, &format!("Sub-hourly check at {} min steps: self-consumption {} % against {} % at the hourly step, autarky {} % against {} %.", sub.step_min, n(a.self_consumption_rate * 100.0, 1), n(b.self_consumption_rate * 100.0, 1), n(a.autarky * 100.0, 1), n(b.autarky * 100.0, 1)),
+            &format!("Comprobación subhoraria con pasos de {} min: autoconsumo {} % frente a {} % en paso horario, autosuficiencia {} % frente a {} %.", sub.step_min, n(a.self_consumption_rate * 100.0, 1), n(b.self_consumption_rate * 100.0, 1), n(a.autarky * 100.0, 1), n(b.autarky * 100.0, 1)),
+            &format!("Unterstündliche Prüfung im {}-min-Schritt: Eigenverbrauch {} % gegenüber {} % im Stundenschritt, Autarkie {} % gegenüber {} %.", sub.step_min, n(a.self_consumption_rate * 100.0, 1), n(b.self_consumption_rate * 100.0, 1), n(a.autarky * 100.0, 1), n(b.autarky * 100.0, 1)),
+            &format!("Verificação sub-horária com passos de {} min: autoconsumo {} % contra {} % no passo horário, autossuficiência {} % contra {} %.", sub.step_min, n(a.self_consumption_rate * 100.0, 1), n(b.self_consumption_rate * 100.0, 1), n(a.autarky * 100.0, 1), n(b.autarky * 100.0, 1)));
+    }
+    if let Some(life) = r.lifetime.as_ref().filter(|t| !t.years.is_empty()) {
+        let (first, last) = (&life.years[0], &life.years[life.years.len() - 1]);
+        text.push(' ');
+        text += &tr(l, &format!("Lifetime yield over {} years with yearly degradation and battery fade: PV energy {} kWh in year 1 and {} kWh in the last year.", life.years.len(), n(first.pv_kwh, 0), n(last.pv_kwh, 0)),
+            &format!("Rendimiento a lo largo de {} años con degradación anual y pérdida de capacidad de la batería: energía FV {} kWh en el año 1 y {} kWh en el último año.", life.years.len(), n(first.pv_kwh, 0), n(last.pv_kwh, 0)),
+            &format!("Lebensdauerertrag über {} Jahre mit jährlicher Degradation und Batteriealterung: PV-Energie {} kWh im ersten Jahr und {} kWh im letzten Jahr.", life.years.len(), n(first.pv_kwh, 0), n(last.pv_kwh, 0)),
+            &format!("Rendimento ao longo de {} anos com degradação anual e perda de capacidade da bateria: energia FV de {} kWh no ano 1 e {} kWh no último ano.", life.years.len(), n(first.pv_kwh, 0), n(last.pv_kwh, 0)));
     }
     text
 }
@@ -280,13 +305,13 @@ pub fn build_view_for(inp: &ReportInput, report_type: ReportType) -> View {
         }).collect(),
         monthly_header: [s["month"].into(), "GHI kWh/m²".into(), "POA kWh/m²".into(), format!("{} kWh", s["energy"])],
         monthly_rows,
-        assumption_rows: vec![[s["soiling"].into(), pct(lo.soiling_pct.value)], [s["lid"].into(), pct(lo.lid_pct.value)], [s["mismatch"].into(), pct(lo.mismatch_pct.value)], [s["dc_wiring"].into(), wire_pct(lo.dc_wiring_pct.value, p.hourly_cables.dc_pct, true)], [s["ac_wiring"].into(), wire_pct(lo.ac_wiring_pct.value, p.hourly_cables.ac_pct, false)], [s["availability"].into(), pct(lo.availability_pct.value)], ["Albedo".into(), n(p.site.albedo.value, 2)]],
+        assumption_rows: vec![[s["soiling"].into(), pct(lo.soiling_monthly_pct.map_or(lo.soiling_pct.value, |months| months.iter().sum::<f64>() / 12.0))], [s["lid"].into(), pct(lo.lid_pct.value)], [s["mismatch"].into(), pct(lo.mismatch_pct.value)], [s["dc_wiring"].into(), wire_pct(lo.dc_wiring_pct.value, p.hourly_cables.dc_pct, true)], [s["ac_wiring"].into(), wire_pct(lo.ac_wiring_pct.value, p.hourly_cables.ac_pct, false)], [s["availability"].into(), pct(lo.availability_pct.value)], ["Albedo".into(), n(p.site.albedo.value, 2)]],
         models_text: simulation_models_text(l, &s["models_text"].replace("%MODEL%", &model_name).replace("%PV_MODEL%", match r.manifest.pv_model {
             solarcraft_model::PvModel::SingleDiode => s["single_diode"],
             solarcraft_model::PvModel::TwoDiode => s["two_diode"],
             solarcraft_model::PvModel::TwoDiodePvsol => s["two_diode_pvsol"],
             solarcraft_model::PvModel::PvsolEmpirical => s["pvsol_empirical"],
-        }), p),
+        }), p, r),
         notes: r.warnings.iter().filter(|w| w.code != "HORIZON_IN_WEATHER").map(|w| match w.code.as_str() {
             "NEAR_SHADING" => s["note_shading"].replace("%S%", &w.subject),
             "MPP_WINDOW_HOURS" => s["note_mpp"].replace("%S%", &w.subject).replace("%N%", &n(w.value, 0)),

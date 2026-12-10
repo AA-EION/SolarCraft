@@ -71,6 +71,7 @@ extra_strings! {
     irr_shading => ["Ombrage proche (obstacles)", "Ombreggiamento vicino (ostacoli)", "Zacienienie bliskie (przeszkody)", "Blízké stínění (překážky)", "Yakın gölgeleme (engeller)"],
     irr_iam => ["Réflexion (angle d'incidence)", "Riflessione (angolo di incidenza)", "Odbicie (kąt padania)", "Odraz (úhel dopadu)", "Yansıma (geliş açısı)"],
     irr_soiling => ["Salissure", "Sporcizia", "Zabrudzenie", "Znečištění", "Kirlenme"],
+    irr_snow => ["Neige", "Neve", "Pokrywa śnieżna", "Sněhová pokrývka", "Kar örtüsü"],
     irr_effective => ["Irradiation effective sur les modules", "Irraggiamento effettivo sui moduli", "Efektywne napromieniowanie modułów", "Efektivní ozáření modulů", "Modüller üzerinde etkin ışınım"],
     roof_plan => ["Implantation sur la toiture", "Disposizione sul tetto", "Rozmieszczenie na dachu", "Rozmístění na střeše", "Çatı yerleşimi"],
     roof_caption => ["%N% modules · égout en bas · retrait %S% m", "%N% moduli · gronda in basso · distanza dal bordo %S% m", "%N% modułów · okap na dole · odstęp od krawędzi %S% m", "%N% modulů · okap dole · odstup od okraje %S% m", "%N% modül · saçak altta · kenar boşluğu %S% m"],

@@ -7,6 +7,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod import;
+mod dwd;
+pub use dwd::parse_dwd_try;
 pub use import::{detect_format, parse_generic_csv, parse_generic_csv_years, parse_tmy3, weather_year, CsvOptions, Stamp, TextFormat};
 
 /// JSON has no NaN: missing values serialise as `null`; read them back as NaN.

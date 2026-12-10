@@ -48,6 +48,12 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
     if p.simulation.thermal_time_constant_min.is_some_and(|t| !(t.is_finite() && t > 0.0 && t <= 1440.0)) {
         push("THERMAL_TIME_CONSTANT", Severity::Error, "/simulation/thermal_time_constant_min".into(), "The thermal time constant must be above 0 and at most 1440 minutes.".into());
     }
+    if p.losses.soiling_monthly_pct.is_some_and(|m| m.iter().any(|v| !v.is_finite() || !(0.0..100.0).contains(v))) {
+        push("SOILING_MONTHLY_RANGE", Severity::Error, "/losses/soiling_monthly_pct".into(), "Monthly soiling must be at least 0 and below 100 %.".into());
+    }
+    if let Some(Err(m)) = p.simulation.sub_hourly.as_ref().map(crate::simmodels::SubHourly::validate) { push("SUB_HOURLY_INVALID", Severity::Error, "/simulation/sub_hourly".into(), m); }
+    if let Some(Err(m)) = p.simulation.lifetime.as_ref().map(crate::simmodels::Lifetime::validate) { push("LIFETIME_INVALID", Severity::Error, "/simulation/lifetime".into(), m); }
+    if let Some(Err(m)) = p.simulation.snow.as_ref().map(crate::simmodels::Snow::validate) { push("SNOW_INVALID", Severity::Error, "/simulation/snow".into(), m); }
     let archived_arrays = p.arrays.iter().any(|a| a.archived_shading.is_some());
     let archived_counts = archived_arrays.then(|| crate::derive::modules_by_array(&crate::derive::electrical(p)));
     for (i, a) in p.arrays.iter().enumerate() {

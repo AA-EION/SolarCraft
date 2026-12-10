@@ -20,6 +20,8 @@ struct SolarCraftApp: App {
     var body: some Scene {
         WindowGroup(model.t("app_title")) {
             RootView().environmentObject(model).frame(minWidth: 900, minHeight: 600)
+                .sheet(isPresented: $model.showOptions) { OptionsSheet().environmentObject(model) }
+                .sheet(isPresented: $model.showRecovery) { RecoverySheet().environmentObject(model) }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -49,6 +51,9 @@ struct SolarCraftApp: App {
                     }
                 }
                 Button(model.t("save_as_template")) { model.saveAsTemplate() }.disabled(model.url == nil)
+            }
+            CommandGroup(after: .appSettings) {
+                Button(model.t("opt_title")) { model.showOptions = true }.keyboardShortcut(",")
             }
             CommandGroup(replacing: .undoRedo) {
                 Button(model.t("undo")) { model.undo() }.keyboardShortcut("z").disabled(model.url == nil)

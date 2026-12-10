@@ -6,7 +6,12 @@ import UniformTypeIdentifiers
 @MainActor
 final class AppModel: ObservableObject {
     @Published var strings: [String: String] = [:]
-    @Published var url: URL?
+    @Published var url: URL? { didSet { if oldValue != url { autosaveSessionChanged() } } }
+    @Published var showOptions = false
+    @Published var showRecovery = false
+    @Published var recoveries: [JSONDict] = []
+    private var autosaveSession: String?
+    private var autosaveTimer: Timer?
     @Published var project: ProjectDoc?
     @Published var issues: [Issue] = []
     @Published var results: Explain?
@@ -33,7 +38,75 @@ final class AppModel: ObservableObject {
     let uiLang = Locale.preferredLanguages.first ?? "en"
 
     init() {
-        strings = (try? Core.invoke("ui_strings", ["lang": uiLang], as: [String: String].self)) ?? [:]
+        // The language chosen in Options wins over the system language.
+        let saved = (try? Core.invokeJSON("ui_settings", [:])) ?? [:]
+        let chosen = ((saved["saved_keys"] as? [String]) ?? []).contains("language") ? (saved["settings"] as? JSONDict)?["language"] as? String : nil
+        strings = (try? Core.invoke("ui_strings", ["lang": chosen ?? uiLang], as: [String: String].self)) ?? [:]
+        _ = try? Core.invokeRaw("app_data_migrate", [:])
+        refreshRecoveries()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeAutosaveSession() }
+        }
+    }
+
+    // MARK: options, autosave and recovery (PRJ-018, PRJ-007, CAT-012)
+
+    func uiSettings() -> JSONDict { (try? Core.invokeJSON("ui_settings", [:])) ?? [:] }
+
+    func saveOptions(_ settings: JSONDict) -> Bool {
+        do {
+            _ = try Core.invokeRaw("set_ui_settings", settings)
+            notice = t("opt_saved"); error = nil
+            autosaveSessionChanged()
+            return true
+        } catch { self.error = error.localizedDescription; return false }
+    }
+
+    func exportDiagnostics(includeCustomer: Bool) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType.zip]
+        panel.nameFieldStringValue = "solarcraft-support.zip"
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        var params: [String: Any] = ["output": u.path, "include_customer_data": includeCustomer, "overwrite": true]
+        if url != nil { params["file"] = file }
+        run { _ = try Core.invokeRaw("diagnostics", params); notice = t("diag_done") }
+    }
+
+    private func closeAutosaveSession() {
+        autosaveTimer?.invalidate(); autosaveTimer = nil
+        if let s = autosaveSession { _ = try? Core.invokeRaw("autosave_session_close", ["session": s]) }
+        autosaveSession = nil
+    }
+
+    /// One autosave session per open project; the timer follows the interval from the options (0 = off).
+    private func autosaveSessionChanged() {
+        closeAutosaveSession()
+        guard url != nil, let r = try? Core.invokeJSON("autosave_session_open", ["file": file]), let s = r["session"] as? String else { return }
+        autosaveSession = s
+        let interval = num(r, "autosave_interval_s", 60)
+        if interval > 0 {
+            autosaveTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { if let s = self?.autosaveSession { _ = try? Core.invokeRaw("autosave_tick", ["session": s]) } }
+            }
+        }
+    }
+
+    func refreshRecoveries() {
+        recoveries = dicts((try? Core.invokeJSON("recovery_list", [:]))?["recoverable"])
+        showRecovery = !recoveries.isEmpty
+    }
+
+    func recoveryRestore(_ session: String, snapshot: String?, project: String) {
+        var params: [String: Any] = ["session": session]
+        if let snapshot { params["snapshot"] = snapshot }
+        run { _ = try Core.invokeRaw("recovery_restore", params) }
+        refreshRecoveries()
+        if snapshot == nil { url = URL(fileURLWithPath: project); reload() }
+    }
+
+    func recoveryDiscard(_ session: String) {
+        run { _ = try Core.invokeRaw("recovery_discard", ["session": session]) }
+        refreshRecoveries()
     }
 
     func t(_ key: String) -> String { strings[key] ?? key }

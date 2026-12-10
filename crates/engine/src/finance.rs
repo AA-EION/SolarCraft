@@ -314,6 +314,15 @@ fn income_tax(rate_pct: f64, taxable: f64, losses: TaxLosses, carry: &mut f64) -
 
 pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with: Bill,
     consumers: Vec<ConsumerBill>, later: Vec<PhaseBills>) -> Finance {
+    cash_flow_phased_with(t, ec, plant, without, with, consumers, later, None)
+}
+
+/// As [`cash_flow_phased`]. With `yield_factors` (the lifetime energy table, SIM-013) the savings,
+/// export revenue and energy of each year use the table's ratios to the first-year balance instead of
+/// the single degradation factor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cash_flow_phased_with(t: &Tariff, ec: &Economics, plant: &Plant, without: Bill, with: Bill,
+    consumers: Vec<ConsumerBill>, later: Vec<PhaseBills>, yield_factors: Option<&crate::lifetime::YieldFactors>) -> Finance {
     let mut notes = vec![];
     let investment = ec.cost_fixed + ec.cost_per_kwp * plant.dc_kwp + ec.cost_per_battery_kwh * plant.battery_kwh;
     let inv_repl = if ec.inverter_replacement_cost > 0.0 { ec.inverter_replacement_cost } else { 120.0 * plant.ac_kw };
@@ -377,9 +386,13 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
     let mut cum = cf0;
     for y in 1..=n {
         let d = (1.0 - ec.degradation_pct_per_year / 100.0).powi(y as i32 - 1);
+        let (d_savings, d_export, d_energy) = match yield_factors.filter(|f| y as usize <= f.pv.len()) {
+            Some(f) => (f.savings[y as usize - 1], f.export[y as usize - 1], f.pv[y as usize - 1]),
+            None => (d, d, d),
+        };
         let calc = calc_for(y);
-        let savings = calc.savings(y, d);
-        let export_revenue = calc.export_revenue(y, d);
+        let savings = calc.savings(y, d_savings);
+        let export_revenue = calc.export_revenue(y, d_export);
         let om = investment * ec.om_pct_of_investment / 100.0 * (1.0 + ec.om_escalation_pct / 100.0).powi(y as i32 - 1)
             + ec.component_om.cost(y, plant.dc_kwp, plant.battery_kwh);
         let mut repl = 0.0;
@@ -401,7 +414,7 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
         }
         let mut cf = savings + export_revenue - om - repl - follow_up - loan;
         let disc = (1.0 + r).powi(y as i32);
-        let energy = plant.pv_ac_kwh * d;
+        let energy = plant.pv_ac_kwh * d_energy;
         pv_cost += (om + repl + follow_up) / disc;
         pv_energy += energy / disc;
         let mut row = Year { year: y, savings, export_revenue, om, replacements: repl, follow_up, loan, energy_kwh: energy, interest, principal, ..Default::default() };
@@ -439,6 +452,7 @@ pub(crate) fn cash_flow_phased(t: &Tariff, ec: &Economics, plant: &Plant, withou
     } else if with.metering.is_some() {
         notes.push("Cash flow scales first-year net-metering savings using import escalation and PV degradation.".into());
     }
+    if yield_factors.is_some() { notes.push("Savings, export revenue and energy follow the lifetime energy table (PV degradation and battery fade), not a single degradation factor.".into()); }
     if !schedules.is_empty() { notes.push("Cash flow is shown for the owner's equity: loan payout in year 0, debt service in later years.".into()); }
     if calcs.iter().any(|c| !c.accounts.is_empty()) { notes.push("Annual minimum energy charges are reapplied to each projected bill at the specified nominal amount.".into()); }
     if taxes_on {

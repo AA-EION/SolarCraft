@@ -23,6 +23,7 @@ solarcraft-pv = { path = "../pv" }
 solarcraft-model = { path = "../model" }
 solarcraft-scene = { path = "../scene" }
 base64 = "0.22"
+ureq.workspace = true
 solarcraft-geometry = { path = "../geometry" }
 solarcraft-store = { path = "../store" }
 solarcraft-weather = { path = "../weather" }

@@ -142,6 +142,7 @@ strings! {
     irr_shading => ["Near shading (obstacles)", "Sombreado cercano (obstáculos)", "Nahverschattung (Hindernisse)", "Sombreamento próximo (obstáculos)"],
     irr_iam => ["Reflection (incidence angle)", "Reflexión (ángulo de incidencia)", "Reflexion (Einfallswinkel)", "Reflexão (ângulo de incidência)"],
     irr_soiling => ["Soiling", "Suciedad", "Verschmutzung", "Sujidade"],
+    irr_snow => ["Snow cover", "Nieve", "Schneebedeckung", "Neve"],
     irr_effective => ["Effective irradiation on modules", "Irradiación efectiva en los módulos", "Effektive Einstrahlung auf Module", "Irradiação efetiva nos módulos"],
     roof_plan => ["Roof layout", "Distribución en el techo", "Dachbelegung", "Distribuição no telhado"],
     roof_caption => ["%N% modules · eave at the bottom · setback %S% m", "%N% módulos · alero abajo · retiro %S% m", "%N% Module · Traufe unten · Randabstand %S% m", "%N% módulos · beiral embaixo · recuo %S% m"],

@@ -25,6 +25,9 @@ pub mod flexible;
 pub mod islands;
 pub mod series;
 pub mod sizing;
+pub mod snow;
+pub mod subhourly;
+pub mod lifetime;
 pub mod uncertainty;
 mod partial_shading;
 mod archived_shading;
@@ -120,6 +123,15 @@ pub struct SimResult {
     /// Per module of each 3D field: annual beam loss and sky view (for the shading map).
     #[serde(default)]
     pub module_shading: Vec<FieldShade>,
+    /// Snow cover loss by month (only when `simulation.snow` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snow: Option<snow::SnowResult>,
+    /// Sub-hourly self-consumption check (only when `simulation.sub_hourly` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_hourly: Option<subhourly::SubHourlyResult>,
+    /// Per-year energy table over the economic horizon (only when `simulation.lifetime` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<lifetime::LifetimeResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -181,11 +193,11 @@ pub struct SimError(pub String);
 impl std::fmt::Display for SimError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) } }
 impl std::error::Error for SimError {}
 
-const IRR_KEYS: [(&str, &str); 8] = [
+const IRR_KEYS: [(&str, &str); 9] = [
     ("ghi", "Global horizontal irradiation"), ("spectral", "After spectral correction"),
     ("poa", "Global incident in plane (transposition)"), ("shading", "After near shading (obstacles)"),
     ("bypass", "After partial-shading mismatch (bypass diodes)"),
-    ("iam", "After incidence angle (reflection)"), ("soiling", "After soiling"), ("effective", "Effective irradiation on modules"),
+    ("iam", "After incidence angle (reflection)"), ("soiling", "After soiling"), ("snow", "After snow cover"), ("effective", "Effective irradiation on modules"),
 ];
 const E_KEYS: [(&str, &str); 17] = [
     ("nominal", "Nominal energy at STC efficiency"), ("irradiance_level", "Irradiance level"), ("temperature", "Module temperature"),
@@ -275,6 +287,8 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     if w.horizon_applied { warnings.push(Note { code: "HORIZON_IN_WEATHER".into(), subject: String::new(), value: 0.0, text: "Weather beam irradiance already includes far-horizon shading; no additional horizon applied.".into() }); }
     let sun: Vec<spa::SolarPosition> = w.hours.iter().map(|h| spa::solar_position(h.unix_mid as f64, &obs, spa::delta_t_estimate(2025.0))).collect();
     let split = decomposed_components(p, w, &sun, &mut warnings);
+    let snow_run = p.simulation.snow.as_ref().and_then(|cfg| snow::prepare(cfg, &w.hours, &month_of, &sun));
+    let (mut snow_before, mut snow_lost, mut snow_covered_hours) = ([0.0f64; 12], [0.0f64; 12], 0u32);
     let temperature_model = &p.simulation.cell_temperature;
     let thermal_tau_s = p.simulation.thermal_time_constant_min.map(|minutes| minutes * 60.0);
     let user_temperature = p.simulation.mounting.is_user()
@@ -300,6 +314,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let tracking_iam = a.tracking.is_some().then(|| tracking::DiffuseIam::new(iam_beam));
         let module_efficiency = module.pmp_stc() / (module.area() * 1000.0);
         let mut previous_cell_c = f64::NAN;
+        let mut snow_covered = 0.0f64;
         let mut irradiation = ArrayIrradiation { array_id: a.id.clone(), name: a.name.value.clone(), ..Default::default() };
         use partial_shading::ModuleCurve;
         let module_curve = match p.simulation.pv_model {
@@ -477,7 +492,15 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 ground *= sky;
             }
             let mut archived_light = None;
-            let soiling = f(l.soiling_pct.value);
+            let soil_only = f(l.soiling_monthly_pct.map_or(l.soiling_pct.value, |months| months[month_of[k]]));
+            let snow_f = match &snow_run {
+                Some(run) => {
+                    snow_covered = run.coverage.step(snow_covered, run.snowfall_cm[k], poa.global, h.temp_air, geo.tilt);
+                    1.0 - run.coverage.dc_loss(snow_covered)
+                }
+                None => 1.0,
+            };
+            let soiling = soil_only * snow_f;
             let (rear_poa, rear_effective, rear_thermal) = if let Some(profile) = rear_profile {
                 let irradiance = f64::from(profile.w_m2[local_hour[k] as usize]);
                 let effective = irradiance * bifaciality.unwrap_or_default();
@@ -524,7 +547,12 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let diffuse_iam = sky_s * iam_sky + ground * iam_gnd;
             let after_iam = dir_s * beam_iam + diffuse_iam;
             let e_eff = after_iam * soiling + rear_effective;
-            for (s, v) in [raw_ghi, ghi, poa.global, after_geo, after_shade, after_iam, after_iam * soiling, e_eff].into_iter().enumerate() { irr_tot[s] += v * area; }
+            for (s, v) in [raw_ghi, ghi, poa.global, after_geo, after_shade, after_iam, after_iam * soil_only, after_iam * soiling, e_eff].into_iter().enumerate() { irr_tot[s] += v * area; }
+            if snow_run.is_some() {
+                snow_before[month_of[k]] += after_iam * soil_only * area;
+                snow_lost[month_of[k]] += after_iam * soil_only * (1.0 - snow_f) * area;
+                if ai == 0 && snow_covered > 0.0 { snow_covered_hours += 1; }
+            }
             let thermal_poa = poa.global + if modeled_rear { rear_poa } else { 0.0 };
             let tc = match &mut archived_temperature {
                 Some(classic) => classic.step(after_iam + rear_thermal, h.temp_air),
@@ -937,6 +965,8 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     });
     let units: Vec<energy::UnitInput> = unit_inputs.iter().map(|(id, spec, dc, v)| energy::UnitInput { id, spec, dc_w: dc.clone(), v_dc: v.clone() }).collect();
     let mut clusters = vec![];
+    let mut lifetime_table: Option<lifetime::LifetimeResult> = None;
+    let mut lifetime_factors: Option<lifetime::YieldFactors> = None;
     let en = if p.workflow.system.islanded() && !p.island_clusters.is_empty() {
         let run = islands::simulate(p, &units, &load_w, &local_hour, ac_wire, &routed, island_series).map_err(SimError)?;
         clusters = run.clusters;
@@ -953,7 +983,23 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             energy::DispatchPrices::from_tariff(&tariff, &schedule_hour)
         });
         let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref() };
-        energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, ev, &routed).map_err(SimError)?
+        let en = energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, ev, &routed).map_err(SimError)?;
+        let years = p.economics.horizon_years.min(60);
+        if let (Some(settings), true) = (p.simulation.lifetime.as_ref(), years > 0 && !p.workflow.system.islanded()) {
+            let cycle_life = p.storage_banks().filter_map(|bank| p.library.battery(&bank.battery_id)).map(|b| b.cycle_life).reduce(f64::min);
+            let mut aged = p.clone();
+            let nominal: Vec<f64> = aged.library.batteries.iter().map(|b| b.capacity_kwh).collect();
+            let rerun = |pv: f64, capacity: f64| -> Result<energy::Balance, String> {
+                for (battery, kwh) in aged.library.batteries.iter_mut().zip(&nominal) { battery.capacity_kwh = kwh * capacity; }
+                let scaled: Vec<energy::UnitInput> = units.iter().map(|u| energy::UnitInput { id: u.id, spec: u.spec, dc_w: u.dc_w.iter().map(|w| w * pv).collect(), v_dc: u.v_dc.clone() }).collect();
+                let vehicles = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref() };
+                energy::dispatch_bus(&aged, &scaled, &load_w, &local_hour, ac_wire, vehicles, &routed).map(|run| run.balance)
+            };
+            let (table, factors) = lifetime::build(settings, p.economics.degradation_pct_per_year, years, &en.balance, cycle_life, rerun).map_err(SimError)?;
+            lifetime_table = Some(table);
+            lifetime_factors = Some(factors);
+        }
+        en
     };
     if let Some(result) = &mut fleet {
         result.v2h_kwh = en.balance.ev_to_load_kwh;
@@ -965,6 +1011,15 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         label, loss_kwh: series.iter().map(|&w| f64::from(w)).sum::<f64>() / 1000.0,
     }).collect();
     progress(0.95);
+    let sub_hourly = p.simulation.sub_hourly.as_ref().and_then(|cfg| subhourly::run(p, w, cfg, &hourly.ac_w, &load_w, &month_of, ac_kw, (en.balance.self_consumption_rate, en.balance.autarky)));
+    if p.simulation.sub_hourly.is_some() && sub_hourly.is_none() {
+        warnings.push(Note { code: "SUB_HOURLY_UNSUPPORTED".into(), subject: String::new(), value: 0.0,
+            text: "The sub-hourly check is not available for off-grid systems or full feed-in.".into() });
+    }
+    if p.simulation.lifetime.is_some() && lifetime_table.is_none() {
+        warnings.push(Note { code: "LIFETIME_UNSUPPORTED".into(), subject: String::new(), value: 0.0,
+            text: "The lifetime energy table needs a grid-connected system and an economic horizon of at least one year.".into() });
+    }
 
     // 4. Bills and cash flow.
     let island_finance = if p.workflow.system.islanded() { finance::island_cost(p, dc_kwp, &en.balance, &clusters) } else { None };
@@ -1013,9 +1068,9 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let (without, with, consumers) = price(&phase_tariff);
             finance::PhaseBills { from_year: phase.from_year, tariff: phase_tariff, without, with, consumers }
         }).collect();
-        Some(finance::cash_flow_phased(&tariff, &p.economics, &finance::Plant {
+        Some(finance::cash_flow_phased_with(&tariff, &p.economics, &finance::Plant {
             dc_kwp, ac_kw, battery_kwh, pv_ac_kwh: en.balance.pv_generation_kwh,
-        }, without, with, consumers, later))
+        }, without, with, consumers, later, lifetime_factors.as_ref()))
     };
     progress(1.0);
     if en.balance.pv_to_battery_dc_kwh > 0.0 {
@@ -1034,7 +1089,13 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     };
     let mut irradiance_ledger = mk(&IRR_KEYS, &irr_tot, 1.0 / area_tot / 1000.0);
     let poa = irradiance_ledger[2].value;
+    // Without snow the step equals the soiling step; it is left out so default ledgers keep their eight steps.
+    if snow_run.is_none() { irradiance_ledger.remove(7); }
     if spectral == 1.0 { irradiance_ledger.remove(1); }
+    let snow_result = snow_run.as_ref().map(|run| {
+        let scale = 1.0 / area_tot / 1000.0;
+        snow::result(run, &snow_before.map(|v| v * scale), &snow_lost.map(|v| v * scale), snow_covered_hours)
+    });
     let energy_ledger = if nonlinear_hours > 0 {
         let mut keys = E_KEYS.to_vec();
         let mut totals = e_tot.to_vec();
@@ -1053,6 +1114,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         annual: Annual { dc_kwp, ac_kw, ghi_kwh_m2: irradiance_ledger[0].value, poa_kwh_m2: poa, ac_kwh, specific_yield_kwh_kwp: ac_kwh / dc_kwp, performance_ratio: ac_kwh / (poa * dc_kwp) },
         electrical: unit_results, array_irradiation, flows: en.flows, balance: en.balance, finance: fin, island_finance, ev, heating, fleet, heat_store, clusters, routed_cables, local_hour,
         irradiance_ledger, energy_ledger, monthly, hourly, warnings, module_shading,
+        snow: snow_result, sub_hourly, lifetime: lifetime_table,
     })
 }
 
