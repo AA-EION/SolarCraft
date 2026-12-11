@@ -163,7 +163,7 @@ fn integrated_converter_keeps_its_charge_rating() {
     project.storage.as_mut().unwrap().initial_soc_pct = 5.0;
     let mut inverter = InverterSpec::generic(5.0);
     inverter.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![5000.0], v_dc: vec![350.0] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![5000.0], v_dc: vec![350.0] , ac_cap_w: vec![] };
     let result = dispatch(&project, &[unit], &[0.0], &[1], 1.0).unwrap();
     assert_eq!(result.flows.batt_charge[0], 2000.0);
     assert_eq!(result.flows.export[0], 3000.0);
@@ -183,7 +183,7 @@ fn hybrid_ac_meters_distinguish_active_battery_output_from_idle_draw() {
     inverter.standby_w = Some(3.0);
     inverter.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
     inverter.battery_port.as_mut().unwrap().dc_dc_efficiency = 1.0;
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0, 0.0, 50.0], v_dc: vec![0.0, 0.0, 350.0] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0, 0.0, 50.0], v_dc: vec![0.0, 0.0, 350.0] , ac_cap_w: vec![] };
     let result = dispatch(&project, &[unit], &[100.0, 0.0, 0.0], &[0, 1, 12], 1.0).unwrap();
     assert_eq!(result.flows.inverter_ac_gross, [100.0, 0.0, 0.0]);
     assert_eq!(result.flows.inverter_ac_net, [100.0, -5.0, -3.0]);
@@ -275,7 +275,7 @@ fn hybrid_timed_charge_at_night_respects_port_and_reconciles() {
     let port = inverter.battery_port.as_mut().unwrap();
     port.p_charge_max_w = 1000.0;
     port.dc_dc_efficiency = 1.0;
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0], v_dc: vec![0.0] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0], v_dc: vec![0.0] , ac_cap_w: vec![] };
     let r = dispatch(&p, &[unit], &[500.0], &[0], 1.0).unwrap();
     assert_eq!(r.flows.batt_charge_grid[0], 1000.0);
     assert_eq!(r.flows.batt_discharge[0], 0.0);
@@ -313,7 +313,7 @@ fn battery_groups_use_nominal_shares_and_close_independent_soc_ledgers() {
     let mut inverter = InverterSpec::generic(5.0);
     inverter.night_w = 0.0;
     inverter.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![0.0; 2] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![0.0; 2] , ac_cap_w: vec![] };
     let r = dispatch(&p, &[unit], &[0.0, 3000.0], &[12, 23], 1.0).unwrap();
     let [primary, second] = r.flows.battery_banks.as_slice() else { panic!("expected two battery meters") };
     assert_eq!(primary.charge_wh, [2000.0, 0.0]);
@@ -389,7 +389,7 @@ fn mixed_battery_fixture() -> (Project, solarcraft_model::equipment::InverterSpe
 fn mixed_battery_fleet_uses_the_dc_port_before_the_ac_bus() {
     use solarcraft_engine::energy::{dispatch, UnitInput};
     let (p, inverter) = mixed_battery_fixture();
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] , ac_cap_w: vec![] };
     let r = dispatch(&p, &[unit], &[1000.0, 2200.0], &[12, 23], 1.0).unwrap();
     let [ac, dc] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
     assert_eq!(&ac.battery_id, &p.storage.as_ref().unwrap().battery_id);
@@ -428,7 +428,7 @@ fn mixed_battery_fleet_shares_export_headroom_and_blocks_opposing_transfers() {
     });
     p.additional_storage.push(ac);
     p.grid.export_limit_kw = Some(1.4);
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 4], v_dc: vec![0.0; 4] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 4], v_dc: vec![0.0; 4] , ac_cap_w: vec![] };
     let r = dispatch(&p, &[unit], &[0.0; 4], &[12, 13, 22, 23], 1.0).unwrap();
     let [dc, ac] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
     assert_eq!(dc.discharge_wh, [1000.0, 1000.0, 0.0, 0.0]);
@@ -453,8 +453,8 @@ fn mixed_hybrid_reverse_draw_separates_local_ac_from_grid_energy() {
     let mut pv = InverterSpec::generic(5.0);
     pv.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
     let units = [
-        UnitInput { id: "pv", spec: &hybrid, dc_w: vec![0.0], v_dc: vec![0.0] },
-        UnitInput { id: "other", spec: &pv, dc_w: vec![800.0], v_dc: vec![350.0] },
+        UnitInput { id: "pv", spec: &hybrid, dc_w: vec![0.0], v_dc: vec![0.0] , ac_cap_w: vec![] },
+        UnitInput { id: "other", spec: &pv, dc_w: vec![800.0], v_dc: vec![350.0] , ac_cap_w: vec![] },
     ];
     let r = dispatch(&p, &units, &[100.0], &[12], 1.0).unwrap();
     let [ac, dc] = r.flows.battery_banks.as_slice() else { panic!("expected both bank meters") };
@@ -475,8 +475,8 @@ fn multiple_hybrids_meter_own_pv_and_supply_one_ac_bus() {
     east.coupling = Coupling::DcHybrid { unit_id: "east".into() };
     p.additional_storage.push(east);
     let units = [
-        UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] },
-        UnitInput { id: "east", spec: &inverter, dc_w: vec![1800.0, 0.0], v_dc: vec![350.0, 0.0] },
+        UnitInput { id: "pv", spec: &inverter, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0] , ac_cap_w: vec![] },
+        UnitInput { id: "east", spec: &inverter, dc_w: vec![1800.0, 0.0], v_dc: vec![350.0, 0.0] , ac_cap_w: vec![] },
     ];
     let r = dispatch(&p, &units, &[900.0, 2700.0], &[12, 23], 1.0).unwrap();
     let [ac, west, east] = r.flows.battery_banks.as_slice() else { panic!("expected three battery meters") };
@@ -517,9 +517,9 @@ fn multiple_hybrids_share_export_headroom_and_do_not_charge_each_other() {
     pv.night_w = 0.0;
     pv.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
     let units = [
-        UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] },
-        UnitInput { id: "east", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] },
-        UnitInput { id: "plain", spec: &pv, dc_w: vec![0.0, 0.0, 800.0], v_dc: vec![0.0, 0.0, 350.0] },
+        UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] , ac_cap_w: vec![] },
+        UnitInput { id: "east", spec: &inverter, dc_w: vec![0.0; 3], v_dc: vec![0.0; 3] , ac_cap_w: vec![] },
+        UnitInput { id: "plain", spec: &pv, dc_w: vec![0.0, 0.0, 800.0], v_dc: vec![0.0, 0.0, 350.0] , ac_cap_w: vec![] },
     ];
     let r = dispatch(&p, &units, &[0.0, 0.0, 100.0], &[12, 13, 22], 1.0).unwrap();
     let [west, ac, east] = r.flows.battery_banks.as_slice() else { panic!("expected three battery meters") };
@@ -540,7 +540,7 @@ fn multiple_dc_banks_cannot_claim_one_physical_port() {
     let (mut p, inverter) = mixed_battery_fixture();
     let duplicate = p.additional_storage[0].clone();
     p.additional_storage.push(duplicate);
-    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0], v_dc: vec![0.0] };
+    let unit = UnitInput { id: "pv", spec: &inverter, dc_w: vec![0.0], v_dc: vec![0.0] , ac_cap_w: vec![] };
     assert!(dispatch(&p, &[unit], &[0.0], &[0], 1.0).err().unwrap().contains("already has a DC battery"));
 }
 
@@ -586,8 +586,8 @@ fn two_dc_hybrids_without_ac_group_keep_distinct_limits_soc_and_signed_flow() {
         target_soc_pct: 90.0, power_kw: 0.5, periods: vec![[22 * 3600, 23 * 3600]],
     });
     let units = [
-        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] },
-        UnitInput { id: "east", spec: &east_spec, dc_w: vec![1000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] },
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] , ac_cap_w: vec![] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![1000.0, 0.0, 0.0, 0.0], v_dc: vec![350.0, 0.0, 0.0, 0.0] , ac_cap_w: vec![] },
     ];
     let load = [0.0, 1500.0, 2500.0, 0.0];
     let r = dispatch(&p, &units, &load, &[12, 20, 21, 22], 1.0).unwrap();
@@ -642,8 +642,8 @@ fn two_dc_hybrids_book_the_start_threshold_when_asked() {
         bank.initial_soc_pct = 100.0;
     }
     let units = [
-        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 3000.0], v_dc: vec![350.0; 2] },
-        UnitInput { id: "east", spec: &east_spec, dc_w: vec![50.0, 2000.0], v_dc: vec![350.0; 2] },
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 3000.0], v_dc: vec![350.0; 2] , ac_cap_w: vec![] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![50.0, 2000.0], v_dc: vec![350.0; 2] , ac_cap_w: vec![] },
     ];
     let run = |p: &solarcraft_model::Project| dispatch(p, &units, &[0.0, 0.0], &[12, 13], 1.0).unwrap();
     let plain = run(&p);
@@ -664,8 +664,8 @@ fn two_dc_hybrids_follow_the_shared_export_limit_in_every_hour() {
         bank.initial_soc_pct = 100.0;
     }
     let units = [
-        UnitInput { id: "west", spec: &west_spec, dc_w: vec![4000.0; 2], v_dc: vec![350.0; 2] },
-        UnitInput { id: "east", spec: &east_spec, dc_w: vec![2000.0; 2], v_dc: vec![350.0; 2] },
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![4000.0; 2], v_dc: vec![350.0; 2] , ac_cap_w: vec![] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![2000.0; 2], v_dc: vec![350.0; 2] , ac_cap_w: vec![] },
     ];
     let r = dispatch(&p, &units, &[500.0, 0.0], &[12, 13], 1.0).unwrap();
     // Full batteries cannot absorb PV, so the grid limit curtails instead of letting banks exceed it.
@@ -743,8 +743,8 @@ fn two_dc_hybrids_close_the_ledger_and_respect_limits_across_service_modes() {
         }
         p.grid.export_limit_kw = limit;
         let units = [
-            UnitInput { id: "west", spec: &west_spec, dc_w: pv_w.clone(), v_dc: vec![350.0; hours] },
-            UnitInput { id: "east", spec: &east_spec, dc_w: pv_e.clone(), v_dc: vec![350.0; hours] },
+            UnitInput { id: "west", spec: &west_spec, dc_w: pv_w.clone(), v_dc: vec![350.0; hours] , ac_cap_w: vec![] },
+            UnitInput { id: "east", spec: &east_spec, dc_w: pv_e.clone(), v_dc: vec![350.0; hours] , ac_cap_w: vec![] },
         ];
         let r = dispatch(&p, &units, &load, &local, 1.0).unwrap();
         assert!(r.balance.max_abs_residual_wh < 1e-6, "{name} (lossy {lossy}): residual {}", r.balance.max_abs_residual_wh);

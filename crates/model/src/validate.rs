@@ -693,6 +693,9 @@ fn extras_issues(p: &Project, push: &mut Push) {
     }
     for f in crate::pinned::check_protection(p) { push(f.code, Severity::Warning, f.pointer, f.message); }
     for (i, inv) in p.library.inverters.iter().enumerate() {
+        if !inv.temperature_derating_valid() {
+            push("INVERTER_TEMPERATURE_DERATING", Severity::Error, format!("/library/inverters/{i}/temperature_derating"), "Temperature derating needs points in ascending temperature (-60 to 120 °C) with AC powers from 0 to twice the rated power.".into());
+        }
         if inv.voltage_efficiency.as_ref().is_some_and(|v| !v.valid()) {
             push("INVERTER_VOLTAGE_EFFICIENCY", Severity::Error, format!("/library/inverters/{i}/voltage_efficiency"), "Voltage-dependent efficiency needs one to three curves with ascending DC voltage, ascending load fractions and efficiencies from 0 to 1.".into());
         }

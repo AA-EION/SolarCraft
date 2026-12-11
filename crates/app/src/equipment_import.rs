@@ -28,8 +28,8 @@
 //! because the file carries no low-light voltages, so no `low_light` point is invented),
 //! IAM (a user profile or ASHRAE `b0` becomes the module's incidence angle model; the raw block stays in `unverified.iam`), shading
 //! factors, `Rp_*`/`RSerie`/`Gamma`/`muGamma` model parameters, price and stock data, thermal
-//! `Absorption`, UL/IEC test dates, remarks. Inverter: `TPNom`/`TPMax` temperature derating
-//! (kept verbatim), auxiliary losses `Aux_Loss`, stand-alone and battery keys, threshold
+//! `Absorption`, UL/IEC test dates, remarks. Inverter: `TPNom`/`TPMax` (also kept verbatim; with
+//! `TPLim1`/`PLim1` and `TPLimAbs`/`PLimAbs` they become `temperature_derating`), auxiliary losses `Aux_Loss`, stand-alone and battery keys, threshold
 //! voltage tables, price and remarks. Everything the file holds that is not mapped appears in
 //! `ignored_keys` of the result.
 use crate::plant_ops::canonical_equipment;
@@ -289,6 +289,14 @@ fn inverter_json<'a>(root: &'a Block, file: &str) -> Result<(Value, Reader<'a>)>
     let mut un = Map::new();
     if let Some(v) = p_max_out { un.insert("pan_p_max_out_w".into(), json!(v)); }
     for k in ["Aux_Loss", "TPNom", "TPMax", "TPLim1", "TPLim2", "EfficMax"] { r.used.borrow_mut().insert(k.to_ascii_lowercase()); if let Some(v) = r.root.find(k).and_then(num) { un.insert(format!("ond_{}", k.to_ascii_lowercase()), json!(v)); } }
+    // Temperature derating: (TPMax, PMaxOUT), (TPNom, PNomConv), (TPLim1, PLim1), (TPLimAbs, PLimAbs),
+    // linear between the points (powers in kW). Points without a temperature are left out.
+    let mut derating: Vec<[f64; 2]> = [("TPMax", p_max_out.unwrap_or(p_nom_ac)), ("TPNom", p_nom_ac),
+        ("TPLim1", r.f("PLim1").map_or(f64::NAN, |v| v * 1000.0)), ("TPLimAbs", r.f("PLimAbs").map_or(f64::NAN, |v| v * 1000.0))]
+        .into_iter().filter_map(|(key, power)| r.f(key).filter(|_| power.is_finite()).map(|t| [t, power])).collect();
+    derating.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    derating.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9);
+    if derating.len() >= 2 { o.insert("temperature_derating".into(), json!(derating)); }
     let usable: Vec<&(usize, Vec<[f64; 2]>)> = profiles.iter().filter(|p| p.1.len() >= 2).collect();
     if !usable.is_empty() {
         let main = usable[usable.len() / 2];
@@ -619,6 +627,21 @@ End of PVObject pvGInverter
         let last = ve.curves[1].curve.last().unwrap();
         assert!((last[0] - 0.95 / 0.97).abs() < 1e-12 && (last[1] - 0.97).abs() < 1e-12);
         assert!(VoltageEfficiency::from_cec_test([400.0, 400.0, 600.0], eff, 0.95).is_none());
+    }
+
+    #[test]
+    fn ond_temperature_keys_become_a_derating_curve() {
+        let text = OND.replace("  Night_Loss=1.5\n", "  Night_Loss=1.5\n  TPMax=25\n  TPNom=40\n  TPLim1=50\n  PLim1=4.0\n  TPLimAbs=60\n  PLimAbs=2.0\n");
+        let i = parse_equipment(text.as_bytes(), "NL-INV-5K.OND", None).unwrap();
+        let curve: Vec<[f64; 2]> = serde_json::from_value(i.record["temperature_derating"].clone()).unwrap();
+        assert_eq!(curve, vec![[25.0, 5500.0], [40.0, 5000.0], [50.0, 4000.0], [60.0, 2000.0]]);
+        let spec: solarcraft_model::equipment::InverterSpec = serde_json::from_value(i.record.clone()).unwrap();
+        assert!(spec.temperature_derating_valid());
+        for (t, w) in [(10.0, 5500.0), (25.0, 5500.0), (32.5, 5250.0), (45.0, 4500.0), (55.0, 3000.0), (60.0, 2000.0), (61.0, 0.0)] {
+            assert!((spec.ac_limit_at(t) - w).abs() < 1e-9, "{t}: {}", spec.ac_limit_at(t));
+        }
+        // Without temperature keys there is no curve.
+        assert!(parse_equipment(OND.as_bytes(), "NL-INV-5K.OND", None).unwrap().record.get("temperature_derating").is_none());
     }
 
     #[test]

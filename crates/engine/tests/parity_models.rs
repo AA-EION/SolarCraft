@@ -42,7 +42,7 @@ fn storage_project() -> Project {
 
 fn unit<'a>(spec: &'a InverterSpec, dc: Vec<f64>) -> UnitInput<'a> {
     let v = dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect();
-    UnitInput { id: "pv", spec, dc_w: dc, v_dc: v }
+    UnitInput { id: "pv", spec, dc_w: dc, v_dc: v , ac_cap_w: vec![] }
 }
 
 fn w(x: f32) -> f64 { f64::from(x) }
@@ -64,8 +64,8 @@ fn voltage_dependent_efficiency_interpolates_between_three_curves() {
     // Part load: half of the way up the first knot interval of the nominal curve.
     assert!((inv.efficiency_v(1500.0, Some(400.0)) - (0.92 + 0.5 * 0.05)).abs() < 1e-12);
     // The dispatch uses it: more voltage-dependent loss at 200 V than at 400 V.
-    let low = UnitInput { id: "pv", spec: &inv, dc_w: vec![2500.0], v_dc: vec![200.0] };
-    let high = UnitInput { id: "pv", spec: &inv, dc_w: vec![2500.0], v_dc: vec![400.0] };
+    let low = UnitInput { id: "pv", spec: &inv, dc_w: vec![2500.0], v_dc: vec![200.0] , ac_cap_w: vec![] };
+    let high = UnitInput { id: "pv", spec: &inv, dc_w: vec![2500.0], v_dc: vec![400.0] , ac_cap_w: vec![] };
     let p = grid_project();
     let (a, b) = (dispatch(&p, &[low], &[0.0], &[12], 1.0).unwrap(), dispatch(&p, &[high], &[0.0], &[12], 1.0).unwrap());
     assert!((w(a.flows.export[0]) - 2500.0 * 0.94).abs() < 1e-2 && (w(b.flows.export[0]) - 2500.0 * 0.97).abs() < 1e-2);

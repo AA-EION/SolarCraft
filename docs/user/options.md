@@ -111,3 +111,19 @@ CSV (a full year, kWh or kW) with name, description, category, country and tags 
 header lines), `consumption_export` writes it back with the same header so a profile round-trips
 with identical values, and `consumption_apply` puts one into a project as its base, island or
 consumer load.
+
+## Inverter temperature derating (SIM-008)
+
+An inverter in the library can carry `temperature_derating`: points of ambient temperature (°C)
+and the AC power the inverter can deliver there (W), in ascending temperature. The simulation
+limits each hour's AC output to the value at that hour's air temperature, linear between the
+points; below the first point the first power applies, above the last point the inverter does
+not operate. A point above `pac_max_w` lets the inverter deliver more than its rating when cold.
+Energy above the limit is booked as clipping.
+
+Importing a PVsyst `.OND` file fills the curve from `TPMax`/`PMaxOUT`, `TPNom`/`PNomConv`,
+`TPLim1`/`PLim1` and `TPLimAbs`/`PLimAbs` when at least two of these temperatures are present.
+
+```json
+"temperature_derating": [[25, 5500], [40, 5000], [50, 4000], [60, 2000]]
+```

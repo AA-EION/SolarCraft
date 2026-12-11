@@ -295,7 +295,7 @@ mod tests {
         let pv = [4000.0, 3500.0, 600.0, 0.0, 0.0, 2500.0, 3000.0, 0.0];
         let load = [700.0, 900.0, 1200.0, 1500.0, 800.0, 600.0, 500.0, 1800.0];
         let hours: Vec<u32> = (0..8).collect();
-        let unit = |dc: Vec<f64>| UnitInput { id: "pv", spec: &inv, v_dc: dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect(), dc_w: dc };
+        let unit = |dc: Vec<f64>| UnitInput { id: "pv", spec: &inv, v_dc: dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect(), dc_w: dc , ac_cap_w: vec![] };
         let hourly = energy::dispatch(&p, &[unit(pv.to_vec())], &load, &hours, 1.0).unwrap();
         // Two half-hour steps per hour with the same power.
         let twice = |v: &[f64]| -> Vec<f64> { v.iter().flat_map(|x| [*x, *x]).collect() };
@@ -470,6 +470,7 @@ pub(crate) fn full_ledger(p: &Project, w: &Weather, cfg: &SubHourly, inp: &Ledge
         id: u.id, spec: u.spec,
         dc_w: (0..steps).map(|i| u.dc_w[i / m].max(0.0) * ratio[i]).collect(),
         v_dc: (0..steps).map(|i| u.v_dc.get(i / m).copied().unwrap_or(0.0)).collect(),
+        ac_cap_w: if u.ac_cap_w.is_empty() { vec![] } else { (0..steps).map(|i| u.ac_cap_w[i / m]).collect() },
     }).collect();
     let mut load = Vec::with_capacity(steps);
     for k in 0..n {

@@ -47,7 +47,7 @@ fn storage_project() -> Project {
 
 fn unit<'a>(id: &'static str, spec: &'a InverterSpec, dc: Vec<f64>) -> UnitInput<'a> {
     let v = dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect();
-    UnitInput { id, spec, dc_w: dc, v_dc: v }
+    UnitInput { id, spec, dc_w: dc, v_dc: v , ac_cap_w: vec![] }
 }
 
 fn w(x: f32) -> f64 { f64::from(x) }
@@ -439,4 +439,30 @@ fn energy_totals_of_a_plant_without_storage_do_not_depend_on_the_step() {
         assert!(l.sub_hourly.clipped_kwh > l.hourly.clipped_kwh && l.sub_hourly.clipped_kwh > last_clipped, "step {step}");
         last_clipped = l.sub_hourly.clipped_kwh;
     }
+}
+
+#[test]
+fn inverter_temperature_derating_limits_the_ac_output_by_hour() {
+    let with_curve = |curve: Vec<[f64; 2]>| {
+        let mut p = step_project(6.0, false, 30);
+        p.simulation.sub_hourly = None;
+        let id = p.arrays[0].inverter_id.value.clone();
+        let inv = p.library.inverters.iter_mut().find(|i| i.id == id).unwrap();
+        inv.temperature_derating = curve;
+        run(&p)
+    };
+    let clip = |r: &SimResult| r.energy_ledger.iter().find(|s| s.key == "clipping").map_or(0.0, |s| -s.delta);
+    let plain = with_curve(vec![]);
+    // Full rating up to 10 °C, half of it from 20 °C, off above 60 °C.
+    let hot = with_curve(vec![[10.0, 6000.0], [20.0, 3000.0], [60.0, 3000.0]]);
+    assert!(hot.annual.ac_kwh < plain.annual.ac_kwh - 50.0 && clip(&hot) > clip(&plain) + 50.0, "{} {} / {} {}", hot.annual.ac_kwh, plain.annual.ac_kwh, clip(&hot), clip(&plain));
+    // No hour delivers more than the limit at its temperature.
+    let w = weather();
+    let limit = |t: f64| if t <= 10.0 { 6000.0 } else if t <= 20.0 { 6000.0 - 300.0 * (t - 10.0) } else { 3000.0 };
+    for (k, h) in w.hours.iter().enumerate() { assert!(f64::from(hot.hourly.ac_w[k]) <= limit(h.temp_air) + 1e-3, "hour {k}"); }
+    // A curve above the rating (more power when cold) removes clipping instead.
+    let cold = with_curve(vec![[25.0, 9000.0], [40.0, 6000.0]]);
+    assert!(clip(&cold) < clip(&plain) && cold.annual.ac_kwh > plain.annual.ac_kwh);
+    // The ledger closes with the curve.
+    assert!(hot.manifest.ledger_closure_error_kwh.abs() < 1e-6);
 }

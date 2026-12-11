@@ -42,7 +42,7 @@ fn run_year(project: &Project, coupling_hybrid: bool) -> EnergyResult {
     let n = 8760;
     let dc: Vec<f64> = (0..n).map(|h| day_pv(5.5, h)).collect();
     let v: Vec<f64> = dc.iter().map(|&w| if w > 0.0 { 350.0 } else { 0.0 }).collect();
-    let unit = UnitInput { id: "pv", spec: &spec, dc_w: dc, v_dc: v };
+    let unit = UnitInput { id: "pv", spec: &spec, dc_w: dc, v_dc: v , ac_cap_w: vec![] };
     let load: Vec<f64> = (0..n).map(day_load).collect();
     let hours: Vec<u32> = (0..n as u32).collect();
     dispatch(project, &[unit], &load, &hours, 0.99).unwrap()
@@ -123,7 +123,7 @@ fn simulate_days(p: &Project, hybrid: bool, days: usize, pv_kw: f64, load: impl 
     let spec = inverter(hybrid, 5.0);
     let dc: Vec<f64> = (0..n).map(|h| day_pv(pv_kw, h)).collect();
     let v: Vec<f64> = dc.iter().map(|&w| if w > 0.0 { 350.0 } else { 0.0 }).collect();
-    let unit = UnitInput { id: "pv", spec: &spec, dc_w: dc, v_dc: v };
+    let unit = UnitInput { id: "pv", spec: &spec, dc_w: dc, v_dc: v , ac_cap_w: vec![] };
     let loads: Vec<f64> = (0..n).map(load).collect();
     let hours: Vec<u32> = (0..n as u32).collect();
     let units = std::slice::from_ref(&unit);

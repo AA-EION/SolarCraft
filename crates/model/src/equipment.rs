@@ -221,6 +221,12 @@ pub struct InverterSpec {
     /// The inverter can form the AC grid in an outage. Absent: only inverters with a battery port can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_forming: Option<bool>,
+    /// AC output limit over ambient temperature: (°C, W) points in ascending temperature, linear
+    /// between them, the first power below the first point and no output above the last (the
+    /// highest operating temperature). Empty: `pac_max_w` at every temperature. Points may exceed
+    /// `pac_max_w` (maximum power available at low temperature, PVsyst `PMaxOUT` at `TPMax`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temperature_derating: Vec<[f64; 2]>,
 }
 
 /// Part-load efficiency curves at up to three DC voltages, in the form of the CEC and Sandia
@@ -526,7 +532,26 @@ impl InverterSpec {
         s.pdc_nominal_w = Some(self.pdc_nominal_w.unwrap_or_else(|| self.pdc0_w()) * n);
         s.standby_w = s.standby_w.map(|v| v * n);
         s.start_power_w = None;
+        for point in &mut s.temperature_derating { point[1] *= n; }
         s
+    }
+
+    /// AC output limit at an ambient temperature, W.
+    pub fn ac_limit_at(&self, ambient_c: f64) -> f64 {
+        let pts = &self.temperature_derating;
+        let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return self.pac_max_w };
+        if ambient_c <= first[0] { return first[1]; }
+        if ambient_c > last[0] { return 0.0; }
+        pts.windows(2).find(|w| ambient_c <= w[1][0]).map_or(last[1], |w| {
+            let span = w[1][0] - w[0][0];
+            if span <= 0.0 { w[1][1] } else { w[0][1] + (w[1][1] - w[0][1]) * (ambient_c - w[0][0]) / span }
+        })
+    }
+
+    /// The temperature derating points are finite, ascending in temperature and non-negative.
+    pub fn temperature_derating_valid(&self) -> bool {
+        self.temperature_derating.iter().all(|p| p[0].is_finite() && p[1].is_finite() && (-60.0..=120.0).contains(&p[0]) && p[1] >= 0.0 && p[1] <= 2.0 * self.pac_max_w)
+            && self.temperature_derating.windows(2).all(|w| w[0][0] < w[1][0])
     }
 
     pub fn generic(pac_kw: f64) -> Self {
@@ -552,6 +577,7 @@ impl InverterSpec {
             inputs: vec![], pdc_nominal_w: None, v_dc_nominal: None, phases: None, standby_w: None, transformer: None, unverified: Default::default(),
             catalog_ref: None, start_power_w: None, eta_change_per_100v: None, mpp_matching: None, mppt_interconnection: None, i_dc_max: None, i_sc_dc_max: None, dc_connectors: None, v_ac: None,
             modules_per_unit: None, rcd_type: RcdType::TypeA, datasheet_ref: String::new(), voltage_efficiency: None, grid_forming: None,
+            temperature_derating: vec![],
         }
     }
 

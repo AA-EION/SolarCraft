@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Independent hybrid ports exchanging energy through one monitored AC bus.
-use super::{dc_for_ac, inverter_ac, record_ac, BatteryBankFlow, Batt, Flows, TransferBudget,
+use super::{dc_for_ac, record_ac, BatteryBankFlow, Batt, Flows, TransferBudget,
     UnitInput, NORMAL, OUTAGE, SERVICES};
 use crate::wiring::{Delivery, Link};
 use solarcraft_model::{equipment::BatteryPort, plant::{BatteryModel, Coupling, EnergyUse, GridService,
@@ -40,7 +40,7 @@ impl PortHour<'_> {
     fn dc_input(&self) -> f64 { self.pv_dc - self.dc_charge + self.dc_discharge }
 
     fn output(&self, u: &UnitInput<'_>, ac: Delivery, k: usize) -> Output {
-        let (ac_out, dc_used) = inverter_ac(u.spec, self.dc_input(), u.v(k));
+        let (ac_out, dc_used) = u.ac(self.dc_input(), k);
         let idle = if ac_out <= 0.0 && self.reverse == 0.0 {
             if self.pv_dc == 0.0 { u.spec.night_w } else { u.spec.standby_w.unwrap_or(u.spec.night_w) }
         } else { 0.0 };
@@ -151,7 +151,7 @@ impl<'a> Bank<'a> {
         let eta = self.efficiency(limit);
         if limit <= 0.0 || eta <= 0.0 { return; }
         let cells = (limit / eta).min(hour.discharge.cells).min(self.state.acc.available(accounts));
-        let (ac_out, dc_used) = inverter_ac(u.spec, dc_in + cells * eta, u.v(k));
+        let (ac_out, dc_used) = u.ac(dc_in + cells * eta, k);
         let gain = ac.delivered(ac_out, rating) - before.bus + before.idle;
         // At the startup threshold a tiny discharge can create a larger AC step.
         if ac_out <= before.ac || gain > requested_bus + 1e-7 { return; }

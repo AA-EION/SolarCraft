@@ -945,7 +945,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             hourly.dc_cable_wh[k] += (mm - wired).max(0.0) as f32;
             let vk = Some(v_dc[k]).filter(|v| *v > 0.0);
             let (unclipped, clipped) = if dcw > 0.0 {
-                let (ac, used) = energy::inverter_ac(inv, dcw, vk);
+                let (ac, used) = energy::inverter_ac_capped(inv, dcw, vk, if inv.temperature_derating.is_empty() { inv.pac_max_w } else { inv.ac_limit_at(w.hours[k].temp_air) });
                 if threshold_booking && used <= 0.0 && inv.start_power_w.is_some_and(|start| dcw < start) { threshold_total += dcw; }
                 (if used > 0.0 { dcw * inv.efficiency_v(dcw, vk) } else { 0.0 }, ac)
             } else { (0.0, 0.0) };
@@ -1062,7 +1062,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         hourly.fleet_soc_pct = run.soc;
         run.result
     });
-    let units: Vec<energy::UnitInput> = unit_inputs.iter().map(|(id, spec, dc, v)| energy::UnitInput { id, spec, dc_w: dc.clone(), v_dc: v.clone() }).collect();
+    let units: Vec<energy::UnitInput> = unit_inputs.iter().map(|(id, spec, dc, v)| energy::UnitInput { id, spec, dc_w: dc.clone(), v_dc: v.clone(), ac_cap_w: derating_caps(spec, &w.hours) }).collect();
     let mut clusters = vec![];
     let mut lifetime_table: Option<lifetime::LifetimeResult> = None;
     let mut lifetime_factors: Option<lifetime::YieldFactors> = None;
@@ -1318,7 +1318,7 @@ fn lifetime_run(p: &Project, settings: &solarcraft_model::simmodels::Lifetime, y
                 }
                 None => u.dc_w.iter().map(|w| w * pv).collect(),
             };
-            energy::UnitInput { id: u.id, spec: u.spec, dc_w, v_dc: u.v_dc.clone() }
+            energy::UnitInput { id: u.id, spec: u.spec, dc_w, v_dc: u.v_dc.clone(), ac_cap_w: u.ac_cap_w.clone() }
         }).collect();
         engine(&aged, &scaled)
     };
@@ -1576,4 +1576,11 @@ fn shade_summary(fs: solarcraft_scene::shade::FieldShading, array: &solarcraft_m
     (NearShading { beam_shaded: fs.beam_bypass.iter().map(|x| 1.0 - x).collect(),
         beam_area_shaded: fs.beam_area.iter().map(|x| 1.0 - x).collect(), diffuse_factor: fs.diffuse_factor,
         obstacles, scene, diodes }, field)
+}
+
+/// Hourly AC limits of an inverter with a temperature derating curve, from the air temperature
+/// (empty without a curve).
+fn derating_caps(spec: &solarcraft_model::equipment::InverterSpec, hours: &[solarcraft_weather::Hour]) -> Vec<f64> {
+    if spec.temperature_derating.is_empty() { return vec![]; }
+    hours.iter().map(|h| spec.ac_limit_at(h.temp_air)).collect()
 }

@@ -39,18 +39,33 @@ pub struct UnitInput<'a> {
     pub dc_w: Vec<f64>,
     /// Power-weighted DC operating voltage per hour (0 when idle).
     pub v_dc: Vec<f64>,
+    /// AC output limit per hour after temperature derating, W (empty: the rating `pac_max_w`).
+    /// It can exceed the rating where the derating curve allows more power at low temperature.
+    pub ac_cap_w: Vec<f64>,
 }
-impl UnitInput<'_> { pub fn v(&self, k: usize) -> Option<f64> { self.v_dc.get(k).copied().filter(|v| *v > 0.0) } }
+impl UnitInput<'_> {
+    pub fn v(&self, k: usize) -> Option<f64> { self.v_dc.get(k).copied().filter(|v| *v > 0.0) }
+    /// AC output limit in hour `k`, W.
+    pub fn cap(&self, k: usize) -> f64 { self.ac_cap_w.get(k).copied().unwrap_or(self.spec.pac_max_w) }
+    /// Inverter AC output and DC power converted in hour `k` (see [`inverter_ac`]).
+    pub fn ac(&self, pdc: f64, k: usize) -> (f64, f64) { inverter_ac_capped(self.spec, pdc, self.v(k), self.cap(k)) }
+}
 
 /// Inverter AC output (before AC wiring) and the DC power actually converted.
 /// Below the start threshold (`start_power_w`, DC side) the inverter does not operate.
 pub fn inverter_ac(spec: &InverterSpec, pdc: f64, v: Option<f64>) -> (f64, f64) {
+    inverter_ac_capped(spec, pdc, v, spec.pac_max_w)
+}
+
+/// As [`inverter_ac`] with the AC output limited to `cap_w` (temperature derating).
+pub fn inverter_ac_capped(spec: &InverterSpec, pdc: f64, v: Option<f64>, cap_w: f64) -> (f64, f64) {
     if pdc <= 0.0 || spec.start_power_w.is_some_and(|s| pdc < s) { return (0.0, 0.0); }
     let pdc_lim = spec.pdc_max_w.map_or(pdc, |m| pdc.min(m));
     let ac = pdc_lim * spec.efficiency_v(pdc_lim, v);
-    if ac <= spec.pac_max_w { return (ac, pdc_lim); }
-    let dc = dc_for_ac(spec, spec.pac_max_w, v);
-    (spec.pac_max_w, dc)
+    if ac <= cap_w { return (ac, pdc_lim); }
+    if cap_w <= 0.0 { return (0.0, 0.0); }
+    let dc = dc_for_ac(spec, cap_w, v);
+    (cap_w, dc)
 }
 
 /// DC input needed for an AC output (bisection; the output is monotonic in input).
@@ -655,7 +670,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
                 let mut pv = f64::from(ev.site.get(k).copied().unwrap_or(0.0));
                 let mut idle = batinv.map_or(0.0, |b| b.standby_w);
                 for (i, u) in units.iter().enumerate() {
-                    let (out, _) = inverter_ac(u.spec, u.dc_w[k].max(0.0), u.v(k));
+                    let (out, _) = u.ac(u.dc_w[k].max(0.0), k);
                     pv += ac_modes[i].delivered(out, u.spec.pac_max_w);
                     if u.dc_w[k] <= 0.0 && !hybrid_input[i] { idle += u.spec.night_w; }
                 }
@@ -773,7 +788,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         let mut ac_other = 0.0;
         for (i, u) in units.iter().enumerate() {
             if hybrid_input[i] { continue; }
-            let (output, dc_used) = inverter_ac(u.spec, u.dc_w[k].max(0.0), u.v(k));
+            let (output, dc_used) = u.ac(u.dc_w[k].max(0.0), k);
             let ac = ac_modes[i];
             let delivered = ac.delivered(output, u.spec.pac_max_w);
             clipped += u.dc_w[k].max(0.0) - dc_used;
@@ -834,7 +849,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             let ac = ac_hybrid;
             let pv_h = u.dc_w[k].max(0.0);
             let target_inv = ac.upstream((demand - ac_other - vehicle_ac).max(0.0), u.spec.pac_max_w);
-            let (ac_pv, _) = inverter_ac(u.spec, pv_h, u.v(k));
+            let (ac_pv, _) = u.ac(pv_h, k);
             let mut dc_in = pv_h;
             let mut pv_to_batt_dc = 0.0;
             if ac_pv >= target_inv - 1e-9 && timed_dis.is_none() {
@@ -860,7 +875,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
                 discharge.used(out, got);
                 dc_in = pv_h + out;
             }
-            let (output, dc_used) = inverter_ac(u.spec, dc_in, u.v(k));
+            let (output, dc_used) = u.ac(dc_in, k);
             let clip_h = dc_in - dc_used;
             let delivered = ac.delivered(output, u.spec.pac_max_w);
             clipped += clip_h;
@@ -1255,7 +1270,7 @@ fn extra_discharge(bt: &mut Batt, ac_wanted: f64, hybrid: Option<&UnitInput>, ba
         return (out, out);
     }
     let Some(u) = hybrid else { return (0.0, 0.0) };
-    let headroom = (u.spec.pac_max_w - *hy_ac).max(0.0);
+    let headroom = (u.cap(k) - *hy_ac).max(0.0);
     let rating = u.spec.pac_max_w;
     let ac_at_bus = ac.delivered(*hy_ac, rating);
     let ac_add = (ac.upstream(ac_at_bus + ac_wanted, rating) - *hy_ac).clamp(0.0, headroom);
@@ -1264,7 +1279,7 @@ fn extra_discharge(bt: &mut Batt, ac_wanted: f64, hybrid: Option<&UnitInput>, ba
         .clamp(0.0, remaining.terminal);
     let eta = port_eta(dc_need, bt.st.model) * bt.eta_dis(dc_need);
     let want_cell = (dc_need / eta).min(remaining.cells).min(bt.acc.available(uses));
-    let (ac_new, dc_used) = inverter_ac(u.spec, dc_now + want_cell * eta, u.v(k));
+    let (ac_new, dc_used) = u.ac(dc_now + want_cell * eta, k);
     let ac_gain = (ac_new - *hy_ac).max(0.0);
     if ac_gain <= 0.0 { return (0.0, 0.0); }
     let out_dc = (dc_used - dc_now).max(0.0).min(want_cell * eta);
