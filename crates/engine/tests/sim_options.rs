@@ -211,3 +211,33 @@ fn monthly_soiling_replaces_the_flat_value_by_month() {
     set(&mut monthly, "/losses/soiling_monthly_pct", serde_json::json!([0.0, 0.0, 0.0, 0.0, 6.0, 8.0, 10.0, 10.0, 8.0, 6.0, 0.0, 120.0]));
     assert!(simulate(&monthly, &weather(), "h", None, |_| true).is_err());
 }
+
+#[test]
+fn rainfall_soiling_models_replace_the_percentages() {
+    let mut flat = project(false);
+    set(&mut flat, "/losses/soiling_pct", serde_json::json!(5.0));
+    let mut kimber = project(false);
+    // No build-up and 5 % from the start: the same as a flat 5 %.
+    set(&mut kimber, "/simulation/soiling_rain", serde_json::json!({"type": "kimber", "rainfall_mm": vec![0.0; 8760], "loss_rate_pct_per_day": 0.0, "initial_loss_pct": 5.0}));
+    let (a, b) = (run(&flat).annual.ac_kwh, run(&kimber).annual.ac_kwh);
+    assert!((a - b).abs() < 1e-9 * a, "{a} {b}");
+    // A dry year builds up soiling to the 30 % cap; rain every week keeps the modules cleaner.
+    set(&mut kimber, "/simulation/soiling_rain", serde_json::json!({"type": "kimber", "rainfall_mm": vec![0.0; 8760]}));
+    let dry = run(&kimber).annual.ac_kwh;
+    let weekly: Vec<f64> = (0..8760).map(|h| if h % 168 == 12 { 10.0 } else { 0.0 }).collect();
+    set(&mut kimber, "/simulation/soiling_rain", serde_json::json!({"type": "kimber", "rainfall_mm": weekly}));
+    let rainy = run(&kimber).annual.ac_kwh;
+    let mut clean = project(false);
+    set(&mut clean, "/losses/soiling_pct", serde_json::json!(0.0));
+    let clean = run(&clean).annual.ac_kwh;
+    assert!(dry < rainy && rainy <= clean, "{dry} {rainy} {clean}");
+    // Hsu with cleaning rain every hour never holds dust.
+    let mut hsu = project(false);
+    set(&mut hsu, "/simulation/soiling_rain", serde_json::json!({"type": "hsu", "rainfall_mm": vec![2.0; 8760], "pm2_5_ug_m3": 30.0, "pm10_ug_m3": 60.0}));
+    assert!((run(&hsu).annual.ac_kwh - clean).abs() < 1e-9 * clean);
+    set(&mut hsu, "/simulation/soiling_rain", serde_json::json!({"type": "hsu", "rainfall_mm": vec![0.0; 8760], "pm2_5_ug_m3": 30.0, "pm10_ug_m3": 60.0}));
+    assert!(run(&hsu).annual.ac_kwh < clean);
+    // A short series is a validation error.
+    set(&mut hsu, "/simulation/soiling_rain", serde_json::json!({"type": "hsu", "rainfall_mm": [1.0], "pm2_5_ug_m3": 30.0, "pm10_ug_m3": 60.0}));
+    assert!(simulate(&hsu, &weather(), "h", None, |_| true).is_err());
+}

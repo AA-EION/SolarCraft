@@ -368,6 +368,9 @@ pub struct SimulationSettings {
     /// Snow cover loss (SIM-014).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snow: Option<simmodels::Snow>,
+    /// Rainfall-driven soiling (SIM-014); replaces the soiling percentages when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soiling_rain: Option<simmodels::RainSoiling>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -504,7 +507,7 @@ impl Project {
                 soiling_pct: Field::default(2.0), soiling_monthly_pct: None, module_quality_pct: Field::default(0.0), lid_pct: Field::default(1.0),
                 mismatch_pct: Field::default(1.0), dc_wiring_pct: Field::default(1.5), ac_wiring_pct: Field::default(0.5), availability_pct: Field::default(0.0),
             },
-            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None, sub_hourly: None, lifetime: None, snow: None },
+            simulation: SimulationSettings { mounting: Field::default(Mounting::RoofMounted), transposition: Field::default(TranspositionModel::Perez), pv_model: PvModel::default(), spectral_loss_fraction: None, cold_voltage_temperature_c: None, faiman_u0: Field::default(25.0), faiman_u1: Field::default(6.84), diffuse_model: DiffuseModel::default(), diffuse_model_all_sources: false, iam: IamModel::default(), cell_temperature: CellTemperatureModel::default(), thermal_time_constant_min: None, sub_hourly: None, lifetime: None, snow: None, soiling_rain: None },
             weather: None, weather_correction: None, weather_years: vec![], uncertainty: None,
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
@@ -603,7 +606,7 @@ impl Project {
             }
             // Simulation model selections are omitted from the JSON while at their defaults.
             "/simulation/diffuse_model" | "/simulation/diffuse_model_all_sources" | "/simulation/iam" | "/simulation/cell_temperature" | "/simulation/thermal_time_constant_min"
-            | "/simulation/sub_hourly" | "/simulation/lifetime" | "/simulation/snow" => {
+            | "/simulation/sub_hourly" | "/simulation/lifetime" | "/simulation/snow" | "/simulation/soiling_rain" => {
                 let key = pointer.rsplit('/').next().unwrap_or_default();
                 let default = match key {
                     "diffuse_model" => serde_json::to_value(DiffuseModel::default()),

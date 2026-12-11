@@ -14,6 +14,7 @@ pub mod irradiance;
 pub mod minute;
 pub mod row_shading;
 pub mod snow;
+pub mod soiling;
 pub mod spa;
 mod spa_tables;
 pub mod temperature;

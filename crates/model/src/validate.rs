@@ -54,6 +54,7 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
     if let Some(Err(m)) = p.simulation.sub_hourly.as_ref().map(crate::simmodels::SubHourly::validate) { push("SUB_HOURLY_INVALID", Severity::Error, "/simulation/sub_hourly".into(), m); }
     if let Some(Err(m)) = p.simulation.lifetime.as_ref().map(crate::simmodels::Lifetime::validate) { push("LIFETIME_INVALID", Severity::Error, "/simulation/lifetime".into(), m); }
     if let Some(Err(m)) = p.simulation.snow.as_ref().map(crate::simmodels::Snow::validate) { push("SNOW_INVALID", Severity::Error, "/simulation/snow".into(), m); }
+    if let Some(Err(m)) = p.simulation.soiling_rain.as_ref().map(crate::simmodels::RainSoiling::validate) { push("SOILING_RAIN_INVALID", Severity::Error, "/simulation/soiling_rain".into(), m); }
     let archived_arrays = p.arrays.iter().any(|a| a.archived_shading.is_some());
     let archived_counts = archived_arrays.then(|| crate::derive::modules_by_array(&crate::derive::electrical(p)));
     for (i, a) in p.arrays.iter().enumerate() {

@@ -77,3 +77,24 @@ skipped in spring and one hour repeated in autumn (either order, so southern-hem
 Such files are moved to standard time on import (one hour back in the daylight period; an hour that
 falls before 1 January wraps to the end of the year), and the import result reports it under
 `daylight_saving`. Keep `/site/dst` at `none` for these files, or the shift is applied twice.
+
+## Soiling from rainfall (`/simulation/soiling_rain`)
+
+Weather files carry no rainfall, so the model takes an hourly series of 8760 values in mm, in
+weather-row order. When this section is set, it replaces `/losses/soiling_pct` and
+`/losses/soiling_monthly_pct`. If the series length does not match the weather, the run uses the
+percentages and warns `SOILING_RAIN_LENGTH`.
+
+- `{"type": "kimber", "rainfall_mm": [...]}`: Kimber et al. (2006). Soiling builds up by
+  `loss_rate_pct_per_day` (default 0.15), up to `max_loss_pct` (30), from `initial_loss_pct` (0).
+  Rain of more than `cleaning_threshold_mm` (6) within `rain_accum_hours` (24) cleans the modules.
+  Soiling then stays at zero for `grace_days` (14). `manual_wash_days` lists cleanings by day of
+  year (1 = 1 January); each one applies at the first hour of that day.
+- `{"type": "hsu", "rainfall_mm": [...], "pm2_5_ug_m3": 20, "pm10_ug_m3": 45}`: Hsu dust deposition
+  (Coello & Boyle 2019). Dust deposits from PM2.5 and coarse PM10 at `velocity_2_5_m_s` (0.0009)
+  and `velocity_10_m_s` (0.004), scaled by the cosine of the module tilt; trackers use the hourly
+  tilt. Rain of at least `cleaning_threshold_mm` (1) within `rain_accum_hours` (1) cleans the
+  modules.
+
+Both models reproduce pvlib-python's `soiling.kimber` and `soiling.hsu` on hourly data. The soiling
+step in the irradiance loss diagram shows the result.

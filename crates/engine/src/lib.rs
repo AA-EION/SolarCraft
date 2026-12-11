@@ -299,6 +299,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let split = decomposed_components(p, w, &sun, &mut warnings);
     let snow_run = p.simulation.snow.as_ref().and_then(|cfg| snow::prepare(cfg, &w.hours, &month_of, &sun));
     let (mut snow_before, mut snow_lost, mut snow_covered_hours) = ([0.0f64; 12], [0.0f64; 12], 0u32);
+    let rain_soiling = rain_soiling(p, w.hours.len(), &mut warnings);
     let temperature_model = &p.simulation.cell_temperature;
     let thermal_tau_s = p.simulation.thermal_time_constant_min.map(|minutes| minutes * 60.0);
     let user_temperature = p.simulation.mounting.is_user()
@@ -325,6 +326,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let module_efficiency = module.pmp_stc() / (module.area() * 1000.0);
         let mut previous_cell_c = f64::NAN;
         let mut snow_covered = 0.0f64;
+        let mut hsu_state = solarcraft_pv::soiling::HsuState::default();
         let mut irradiation = ArrayIrradiation { array_id: a.id.clone(), name: a.name.value.clone(), ..Default::default() };
         use partial_shading::ModuleCurve;
         let module_curve = match p.simulation.pv_model {
@@ -530,7 +532,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 ground *= sky;
             }
             let mut archived_light = None;
-            let soil_only = f(l.soiling_monthly_pct.map_or(l.soiling_pct.value, |months| months[month_of[k]]));
+            let soil_only = match &rain_soiling {
+                Some(RainSoilingRun::Kimber(loss)) => 1.0 - loss[k],
+                Some(RainSoilingRun::Hsu(model, rain)) => model.step(&mut hsu_state, rain[k], geo.tilt, 1.0),
+                None => f(l.soiling_monthly_pct.map_or(l.soiling_pct.value, |months| months[month_of[k]])),
+            };
             let snow_f = match &snow_run {
                 Some(run) => {
                     snow_covered = run.coverage.step(snow_covered, run.snowfall_cm[k], poa.global, h.temp_air, geo.tilt);
@@ -1435,6 +1441,32 @@ fn trace_roof(a: &solarcraft_model::Array, roof: &solarcraft_model::RoofLayout, 
     let (summary, trace) = shade_planar_substrings(&field, &triangles, &suns, &weights, half_cell);
     let (near, diagnostic) = shade_summary(summary, a, &weights, roof.face.obstacles.len(), false, diodes, true, half_cell);
     (near, diagnostic, trace)
+}
+
+/// Prepared rainfall soiling: Kimber loss fractions per hour, or the Hsu model with its rain series.
+enum RainSoilingRun { Kimber(Vec<f64>), Hsu(solarcraft_pv::soiling::Hsu, Vec<f64>) }
+
+fn rain_soiling(p: &Project, hours: usize, warnings: &mut Vec<Note>) -> Option<RainSoilingRun> {
+    use solarcraft_model::simmodels::RainSoiling;
+    use solarcraft_pv::soiling;
+    let cfg = p.simulation.soiling_rain.as_ref()?;
+    let rain: Vec<f64> = cfg.rainfall_mm().iter().map(|&v| f64::from(v)).collect();
+    if rain.len() != hours {
+        warnings.push(Note { code: "SOILING_RAIN_LENGTH".into(), subject: String::new(), value: rain.len() as f64,
+            text: format!("The rainfall series has {} values but the weather has {hours} hours; the soiling percentages were used instead.", rain.len()) });
+        return None;
+    }
+    Some(match cfg {
+        RainSoiling::Kimber { cleaning_threshold_mm, loss_rate_pct_per_day, grace_days, max_loss_pct, initial_loss_pct, rain_accum_hours, manual_wash_days, .. } => {
+            let k = soiling::Kimber { cleaning_threshold_mm: *cleaning_threshold_mm, loss_rate_per_day: loss_rate_pct_per_day / 100.0, grace_days: *grace_days,
+                max_loss: max_loss_pct / 100.0, initial_loss: initial_loss_pct / 100.0, rain_accum_hours: *rain_accum_hours };
+            let washes: Vec<usize> = manual_wash_days.iter().map(|d| (*d as usize - 1) * 24).collect();
+            RainSoilingRun::Kimber(soiling::kimber(&rain, 1.0, &k, &washes))
+        }
+        RainSoiling::Hsu { cleaning_threshold_mm, pm2_5_ug_m3, pm10_ug_m3, velocity_2_5_m_s, velocity_10_m_s, rain_accum_hours, .. } => RainSoilingRun::Hsu(soiling::Hsu {
+            cleaning_threshold_mm: *cleaning_threshold_mm, pm2_5_ug_m3: *pm2_5_ug_m3, pm10_ug_m3: *pm10_ug_m3,
+            velocity_2_5: *velocity_2_5_m_s, velocity_10: *velocity_10_m_s, rain_accum_hours: *rain_accum_hours }, rain),
+    })
 }
 
 /// Hourly (DNI, DHI) from the selected decomposition model (SIM-002). Applies when the

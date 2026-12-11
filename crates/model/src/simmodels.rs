@@ -310,6 +310,84 @@ impl Snow {
     }
 }
 
+/// Rainfall-driven soiling on an hourly rain series in weather-row order (8760 values, mm per hour).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RainSoiling {
+    /// Kimber et al. (2006): linear build-up, cleaned by rain above a threshold with a damp grace period.
+    Kimber {
+        rainfall_mm: Vec<f32>,
+        #[serde(default = "d_kimber_threshold")]
+        cleaning_threshold_mm: f64,
+        #[serde(default = "d_kimber_rate")]
+        loss_rate_pct_per_day: f64,
+        #[serde(default = "d_grace")]
+        grace_days: f64,
+        #[serde(default = "d_max_loss")]
+        max_loss_pct: f64,
+        #[serde(default)]
+        initial_loss_pct: f64,
+        #[serde(default = "d_day")]
+        rain_accum_hours: f64,
+        /// Manual cleanings, day of year (1 = 1 January), applied at the first hour of the day.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        manual_wash_days: Vec<u32>,
+    },
+    /// Hsu dust deposition from particulate concentrations (Coello & Boyle 2019), tilt-dependent.
+    Hsu {
+        rainfall_mm: Vec<f32>,
+        #[serde(default = "d_hsu_threshold")]
+        cleaning_threshold_mm: f64,
+        pm2_5_ug_m3: f64,
+        pm10_ug_m3: f64,
+        #[serde(default = "d_v25")]
+        velocity_2_5_m_s: f64,
+        #[serde(default = "d_v10")]
+        velocity_10_m_s: f64,
+        #[serde(default = "d_hour")]
+        rain_accum_hours: f64,
+    },
+}
+
+fn d_kimber_threshold() -> f64 { 6.0 }
+fn d_kimber_rate() -> f64 { 0.15 }
+fn d_grace() -> f64 { 14.0 }
+fn d_max_loss() -> f64 { 30.0 }
+fn d_day() -> f64 { 24.0 }
+fn d_hsu_threshold() -> f64 { 1.0 }
+fn d_v25() -> f64 { 0.0009 }
+fn d_v10() -> f64 { 0.004 }
+fn d_hour() -> f64 { 1.0 }
+
+impl RainSoiling {
+    pub fn rainfall_mm(&self) -> &[f32] {
+        match self { Self::Kimber { rainfall_mm, .. } | Self::Hsu { rainfall_mm, .. } => rainfall_mm }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        let rain = self.rainfall_mm();
+        if rain.len() != 8760 { return Err("The hourly rainfall series needs 8760 values.".into()); }
+        if rain.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 500.0) { return Err("Hourly rainfall values must be between 0 and 500 mm.".into()); }
+        let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
+        match self {
+            Self::Kimber { cleaning_threshold_mm, loss_rate_pct_per_day, grace_days, max_loss_pct, initial_loss_pct, rain_accum_hours, manual_wash_days, .. } => {
+                if !ok(*cleaning_threshold_mm, 0.0, 500.0) { return Err("The cleaning threshold must be between 0 and 500 mm.".into()); }
+                if !ok(*loss_rate_pct_per_day, 0.0, 5.0) { return Err("The soiling rate must be between 0 and 5 % per day.".into()); }
+                if !ok(*grace_days, 0.0, 60.0) { return Err("The grace period must be between 0 and 60 days.".into()); }
+                if !ok(*max_loss_pct, 0.0, 99.0) || !ok(*initial_loss_pct, 0.0, 99.0) { return Err("Soiling losses must be between 0 and 99 %.".into()); }
+                if !ok(*rain_accum_hours, 1.0, 720.0) { return Err("The rain accumulation window must be between 1 and 720 hours.".into()); }
+                if manual_wash_days.iter().any(|d| !(1..=365).contains(d)) { return Err("Manual cleaning days must be between 1 and 365.".into()); }
+            }
+            Self::Hsu { cleaning_threshold_mm, pm2_5_ug_m3, pm10_ug_m3, velocity_2_5_m_s, velocity_10_m_s, rain_accum_hours, .. } => {
+                if !ok(*cleaning_threshold_mm, 0.0, 500.0) { return Err("The cleaning threshold must be between 0 and 500 mm.".into()); }
+                if !ok(*pm2_5_ug_m3, 0.0, 5000.0) || !ok(*pm10_ug_m3, 0.0, 5000.0) { return Err("Particulate concentrations must be between 0 and 5000 µg/m³.".into()); }
+                if !ok(*velocity_2_5_m_s, 0.0, 1.0) || !ok(*velocity_10_m_s, 0.0, 1.0) { return Err("Deposition velocities must be between 0 and 1 m/s.".into()); }
+                if !ok(*rain_accum_hours, 1.0, 720.0) { return Err("The rain accumulation window must be between 1 and 720 hours.".into()); }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
