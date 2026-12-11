@@ -1000,13 +1000,24 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let mut reference_heating = vec![];
     let mut reference_ev = vec![];
     let mut heat_store = None;
+    let units: Vec<energy::UnitInput> = unit_inputs.iter().map(|(id, spec, dc, v)| energy::UnitInput { id, spec, dc_w: dc.clone(), v_dc: v.clone(), ac_cap_w: derating_caps(spec, &w.hours) }).collect();
+    // Battery-first priority: a preliminary ledger without the thermal store fixes the battery charge
+    // from PV, and the store sees only the surplus left after it.
+    let store_pv: Vec<f32> = match &p.heat_store {
+        Some(tank) if tank.battery_first && p.heating.is_some() && !p.workflow.system.islanded() && p.storage_banks().next().is_some() => {
+            let first = energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, energy::VehiclePower::default(), &routed).map_err(SimError)?;
+            hourly.ac_w.iter().zip(&first.flows.batt_charge).zip(&first.flows.batt_charge_grid)
+                .map(|((&pv, &charge), &grid)| (pv - (charge - grid).max(0.0)).max(0.0)).collect()
+        }
+        _ => hourly.ac_w.clone(),
+    };
     let heating = p.heating.as_ref().map(|config| {
         let (series, reference, result) = if let Some(tank) = &p.heat_store {
             let temperatures: Vec<_> = w.hours.iter().map(|h| h.temp_air).collect();
             let facades = tank.controls.as_ref().and_then(|controls| controls.space.as_ref())
                 .filter(|schedule| schedule.building_gains.is_some())
                 .map(|_| flexible::facade_irradiance(w, &sun, &local_hour, &albedo_by_month));
-            let run = flexible::thermal_store_with_facades(config, tank, &temperatures, &local_hour, &load_w, &hourly.ac_w, facades.as_deref());
+            let run = flexible::thermal_store_with_facades(config, tank, &temperatures, &local_hour, &load_w, &store_pv, facades.as_deref());
             let reference = flexible::thermal_store_with_facades(config, tank, &temperatures, &local_hour, &reference_load,
                 &vec![0.0; n], facades.as_deref());
             heat_store = Some(run.result);
@@ -1062,7 +1073,6 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         hourly.fleet_soc_pct = run.soc;
         run.result
     });
-    let units: Vec<energy::UnitInput> = unit_inputs.iter().map(|(id, spec, dc, v)| energy::UnitInput { id, spec, dc_w: dc.clone(), v_dc: v.clone(), ac_cap_w: derating_caps(spec, &w.hours) }).collect();
     let mut clusters = vec![];
     let mut lifetime_table: Option<lifetime::LifetimeResult> = None;
     let mut lifetime_factors: Option<lifetime::YieldFactors> = None;
@@ -1090,7 +1100,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             if p.tariff.dynamic.is_some() { tariff.spot = prices.clone(); }
             energy::DispatchPrices::from_tariff(&tariff, &schedule_hour)
         });
-        let ambient_c: Vec<f32> = if p.storage.as_ref().is_some_and(|st| st.strategy.effects.is_some()) { w.hours.iter().map(|h| h.temp_air as f32).collect() } else { vec![] };
+        let ambient_c: Vec<f32> = if p.storage_banks().any(|st| st.strategy.effects.is_some()) { w.hours.iter().map(|h| h.temp_air as f32).collect() } else { vec![] };
         let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref(), ambient_c: &ambient_c, step_h: 0.0 };
         let en = energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, ev, &routed).map_err(SimError)?;
         let years = p.economics.horizon_years.min(60);

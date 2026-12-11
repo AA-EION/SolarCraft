@@ -503,3 +503,32 @@ fn the_adaptive_step_refines_only_variable_hours_and_matches_the_uniform_step() 
     let l = run(&b).sub_hourly.unwrap().ledger.unwrap();
     assert!(l.notes.iter().any(|n| n.contains("uniform step was used")));
 }
+
+#[test]
+fn each_battery_group_carries_its_own_effects() {
+    let two_groups = |first: BatteryEffects| {
+        let mut p = storage_project();
+        let mut second = p.storage.clone().unwrap();
+        second.strategy.effects = None;
+        p.storage.as_mut().unwrap().strategy.effects = Some(first);
+        p.additional_storage.push(second);
+        p
+    };
+    // Cold: the first group's thermal node derates its window to 70 %; the second group has no effects.
+    let p = two_groups(effects(Some(thermal(1.0)), None));
+    let codes: Vec<_> = solarcraft_model::validate::validate(&p).into_iter().map(|i| i.code).collect();
+    assert!(!codes.iter().any(|&c| c == "STORAGE_STRATEGY_BANKS" || c == "BATTERY_EFFECTS"), "{codes:?}");
+    let r = dispatch_with_ambient(&p, &[], &vec![2000.0; 12], &(0..12).collect::<Vec<u32>>(), 1.0, &vec![-5.0; 12]).unwrap();
+    let [cold, plain] = r.flows.battery_banks.as_slice() else { panic!("two battery meters expected") };
+    let delivered = |bank: &solarcraft_engine::energy::BatteryBankFlow| bank.discharge_wh.iter().map(|x| f64::from(*x)).sum::<f64>();
+    assert!((delivered(cold) - 7000.0).abs() < 1e-3 && (delivered(plain) - 10_000.0).abs() < 1e-3, "{} {}", delivered(cold), delivered(plain));
+    assert!((r.balance.import_kwh - 7.0).abs() < 1e-6);
+    assert!(cold.temp_c.len() == 12 && cold.temp_c.iter().all(|t| (f64::from(*t) + 5.0).abs() < 1e-6) && plain.temp_c.is_empty());
+    assert!((r.balance.battery_temp_mean_c.unwrap() + 5.0).abs() < 1e-9 && r.balance.max_abs_residual_wh < 1e-6);
+    // Calendar fade: one idle year at full charge ages only the first group (4 %); the plant reports the capacity-weighted 2 %.
+    let calendar = CalendarAgeing { fade_pct_per_year_ref: 2.0, activation_kj_per_mol: 40.0, reference_c: 25.0, soc_stress_full: 2.0, soc_stress_empty: 0.5 };
+    let p = two_groups(effects(None, Some(calendar)));
+    let r = dispatch_with_ambient(&p, &[], &vec![0.0; 8760], &(0..8760).collect::<Vec<u32>>(), 1.0, &vec![25.0; 8760]).unwrap();
+    assert!((r.balance.battery_calendar_fade_pct - 2.0).abs() < 1e-9, "{}", r.balance.battery_calendar_fade_pct);
+    assert!((r.balance.battery_capacity_after_pct - 98.0).abs() < 1e-9, "{}", r.balance.battery_capacity_after_pct);
+}

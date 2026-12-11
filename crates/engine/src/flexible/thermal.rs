@@ -187,7 +187,7 @@ mod tests {
                 cop_a2: 3.1, cop_a7: 3.98, blocked_seconds: vec![] }, space: None, hot_water: None, sanitation: None,
             insulation_thickness_m: None };
         let tank = HeatStore { capacity_kwh: 10.0, initial_kwh: 8.0, charge_kw: 6.0, discharge_kw: 10.0,
-            standing_loss_pct_per_day: 0.0, daily_hot_water_kwh: 3.0, hot_water_hour: 1, layers: None, controls: None };
+            standing_loss_pct_per_day: 0.0, daily_hot_water_kwh: 3.0, hot_water_hour: 1, layers: None, controls: None, battery_first: false };
         let direct = mixed_tank(&heat, &tank, &controls, &[7.0; 3], &[0, 1, 2], &[0.0; 3], &[0.0; 3], None);
         assert_eq!(direct.electrical, [0.0; 3]);
         assert_eq!(direct.result.boiler_heat_kwh, Some(3.0));

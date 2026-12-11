@@ -479,3 +479,56 @@ fn fault_study_coordinates_a_radial_device_pair_and_checks_the_local_path() {
     assert!(report.contains("Fault duty and device coordination") && report.contains("RETIE 3.17.21(d)"));
     std::fs::remove_file(file).ok();
 }
+
+#[test]
+fn battery_first_priority_gives_the_battery_the_surplus_before_the_heat_store() {
+    let file = fixture("battery-first");
+    call("use_demo_weather", json!({"file":file}));
+    let ids = call("add_generic_storage_equipment", json!({"file":file}))["ids"].clone();
+    call("set_section", json!({"file":file,"section":"loads","value":{
+        "profile":{"kind":"synthetic","profile":"flat"}, "annual_kwh":9000, "critical_fraction":0.0
+    }}));
+    call("set_section", json!({"file":file,"section":"storage","value":{
+        "battery_id":ids[1], "units":1, "coupling":{"kind":"ac_coupled", "battery_inverter_id":ids[2]},
+        "model":"simple", "soc_min_pct":10, "soc_max_pct":95, "initial_soc_pct":50,
+        "backup_reserve_pct":0, "grid_services_pct":0, "charge_priority":["backup","self_consumption","grid_services"],
+        "grid_charge_backup":false, "grid_service":{"kind":"none"}, "outages":[]
+    }}));
+    call("set_section", json!({"file":file,"section":"heating","value":{
+        "setpoint_c":21,"heat_loss_kw_per_k":0.40,"thermal_kw":3,"cutoff_c":-15,"cop_at_0c":2.5,
+        "cop_at_10c":3.8,"resistance_backup_kw":1
+    }}));
+    let store = |battery_first: bool| json!({
+        "capacity_kwh":8,"initial_kwh":2,"charge_kw":2,"discharge_kw":2,"standing_loss_pct_per_day":2,
+        "daily_hot_water_kwh":2,"hot_water_hour":20,"battery_first":battery_first
+    });
+    let run = |battery_first: bool| {
+        call("set_section", json!({"file":file,"section":"heat_store","value":store(battery_first)}));
+        app::simulate(&file, |_| true).unwrap()
+    };
+    let thermal_first = run(false);
+    let battery_first = run(true);
+    for r in [&thermal_first, &battery_first] {
+        let tank = r.heat_store.as_ref().unwrap();
+        assert!((tank.charge_heat_kwh + 2.0 - tank.discharge_heat_kwh - tank.standing_loss_kwh - tank.end_kwh).abs() < 1e-7);
+        assert!(r.balance.max_abs_residual_wh < 1e-5);
+        assert!((r.balance.load_kwh - (9000.0 + r.heating.as_ref().unwrap().pump_electric_kwh
+            + r.heating.as_ref().unwrap().backup_kwh)).abs() < 0.01);
+    }
+    let pv_charge = |r: &solarcraft_engine::SimResult| r.balance.batt_charge_kwh - r.balance.batt_charge_grid_kwh;
+    let tank_charge = |r: &solarcraft_engine::SimResult| r.heat_store.as_ref().unwrap().charge_electric_kwh;
+    // Priority rule: hours in which the tank charges while the battery is still charging below its upper SOC.
+    let overlap = |r: &solarcraft_engine::SimResult| {
+        let stored = &r.hourly.heat_store_kwh;
+        let charging: Vec<_> = (1..stored.len()).filter(|&k| stored[k] > stored[k - 1] + 1e-4).collect();
+        let shared = charging.iter().filter(|&&k| r.flows.batt_charge[k] > 1.0 && r.flows.soc_pct[k] < 94.0).count();
+        (charging.len(), shared)
+    };
+    let (tank_hours, shared) = overlap(&thermal_first);
+    assert!(shared * 10 > tank_hours * 8, "thermal-first shares {shared} of {tank_hours} tank hours with battery charging");
+    let (tank_hours, shared) = overlap(&battery_first);
+    assert!(shared * 5 < tank_hours, "battery-first still shares {shared} of {tank_hours} tank hours");
+    assert!(pv_charge(&battery_first) >= pv_charge(&thermal_first) - 0.01);
+    assert!(tank_charge(&battery_first) < tank_charge(&thermal_first));
+    std::fs::remove_file(file).ok();
+}

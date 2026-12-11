@@ -81,7 +81,7 @@ impl<'a> Bank<'a> {
         let bt = &self.state;
         let (timed_charge, timed_discharge) = bt.timed(lh, outage);
         let mut charge = TransferBudget { terminal: self.port.p_charge_max_w, cells: bt.ch_limit() * bt.eta_cell };
-        let mut discharge = TransferBudget { terminal: self.port.p_discharge_max_w, cells: bt.dis_limit() / bt.eta_cell };
+        let mut discharge = TransferBudget { terminal: self.port.p_discharge_max_w, cells: (bt.dis_limit() / bt.eta_cell).min(bt.discharge_headroom()) };
         if let Some(t) = timed_charge {
             charge.terminal = charge.terminal.min(t.power_kw * 1000.0);
             charge.cells = charge.cells.min(((t.target_soc_pct / 100.0 - bt.soc()) * bt.e_cap).max(0.0));
@@ -184,6 +184,10 @@ impl<'a> DcFleet<'a> {
     }
 
     pub(super) fn binds(&self, unit: usize) -> bool { self.bound_units.contains(&unit) }
+    /// Start every bank's thermal node at the first ambient temperature.
+    pub(super) fn fx_init(&mut self, ambient_c: f64) {
+        for bank in &mut self.banks { bank.state.fx_init(ambient_c); }
+    }
     pub(super) fn states(&self) -> impl Iterator<Item = &Batt<'a>> { self.banks.iter().map(|bank| &bank.state) }
     pub(super) fn stored(&self) -> f64 { self.states().map(|state| state.acc.total()).sum() }
     pub(super) fn insert_meters(self, flows: &mut Vec<BatteryBankFlow>) {
@@ -194,6 +198,7 @@ impl<'a> DcFleet<'a> {
     pub(super) fn step(
         &mut self, units: &[UnitInput<'_>], delivery: &[Delivery], links: &[Option<&Vec<Link>>], flows: &mut Flows,
         k: usize, lh: u32, net: f64, outage: bool, full_feed_in: bool, export_limit: Option<f64>,
+        ambient_c: Option<f64>, step_h: f64,
     ) -> DcHour {
         let mut hours: Vec<_> = self.banks.iter().map(|bank| bank.hour(units[bank.unit].dc_w[k].max(0.0), lh, outage)).collect();
         let mut result = DcHour { balance: net, ..Default::default() };
@@ -283,11 +288,9 @@ impl<'a> DcFleet<'a> {
             result.grid_charge += hour.grid_charge;
             result.discharge += hour.dc_discharge;
             result.conversion_loss += hour.conversion_loss;
-            bank.state.throughput += hour.dc_discharge;
-            bank.state.aged_throughput += hour.dc_discharge;
-            result.self_discharge += bank.state.dissipate(bank.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
-            bank.state.cell_step();
-            bank.meter.record(hour.dc_charge + hour.reverse, hour.grid_charge, hour.dc_discharge, 100.0 * bank.state.soc());
+            result.self_discharge += bank.state.finish_group_step(hour.dc_charge + hour.reverse, hour.dc_discharge,
+                hour.conversion_loss, ambient_c, step_h);
+            bank.meter.record_state(hour.dc_charge + hour.reverse, hour.grid_charge, hour.dc_discharge, &bank.state);
         }
         result
     }

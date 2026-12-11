@@ -127,3 +127,16 @@ Importing a PVsyst `.OND` file fills the curve from `TPMax`/`PMaxOUT`, `TPNom`/`
 ```json
 "temperature_derating": [[25, 5500], [40, 5000], [50, 4000], [60, 2000]]
 ```
+
+## Thermal store and battery priority (STO-011)
+
+With a heat pump, a heat store and an electrical battery in the same grid-connected plant, `heat_store.battery_first`
+chooses who gets the PV surplus first.
+
+- `false` (default): the heat store takes surplus after the base load, before the battery.
+- `true`: the hourly ledger first runs without the heat store to find the battery's PV charge in each hour. The heat
+  store then sees only the surplus left after the base load and that charge, and the final ledger runs with the
+  resulting heat pump load. Because the battery's state of charge in the final run can differ slightly from the
+  first pass, a few hours can still have both charging at once.
+
+Islanded systems and plants without a battery ignore the setting.

@@ -173,6 +173,9 @@ pub struct BatteryBankFlow {
     /// Energy leaving the bank before site wiring, measured at its AC bus or hybrid DC port.
     pub discharge_wh: Vec<f32>,
     pub soc_pct: Vec<f32>,
+    /// Cell temperature of the bank's thermal node (battery effects), °C; empty without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temp_c: Vec<f32>,
 }
 
 impl BatteryBankFlow {
@@ -184,7 +187,7 @@ impl BatteryBankFlow {
                 _ => None,
             },
             charge_wh: Vec::with_capacity(hours), charge_grid_wh: Vec::with_capacity(hours),
-            discharge_wh: Vec::with_capacity(hours), soc_pct: Vec::with_capacity(hours),
+            discharge_wh: Vec::with_capacity(hours), soc_pct: Vec::with_capacity(hours), temp_c: vec![],
         }
     }
 
@@ -193,6 +196,12 @@ impl BatteryBankFlow {
         self.charge_grid_wh.push(grid_charge as f32);
         self.discharge_wh.push(discharge as f32);
         self.soc_pct.push(soc as f32);
+    }
+
+    /// Record the bank's state at the end of a step (energy meter plus thermal node).
+    fn record_state(&mut self, charge: f64, grid_charge: f64, discharge: f64, state: &Batt<'_>) {
+        self.record(charge, grid_charge, discharge, 100.0 * state.soc());
+        if let Some((_, t)) = state.thermal() { self.temp_c.push(t as f32); }
     }
 }
 
@@ -485,6 +494,19 @@ impl<'a> Batt<'a> {
         if let Some(calendar) = &fx.cfg.calendar { fx.calendar_fade_pct += calendar.fade_pct_per_hour(fx.t_c, soc) * step_h; }
         if let Some(cell) = self.cell.as_mut() { cell.step_rc(net_discharge_w, soc, step_h); }
     }
+    /// End of a step for one battery group of a fleet: self-discharge, throughput and cycle ageing,
+    /// cell model and the optional effects (thermal node, calendar fade, RC). Returns the self-discharge, Wh.
+    fn finish_group_step(&mut self, charge_wh: f64, discharge_wh: f64, loss_wh: f64, ambient_c: Option<f64>, step_h: f64) -> f64 {
+        let sd = self.dissipate(self.spec.self_discharge_pct_per_month / 100.0 / 730.0);
+        self.throughput += discharge_wh;
+        let ageing = self.thermal().map_or(1.0, |(node, t)| node.cycle_ageing_factor(t));
+        self.aged_throughput += discharge_wh * ageing;
+        if let Some(cell) = self.cell.as_mut() { cell.set_ageing_scale(ageing); }
+        self.cell_step();
+        if self.fx.is_some() { self.fx_step(ambient_c, loss_wh + sd, discharge_wh - charge_wh, step_h); }
+        sd
+    }
+
     fn eta_at(&self, p_w: f64) -> f64 {
         if self.st.model == BatteryModel::Detailed && self.r_pack > 0.0 { (self.eta_cell * (1.0 - p_w.abs() * self.r_pack * self.r_scale / (self.v_pack * self.v_pack))).max(0.5) } else { self.eta_cell }
     }
@@ -630,7 +652,11 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             Some(Batt::new(st, spec))
         }
     };
-    if let (Some(bt), Some(first)) = (batt.as_mut(), ev_ambient.first()) { bt.fx_init(f64::from(*first)); }
+    if let Some(first) = ev_ambient.first().map(|t| f64::from(*t)) {
+        if let Some(bt) = batt.as_mut() { bt.fx_init(first); }
+        if let Some(fleet) = ac_fleet.as_mut() { fleet.fx_init(first); }
+        if let Some(fleet) = dc_fleet.as_mut() { fleet.fx_init(first); }
+    }
     let outage_set: std::collections::HashSet<u32> = p.storage_banks().flat_map(|s| &s.outages)
         .flat_map(|outage| (0..outage.hours.min(8760)).map(|h| (outage.start_hour % 8760 + h) % 8760)).collect();
     // DC/DC stage of a hybrid inverter's battery port: part-load curve in the detailed model.
@@ -922,7 +948,8 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         }
         let mut balance = supply - demand;
         let multi_dc = if let Some(fleet) = &mut dc_fleet {
-            let step = fleet.step(units, &ac_modes, &ac_links, &mut f, k, lh, balance, outage, full_feed_in, export_limit);
+            let step = fleet.step(units, &ac_modes, &ac_links, &mut f, k, lh, balance, outage, full_feed_in, export_limit,
+                ev_ambient.get(k).map(|t| f64::from(*t)), step_h);
             balance = step.balance;
             supply += step.ac - step.ac_charge;
             pv_ac_h += step.pv_ac;
@@ -1044,7 +1071,8 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
         let mut sd = multi_dc.self_discharge;
         if let Some(fleet) = &mut ac_fleet {
             let step = fleet.step(balance, lh, outage, full_feed_in, export_limit,
-                HybridTransfers { charged_wh: single_charge, discharged_wh: single_discharge });
+                HybridTransfers { charged_wh: single_charge, discharged_wh: single_discharge },
+                ev_ambient.get(k).map(|t| f64::from(*t)), step_h);
             supply += step.pv_charge_wh.mul_add(-1.0, step.discharge_wh);
             balance = step.balance_wh;
             ch_in += step.pv_charge_wh;
@@ -1217,6 +1245,24 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             if fx.steps > 0 {
                 b.battery_temp_mean_c = Some(fx.t_sum / f64::from(fx.steps));
                 (b.battery_temp_min_c, b.battery_temp_max_c) = (Some(fx.t_min), Some(fx.t_max));
+            }
+        }
+    }
+    if ac_fleet.is_some() || dc_fleet.is_some() {
+        // Several groups: capacity-weighted calendar fade, and temperature statistics over every thermal node.
+        let hybrid = batt.as_ref().filter(|_| dc_fleet.is_none());
+        let states: Vec<&Batt<'_>> = dc_fleet.iter().flat_map(DcFleet::states)
+            .chain(ac_fleet.iter().flat_map(AcFleet::states)).chain(hybrid).collect();
+        let capacity: f64 = states.iter().map(|bank| bank.e_cap).sum();
+        let fx: Vec<_> = states.iter().filter_map(|bank| bank.fx.as_ref().map(|fx| (bank.e_cap, fx))).collect();
+        if !fx.is_empty() && capacity > 0.0 {
+            b.battery_calendar_fade_pct = fx.iter().map(|(cap, fx)| cap * fx.calendar_fade_pct).sum::<f64>() / capacity;
+            let measured: Vec<_> = fx.iter().filter(|(_, fx)| fx.steps > 0).collect();
+            let steps: u32 = measured.iter().map(|(_, fx)| fx.steps).sum();
+            if steps > 0 {
+                b.battery_temp_mean_c = Some(measured.iter().map(|(_, fx)| fx.t_sum).sum::<f64>() / f64::from(steps));
+                b.battery_temp_min_c = measured.iter().map(|(_, fx)| fx.t_min).reduce(f64::min);
+                b.battery_temp_max_c = measured.iter().map(|(_, fx)| fx.t_max).reduce(f64::max);
             }
         }
     }

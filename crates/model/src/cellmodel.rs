@@ -136,7 +136,7 @@ impl Ecm {
 /// Temperature, calendar-ageing and dynamic-voltage options of a battery (STO-003), set on the
 /// storage strategy. All off by default. Coefficients are inputs; the ranges stated on each field
 /// are typical published ones for Li-ion cells, not hidden defaults of a particular product.
-/// The effects act on the single battery group (several groups keep the plain model).
+/// Each battery group carries its own effects (`storage.strategy.effects`, `additional_storage[i].strategy.effects`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct BatteryEffects {
     #[serde(default, skip_serializing_if = "Option::is_none")]

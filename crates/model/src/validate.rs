@@ -513,6 +513,12 @@ fn plant_issues(p: &Project, push: &mut Push) {
             }
         }
         validate_strategy(st, &base, !p.additional_storage.is_empty(), system.islanded(), push);
+        if st.strategy.effects.as_ref().is_some_and(|e| !e.valid()) {
+            push("BATTERY_EFFECTS", Severity::Error, format!("{base}/strategy/effects"), "Check the battery temperature, calendar-ageing and RC parameters against their documented ranges.".into());
+        }
+        if st.strategy.effects.as_ref().is_some_and(|e| e.rc.is_some()) && !matches!(b.cell_model, Some(crate::cellmodel::CellModel::Ecm(_))) {
+            push("BATTERY_EFFECTS_RC", Severity::Warning, format!("{base}/strategy/effects/rc"), "The RC element only acts together with the equivalent-circuit (ecm) cell model.".into());
+        }
         if st.units == 0 { push("BATTERY_UNITS", Severity::Error, format!("{base}/units"), "At least one battery unit is required.".into()); }
         if st.soc_min_pct < b.soc_min_pct - 1e-9 || st.soc_max_pct > b.soc_max_pct + 1e-9 || st.soc_min_pct >= st.soc_max_pct {
             push("STORAGE_SOC_WINDOW", Severity::Error, format!("{base}/soc_min_pct"), format!("Operating SOC window {:.0}–{:.0} % must lie inside the battery's {:.0}–{:.0} % and be non-empty.", st.soc_min_pct, st.soc_max_pct, b.soc_min_pct, b.soc_max_pct));
@@ -633,7 +639,9 @@ fn validate_strategy(st: &crate::plant::Storage, base: &str, banks: bool, island
     use crate::plant::GridService;
     let sg = &st.strategy;
     if sg.is_default() { return; }
-    if banks {
+    // Battery effects (temperature, calendar ageing, RC) are per group and allowed with several groups.
+    let group_only = crate::plant::StorageStrategy { effects: None, ..sg.clone() };
+    if banks && !group_only.is_default() {
         push("STORAGE_STRATEGY_BANKS", Severity::Error, format!("{base}/strategy"), "Delayed, maintenance and optimised charging apply to a single battery group; remove the additional battery groups.".into());
     }
     if let Some(d) = &sg.delayed_charge {
@@ -717,12 +725,6 @@ fn extras_issues(p: &Project, push: &mut Push) {
         push("TRANSFORMER_NETWORK", Severity::Error, "/plant_extras/network".into(), "Check the transformer network data: impedance voltage 1-25 %, X/R 0.5-50, voltages, short-circuit power, inverter fault current 1-2.5 pu and c_max 1.0-1.2.".into());
     }
     if let Some(st) = &p.storage {
-        if st.strategy.effects.as_ref().is_some_and(|e| !e.valid()) {
-            push("BATTERY_EFFECTS", Severity::Error, "/storage/strategy/effects".into(), "Check the battery temperature, calendar-ageing and RC parameters against their documented ranges.".into());
-        }
-        if st.strategy.effects.as_ref().is_some_and(|e| e.rc.is_some()) && !p.library.battery(&st.battery_id).is_some_and(|b| matches!(b.cell_model, Some(crate::cellmodel::CellModel::Ecm(_)))) {
-            push("BATTERY_EFFECTS_RC", Severity::Warning, "/storage/strategy/effects/rc".into(), "The RC element only acts together with the equivalent-circuit (ecm) cell model.".into());
-        }
         if st.strategy.dc_bus.as_ref().is_some_and(|b| !b.valid()) || (st.strategy.dc_bus.is_some() && st.strategy.charge_controller.is_none()) {
             push("DC_BUS_CONVERTER", Severity::Error, "/storage/strategy/dc_bus".into(), "A DC bus converter needs a valid efficiency and power limit and at least one charge controller.".into());
         }

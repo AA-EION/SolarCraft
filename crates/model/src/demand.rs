@@ -289,6 +289,10 @@ pub struct HeatStore {
     pub layers: Option<TankLayers>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controls: Option<ThermalControls>,
+    /// Surplus priority between this store and an electrical battery. `false` (default): the store takes
+    /// PV surplus before the battery. `true`: the battery charges first and the store gets only what is left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub battery_first: bool,
 }
 
 /// Mixed tank with a separate combustion boiler and a solar electric heater.

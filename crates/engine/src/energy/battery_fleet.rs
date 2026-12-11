@@ -84,7 +84,8 @@ impl<'a> Bank<'a> {
         let current_limit = self.converter.battery_i_max.map_or(f64::INFINITY, |amps| amps * bt.v_pack);
         let (timed_charge, timed_discharge) = bt.timed(lh, outage);
         let mut charge = TransferBudget { terminal: self.charge_w, cells: (bt.ch_limit() * bt.eta_cell).min(current_limit) };
-        let mut discharge = TransferBudget { terminal: self.discharge_w, cells: (bt.dis_limit() / bt.eta_cell).min(current_limit) };
+        let mut discharge = TransferBudget { terminal: self.discharge_w,
+            cells: (bt.dis_limit() / bt.eta_cell).min(current_limit).min(bt.discharge_headroom()) };
         if let Some(t) = timed_charge {
             charge.terminal = charge.terminal.min(t.power_kw * 1000.0);
             charge.cells = charge.cells.min(((t.target_soc_pct / 100.0 - bt.soc()) * bt.e_cap).max(0.0));
@@ -136,12 +137,9 @@ impl<'a> Bank<'a> {
         supplied
     }
 
-    fn finish(&mut self, hour: BankHour<'_>) -> f64 {
-        self.state.throughput += hour.discharge_wh;
-        self.state.aged_throughput += hour.discharge_wh;
-        let loss = self.state.dissipate(self.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
-        self.state.cell_step();
-        self.meter.record(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, 100.0 * self.state.soc());
+    fn finish(&mut self, hour: BankHour<'_>, ambient_c: Option<f64>, step_h: f64) -> f64 {
+        let loss = self.state.finish_group_step(hour.charge_wh, hour.discharge_wh, hour.loss_wh, ambient_c, step_h);
+        self.meter.record_state(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, &self.state);
         loss
     }
 }
@@ -168,6 +166,11 @@ impl<'a> AcFleet<'a> {
     }
 
     pub(super) fn states(&self) -> impl Iterator<Item = &Batt<'a>> { self.banks.iter().map(|bank| &bank.state) }
+
+    /// Start every group's thermal node at the first ambient temperature.
+    pub(super) fn fx_init(&mut self, ambient_c: f64) {
+        for bank in &mut self.banks { bank.state.fx_init(ambient_c); }
+    }
 
     pub(super) fn stored(&self) -> f64 {
         self.banks.iter().map(|bank| bank.state.acc.total()).sum()
@@ -196,8 +199,9 @@ impl<'a> AcFleet<'a> {
         self.banks.into_iter().map(|bank| bank.meter).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn step(&mut self, net: f64, local_hour: u32, outage: bool, full_feed_in: bool, export_limit: Option<f64>,
-        hybrid: HybridTransfers,
+        hybrid: HybridTransfers, ambient_c: Option<f64>, step_h: f64,
     ) -> FleetHour {
         let mut result = FleetHour { balance_wh: net, ..Default::default() };
         let mut hours: Vec<_> = self.banks.iter().map(|bank| bank.limits(local_hour, outage)).collect();
@@ -261,7 +265,7 @@ impl<'a> AcFleet<'a> {
         }
         for (bank, hour) in self.banks.iter_mut().zip(hours) {
             result.loss_wh += hour.loss_wh;
-            result.self_discharge_wh += bank.finish(hour);
+            result.self_discharge_wh += bank.finish(hour, ambient_c, step_h);
         }
         result
     }

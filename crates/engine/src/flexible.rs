@@ -446,6 +446,7 @@ mod tests {
                 top_fraction: 0.4, ambient_c: 20.0, target_c: 65.0, space_supply_c: 32.0, hot_water_supply_c: 50.0,
                 conductance_w_per_k: 20.0,
             }),
+            battery_first: false,
         };
         let mut state = StoreState::new(&tank);
         let initial = state.temperatures().unwrap();

@@ -327,6 +327,7 @@ pub(super) fn apply(project: &mut Project, root: Node<'_, '_>, weather: &Weather
         daily_hot_water_kwh, hot_water_hour: 19, layers: None,
         controls: Some(ThermalControls { ambient_c, solar_target_c, boiler_target_c, boiler_limit_kw,
             emitter, space: schedule, hot_water, sanitation, insulation_thickness_m: Some(insulation) }),
+        battery_first: false,
     };
     if !heating.valid() || !heat_store.valid() {
         return Err(e("PVSOL_IMPORT", "The archived heating or thermal tank settings are outside supported limits."));
@@ -406,6 +407,7 @@ mod tests {
                     cop_a7: 3.5, blocked_seconds: vec![] },
                 space: None, hot_water: None, sanitation: None, insulation_thickness_m: None,
             }),
+            battery_first: false,
         });
         let active = project.design_snapshot();
         let mut warnings = Vec::new();
