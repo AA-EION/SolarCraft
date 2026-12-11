@@ -427,8 +427,13 @@ pub fn plant_sections(inp: &ReportInput) -> Vec<Section> {
         let rows = fleet.groups.iter().map(|g| vec![g.name.clone(), g.vehicles.to_string(),
             format!("{}–{}", n(g.min_soc_pct, 1), n(g.max_soc_pct, 1)), n(g.charged_kwh, 1),
             n(g.discharged_kwh, 1), g.departures_below_target.to_string(), n(g.unmet_travel_kwh, 1)]).collect();
+        let intro = if fleet.charge_kwh > 0.0 {
+            format!("{} {} kWh · {} {} kWh ({} %)",
+                tr(l, "Charging", "Carga", "Ladung", "Carregamento"), n(fleet.charge_kwh, 1),
+                tr(l, "from PV directly", "directa desde FV", "direkt aus PV", "diretamente da FV"), n(fleet.pv_kwh, 1), n(fleet.pv_share_pct, 1))
+        } else { String::new() };
         out.push(Section { id: "ev_fleet", title: tr(l, "EV fleet and bidirectional charging", "Flota eléctrica y carga bidireccional", "Elektroflotte und bidirektionales Laden", "Frota elétrica e carregamento bidirecional"),
-            intro: String::new(), header: vec![
+            intro, header: vec![
                 tr(l,"Group","Grupo","Gruppe","Grupo"), tr(l,"Vehicles","Vehículos","Fahrzeuge","Veículos"), "SOC %".into(),
                 tr(l,"Charge (kWh)","Carga (kWh)","Ladung (kWh)","Carga (kWh)"),
                 tr(l,"Discharge (kWh)","Descarga (kWh)","Entladung (kWh)","Descarga (kWh)"),

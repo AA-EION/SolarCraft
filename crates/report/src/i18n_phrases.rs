@@ -172,6 +172,8 @@ pub(crate) static PHRASES: &[(&str, [&str; 5])] = &[
     ("Charge (kWh)", ["Charge (kWh)", "Carica (kWh)", "Ładowanie (kWh)", "Nabíjení (kWh)", "Şarj (kWh)"]),
     ("Discharge (kWh)", ["Décharge (kWh)", "Scarica (kWh)", "Rozładowanie (kWh)", "Vybíjení (kWh)", "Deşarj (kWh)"]),
     ("Below departure SOC", ["Sous le SOC de départ", "Sotto il SOC di partenza", "Poniżej SOC przy odjeździe", "Pod SOC při odjezdu", "Kalkış SOC'sinin altında"]),
+    ("Charging", ["Recharge", "Ricarica", "Ładowanie", "Nabíjení", "Şarj"]),
+    ("from PV directly", ["directement du PV", "direttamente dal FV", "bezpośrednio z PV", "přímo z FV", "doğrudan FV'den"]),
     ("Unmet travel (kWh)", ["Trajets non couverts (kWh)", "Viaggi non coperti (kWh)", "Niezaspokojona energia jazdy (kWh)", "Nepokryté jízdy (kWh)", "Karşılanamayan seyahat (kWh)"]),
     ("Vehicle-to-grid export", ["Injection des véhicules vers le réseau (V2G)", "Immissione in rete dai veicoli (V2G)", "Oddawanie z pojazdów do sieci (V2G)", "Dodávka z vozidel do sítě (V2G)", "Araçtan şebekeye verme (V2G)"]),
     ("Export to the grid", ["Injection sur le réseau", "Immissione in rete", "Oddawanie do sieci", "Dodávka do sítě", "Şebekeye verme"]),

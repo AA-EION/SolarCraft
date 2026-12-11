@@ -276,7 +276,7 @@ impl IvCurve {
     fn series_knots(knees: &[f64], retain_bypass: bool, at_current: impl Fn(f64) -> f64) -> Option<Self> {
         let largest = knees.iter().copied().fold(0.0, f64::max);
         if largest <= 1e-9 { return None; }
-        let mut currents: Vec<_> = (0..=40).map(|k| largest * f64::from(k) / 40.0).collect();
+        let mut currents: Vec<_> = (0..=80).map(|k| largest * f64::from(k) / 80.0).collect();
         for knee in knees {
             currents.extend([0.995 * knee, *knee, 1.005 * knee]);
         }
@@ -486,6 +486,39 @@ mod tests {
         assert!(unrestricted.p_operating < average.p_operating * 0.96);
         let limited = operate_curves(&curves, 0.0, 800.0, 5.0, f64::INFINITY);
         assert!(limited.p_operating < unrestricted.p_operating && limited.window_limited);
+    }
+
+    #[test]
+    fn composed_curves_match_a_pvlib_oracle() {
+        // ELEC-003: bypassed substrings in series, half-cell pairs and parallel strings against pvlib
+        // `bishop88` module curves composed independently (tests/fixtures/iv_composition_pvlib.txt).
+        let module = |g: f64| DiodeParams { i_l: 10.6 * g / 1000.0, i_0: 1e-10, i_02: 0.0, r_s: 0.3, r_sh: 500.0 * 1000.0 / g, n_ns_vth: 1.1 * 72.0 * 0.025693 };
+        let (b, s200, s300, d100) = (module(1000.0), module(200.0), module(300.0), module(100.0));
+        let cases: [(&str, Vec<(IvCurve, f64)>); 3] = [
+            ("shaded_string", vec![(IvCurve::substrings(&[(b, 24), (s200, 6)], 3, 0.5).unwrap(), 1.0)]),
+            ("parallel_strings", vec![(IvCurve::substrings(&[(b, 30)], 3, 0.5).unwrap(), 1.0),
+                (IvCurve::substrings(&[(b, 21), (s300, 9)], 3, 0.5).unwrap(), 1.0)]),
+            ("half_cell", vec![(IvCurve::parallel_substrings(&[(b, None, 20), (b, Some(d100), 10)], 3, 0.5).unwrap(), 1.0)]),
+        ];
+        let fixture = include_str!("../tests/fixtures/iv_composition_pvlib.txt");
+        for (name, curves) in &cases {
+            let rows: Vec<Vec<&str>> = fixture.lines().filter(|l| l.split(' ').next() == Some(*name)).map(|l| l.split(' ').collect()).collect();
+            let head = &rows[0];
+            let value = |key: &str| head.iter().position(|w| *w == key).map(|k| head[k + 1].parse::<f64>().unwrap()).unwrap();
+            let voc = curves.iter().map(|(c, _)| c.voc()).fold(0.0, f64::max);
+            assert!((voc / value("voc") - 1.0).abs() < 1e-3, "{name} voc {voc} vs {}", value("voc"));
+            let free = operate_curves(curves, 0.0, 1000.0, f64::INFINITY, f64::INFINITY);
+            let window = operate_curves(curves, 300.0, 1000.0, 12.0, f64::INFINITY);
+            for (got, key) in [(free.p_independent, "independent"), (free.p_combined, "combined"), (window.p_operating, "window")] {
+                assert!((got / value(key) - 1.0).abs() < 2e-3, "{name} {key}: {got} vs {}", value(key));
+            }
+            let isc: f64 = curves.iter().map(|(c, n)| n * c.current(0.0)).sum();
+            for row in rows.iter().filter(|r| r[1] == "iv") {
+                let (v, want): (f64, f64) = (row[2].parse().unwrap(), row[3].parse().unwrap());
+                let got: f64 = curves.iter().map(|(c, n)| n * c.current(v)).sum();
+                assert!((got - want).abs() < 0.01 * isc, "{name} I({v}) = {got} vs {want}");
+            }
+        }
     }
 
     #[test]
