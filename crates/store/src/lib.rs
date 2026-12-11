@@ -29,6 +29,88 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 pub struct Store { conn: Connection }
 
+/// One step of a JSON path recorded for an unknown field.
+#[derive(Debug, Clone)]
+enum Step {
+    Key(String),
+    /// An array element matched by its string `id`.
+    Id(String),
+    /// An array element without an `id`, matched by position only while the array keeps its length.
+    Index { at: usize, len: usize },
+}
+
+/// Copy object fields that the current schema does not know from the stored body into the body about
+/// to be written. Unknown top-level fields travel in `Project::extra`; this keeps the nested ones
+/// (written by a newer patch release or another tool). A field is unknown when decoding and
+/// re-encoding the stored body drops it. It is written back only where its parent object still
+/// exists and the new body has no value for that key, so edits, removals and replaced variants win.
+/// Returns the body to write and whether it is free of unknown nested fields.
+fn keep_nested_unknown_fields(before: &str, project: &Project) -> Result<(String, bool)> {
+    let plain = || serde_json::to_string(project).map(|body| (body, true)).map_err(StoreError::from);
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(before) else { return plain() };
+    let Ok(known) = serde_json::from_value::<Project>(raw.clone()).and_then(serde_json::to_value) else { return plain() };
+    let mut found = Vec::new();
+    if let (Some(raw), Some(known)) = (raw.as_object(), known.as_object()) {
+        // Top-level unknown fields are already carried by `Project::extra`.
+        for (key, value) in raw {
+            if let Some(decoded) = known.get(key) { collect_unknown(value, decoded, &mut vec![Step::Key(key.clone())], &mut found); }
+        }
+    }
+    if found.is_empty() { return plain(); }
+    let mut after = serde_json::to_value(project)?;
+    for (path, key, value) in found { insert_at(&mut after, &path, key, value); }
+    Ok((after.to_string(), false))
+}
+
+/// Marks a body as written by this version with no unknown nested fields (schema, version and body hash).
+fn clean_marker(body: &str) -> String {
+    format!("{}:{}:{}", solarcraft_model::SCHEMA_VERSION, env!("CARGO_PKG_VERSION"), sha256_hex(body.as_bytes()))
+}
+
+fn collect_unknown(raw: &serde_json::Value, known: &serde_json::Value, path: &mut Vec<Step>,
+    found: &mut Vec<(Vec<Step>, String, serde_json::Value)>)
+{
+    use serde_json::Value;
+    match (raw, known) {
+        (Value::Object(raw), Value::Object(known)) => for (key, value) in raw {
+            match known.get(key) {
+                None => found.push((path.clone(), key.clone(), value.clone())),
+                Some(decoded) => {
+                    path.push(Step::Key(key.clone()));
+                    collect_unknown(value, decoded, path, found);
+                    path.pop();
+                }
+            }
+        },
+        (Value::Array(raw), Value::Array(known)) if raw.len() == known.len() => for (at, (value, decoded)) in raw.iter().zip(known).enumerate() {
+            let step = match value.get("id").and_then(Value::as_str) {
+                Some(id) => Step::Id(id.to_owned()),
+                None => Step::Index { at, len: raw.len() },
+            };
+            path.push(step);
+            collect_unknown(value, decoded, path, found);
+            path.pop();
+        },
+        _ => {}
+    }
+}
+
+fn insert_at(target: &mut serde_json::Value, path: &[Step], key: String, value: serde_json::Value) {
+    use serde_json::Value;
+    let mut node = target;
+    for step in path {
+        let next = match (step, node) {
+            (Step::Key(k), Value::Object(map)) => map.get_mut(k),
+            (Step::Id(id), Value::Array(items)) => items.iter_mut().find(|item| item.get("id").and_then(Value::as_str) == Some(id)),
+            (Step::Index { at, len }, Value::Array(items)) if items.len() == *len => items.get_mut(*at),
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        node = next;
+    }
+    if let Value::Object(map) = node { map.entry(key).or_insert(value); }
+}
+
 #[derive(Debug, Clone)]
 pub struct Change { pub seq: i64, pub op: String, pub at_unix: i64 }
 
@@ -78,7 +160,10 @@ impl Store {
         )?;
         tx.execute("INSERT INTO meta VALUES('schema', ?1)", [STORE_SCHEMA])?;
         tx.execute("INSERT INTO meta VALUES('application', 'SolarCraft')", [])?;
-        tx.execute("INSERT INTO project(id, body, rev) VALUES(1, ?1, 1)", [serde_json::to_string(project)?])?;
+        let body = serde_json::to_string(project)?;
+        tx.execute("INSERT INTO project(id, body, rev) VALUES(1, ?1, 1)", [&body])?;
+        // A new project carries no unknown nested fields.
+        tx.execute("INSERT INTO meta VALUES('nested_clean', ?1)", [clean_marker(&body)])?;
         tx.execute("INSERT INTO changes(at_unix, op, before) VALUES(?1, ?2, NULL)", params![now(), op])?;
         for blob in blobs { Self::insert_blob(&tx, blob.kind, blob.media_type, blob.data)?; }
         tx.commit()?;
@@ -136,7 +221,18 @@ impl Store {
     }
 
     fn save_change(tx: &Transaction<'_>, project: &Project, op: &str, before: String) -> Result<()> {
-        let after = serde_json::to_string(project)?;
+        // Skip the unknown-field scan when this version wrote `before` and found nothing to keep.
+        let marker: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='nested_clean'", [], |r| r.get(0)).optional()?;
+        let (after, clean) = if marker.as_deref() == Some(clean_marker(&before).as_str()) {
+            (serde_json::to_string(project)?, true)
+        } else {
+            keep_nested_unknown_fields(&before, project)?
+        };
+        if clean {
+            tx.execute("INSERT INTO meta(key, value) VALUES('nested_clean', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [clean_marker(&after)])?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key='nested_clean'", [])?;
+        }
         if before != after {
             tx.execute("UPDATE project SET body=?1, rev=rev+1 WHERE id=1", [&after])?;
             tx.execute("INSERT INTO changes(at_unix, op, before) VALUES(?1, ?2, ?3)", params![now(), op, before])?;
@@ -410,6 +506,50 @@ mod tests {
         // Without unknown fields nothing extra is written.
         let plain = serde_json::to_value(Project::new("y", "Y", 1.0, 2.0)).unwrap();
         assert!(plain.get("extra").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_fields_inside_nested_objects_survive_saves_until_their_parent_goes() {
+        let dir = std::env::temp_dir().join(format!("sc-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.solarcraft");
+        let mut start = Project::new("x", "X", 47.0, 8.0);
+        let mut battery = solarcraft_model::equipment::BatterySpec::generic_lfp(10.0);
+        battery.id = "bank-a".into();
+        start.library.batteries.push(battery);
+        let mut store = Store::create(&path, &start).unwrap();
+        let mut raw = serde_json::to_value(store.load().unwrap()).unwrap();
+        raw["site"]["future_site_flag"] = serde_json::json!({"level": 3});
+        let batteries = raw["library"]["batteries"].as_array_mut().unwrap();
+        let at = batteries.iter().position(|b| b["id"] == "bank-a").unwrap();
+        batteries[at]["future_cell_data"] = serde_json::json!([1, 2, 3]);
+        batteries[at]["capacity_kwh"] = serde_json::json!(10.0);
+        store.conn.execute("UPDATE project SET body=?1 WHERE id=1", [raw.to_string()]).unwrap();
+        let stored = || -> serde_json::Value {
+            let body: String = Connection::open(&path).unwrap().query_row("SELECT body FROM project", [], |r| r.get(0)).unwrap();
+            serde_json::from_str(&body).unwrap()
+        };
+        let battery = |v: &serde_json::Value| v["library"]["batteries"].as_array().unwrap().iter().find(|b| b["id"] == "bank-a").cloned().unwrap();
+        // A save through the typed project keeps both nested unknown fields; known edits still apply.
+        let mut p = store.load().unwrap();
+        p.name.value = "Renamed".into();
+        p.library.batteries.iter_mut().find(|b| b.id == "bank-a").unwrap().capacity_kwh = 12.0;
+        p.library.batteries.insert(0, solarcraft_model::equipment::BatterySpec::generic_lfp(5.0));
+        store.save(&p, "rename").unwrap();
+        let v = stored();
+        assert_eq!(v["site"]["future_site_flag"], serde_json::json!({"level": 3}));
+        assert_eq!(battery(&v)["future_cell_data"], serde_json::json!([1, 2, 3]));
+        assert_eq!(battery(&v)["capacity_kwh"], serde_json::json!(12.0));
+        // Later saves keep them too, and undo restores the stored body verbatim.
+        store.update("albedo", |p| p.site.albedo.value = 0.3).unwrap();
+        assert_eq!(stored()["site"]["future_site_flag"], serde_json::json!({"level": 3}));
+        store.undo().unwrap();
+        assert_eq!(battery(&stored())["future_cell_data"], serde_json::json!([1, 2, 3]));
+        // Removing the parent removes its unknown fields with it.
+        store.update("drop battery", |p| p.library.batteries.retain(|b| b.id != "bank-a")).unwrap();
+        assert!(!stored().to_string().contains("future_cell_data"));
+        assert_eq!(stored()["site"]["future_site_flag"], serde_json::json!({"level": 3}));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
