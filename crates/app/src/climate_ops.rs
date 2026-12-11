@@ -324,6 +324,16 @@ pub fn set_horizon(path: &Path, points: Option<Vec<[f64; 2]>>, source: &str) -> 
     Ok(json!({"horizon": profile.as_ref().map(horizon_json), "issues": solarcraft_model::validate::validate(&p)}))
 }
 
+/// Set the site horizon from a line traced on a calibrated panorama photo (SITE-011).
+pub fn horizon_from_photo(path: &Path, trace_px: &[[f64; 2]], calibration: &solarcraft_model::horizon_import::PhotoCalibration, label: Option<&str>) -> Result<Value> {
+    let parsed = solarcraft_model::horizon_import::horizon_from_photo(trace_px, calibration).map_err(|m| e("HORIZON_PARSE", m))?;
+    let profile = HorizonProfile::new(label.unwrap_or("photo"), parsed.points).map_err(|m| e("HORIZON_PARSE", m))?;
+    let (mut s, mut p) = open(path)?;
+    p.site.horizon = Some(profile.clone());
+    save(&mut s, &p, "horizon from photo")?;
+    Ok(json!({"horizon": horizon_json(&profile), "notes": parsed.notes, "issues": solarcraft_model::validate::validate(&p)}))
+}
+
 /// Set twelve monthly albedo values (January first), or clear them to return to the fixed albedo.
 pub fn set_albedo_monthly(path: &Path, values: Option<[f64; 12]>) -> Result<Value> {
     if values.is_some_and(|v| v.iter().any(|a| !(0.0..=1.0).contains(a))) { return Err(e("INVALID_VALUE", "Every monthly albedo must be between 0 and 1.")); }

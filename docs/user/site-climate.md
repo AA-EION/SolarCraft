@@ -29,6 +29,11 @@ The PDF/DOCX report still prints the fixed value.
 
 * `import_horizon {file, source, format?: auto|csv|pvsyst_hor|two_column, azimuth_convention?: auto|north|south, label?}`
 * `set_horizon {file, points: [[azimuth_deg, elevation_deg], ...] | null, source?}` (null clears it)
+* `horizon_from_photo {file, trace: [[x_px, y_px], ...], calibration: {x: [[x_px, azimuth], [x_px, azimuth]], y: [[y_px, elevation], [y_px, elevation]]}, label?}`:
+  a line traced along the skyline of a panorama photo (cylindrical projection). Two reference columns
+  with known compass azimuths and two reference rows with known elevations (for example the
+  horizontal line at 0° and a mark at a known angle) calibrate the photo; azimuths may run past
+  360° when the panorama crosses north. Points below the horizontal become 0°.
 
 Stored as `/site/horizon` `{source, points}` (compass azimuth, 0° = north, clockwise; strictly increasing; elevation 0–90°).
 The engine interpolates linearly, wrapping through north, and applies it to every array without its own horizon.

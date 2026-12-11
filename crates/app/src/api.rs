@@ -37,7 +37,7 @@ pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
     "scene_library", "scene_rules", "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables",
     "scene_import_dem", "terrain_horizon", "parse_coordinates", "scene_trace_plan", "scene_select", "scene_dxf_sheet", "single_line_get", "single_line_update", "single_line_render",
-    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "set_albedo_monthly",
+    "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "horizon_from_photo", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
     "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "transformer_network", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "weather_correct", "weather_correction_get", "weather_correction_revert", "weather_compare", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
     "cash_flow", "sensitivity", "size_debt", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
@@ -152,6 +152,12 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
             // {file, points: [[azimuth_deg, elevation_deg], ...] | null, source?}
             let points = match arg(params, "points")? { Value::Null => None, other => Some(serde_json::from_value(other.clone()).map_err(|x| bad(format!("points: {x}")))?) };
             app::climate_ops::set_horizon(&path(params, "file")?, points, params.get("source").and_then(Value::as_str).unwrap_or("manual"))
+        }
+        "horizon_from_photo" => {
+            // {file, trace: [[x_px, y_px], ...], calibration: {x: [[x_px, azimuth], [x_px, azimuth]], y: [[y_px, elevation], [y_px, elevation]]}, label?}
+            let trace: Vec<[f64; 2]> = serde_json::from_value(arg(params, "trace")?.clone()).map_err(|x| bad(format!("trace: {x}")))?;
+            let calibration = serde_json::from_value(arg(params, "calibration")?.clone()).map_err(|x| bad(format!("calibration: {x}")))?;
+            app::climate_ops::horizon_from_photo(&path(params, "file")?, &trace, &calibration, params.get("label").and_then(Value::as_str))
         }
         "set_albedo_monthly" => {
             // {file, values: [12 numbers, January first] | null}

@@ -132,3 +132,61 @@ mod tests {
         assert!(parse_horizon("0,5\n", HorizonFormat::Csv, Auto).is_err());
     }
 }
+
+/// Calibration of a horizon panorama photo (cylindrical projection): azimuth is linear in the
+/// image x coordinate and elevation linear in y. Two reference columns `[x, compass azimuth]` and
+/// two reference rows `[y, elevation]` fix the mapping; azimuths may run past 360° (a panorama that
+/// crosses north) and are wrapped.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PhotoCalibration {
+    pub x: [[f64; 2]; 2],
+    pub y: [[f64; 2]; 2],
+}
+
+/// Horizon points from a line traced on a calibrated panorama photo (pixel `[x, y]` points in
+/// tracing order). Elevations below the horizon are raised to 0; points are wrapped to
+/// [0, 360), sorted and de-duplicated per 0.1°.
+pub fn horizon_from_photo(trace_px: &[[f64; 2]], cal: &PhotoCalibration) -> Result<ParsedHorizon, String> {
+    let [[x0, a0], [x1, a1]] = cal.x;
+    let [[y0, e0], [y1, e1]] = cal.y;
+    if [x0, a0, x1, a1, y0, e0, y1, e1].iter().any(|v| !v.is_finite()) { return Err("The calibration needs finite numbers.".into()); }
+    if (x1 - x0).abs() < 1e-9 || (a1 - a0).abs() < 1e-9 { return Err("The two azimuth references need different columns and azimuths.".into()); }
+    if (y1 - y0).abs() < 1e-9 || (e1 - e0).abs() < 1e-9 { return Err("The two elevation references need different rows and elevations.".into()); }
+    if trace_px.len() < 2 { return Err("Trace at least two points along the horizon.".into()); }
+    if trace_px.iter().flatten().any(|v| !v.is_finite()) { return Err("Traced points must be finite pixel coordinates.".into()); }
+    let az_per_px = (a1 - a0) / (x1 - x0);
+    let el_per_px = (e1 - e0) / (y1 - y0);
+    let mut points: Vec<[f64; 2]> = trace_px.iter().map(|[x, y]| {
+        let az = (a0 + (x - x0) * az_per_px).rem_euclid(360.0);
+        let el = (e0 + (y - y0) * el_per_px).clamp(0.0, 90.0);
+        [(az * 10.0).round() / 10.0 % 360.0, (el * 100.0).round() / 100.0]
+    }).collect();
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(b[1].total_cmp(&a[1])));
+    points.dedup_by(|a, b| a[0] == b[0]);
+    let span = (trace_px.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - trace_px.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min)) * az_per_px.abs();
+    let mut notes = vec![format!("{:.4}° of azimuth and {:.4}° of elevation per pixel (cylindrical panorama).", az_per_px.abs(), el_per_px.abs())];
+    if span < 359.0 { notes.push(format!("The trace covers {span:.0}° of azimuth; the profile is interpolated across the rest.")); }
+    crate::climate::HorizonProfile::validate_points(&points)?;
+    Ok(ParsedHorizon { points, notes })
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn a_traced_panorama_maps_pixels_to_azimuth_and_elevation() {
+        // 3600 px wide panorama starting at azimuth 300° (crossing north), 10 px per degree;
+        // the horizontal line (0°) at row 900, 10 px per degree upwards.
+        let cal = PhotoCalibration { x: [[0.0, 300.0], [3600.0, 660.0]], y: [[900.0, 0.0], [800.0, 10.0]] };
+        let trace = [[0.0, 880.0], [600.0, 850.0], [1500.0, 700.0], [2400.0, 905.0], [3590.0, 880.0]];
+        let h = horizon_from_photo(&trace, &cal).unwrap();
+        // x 0 -> 300° 2°, 600 -> 0° 5°, 1500 -> 90° 20°, 2400 -> 180° below the line -> 0°, 3590 -> 299° 2°.
+        assert_eq!(h.points, vec![[0.0, 5.0], [90.0, 20.0], [180.0, 0.0], [299.0, 2.0], [300.0, 2.0]]);
+        assert!(h.notes[0].starts_with("0.1000° of azimuth"));
+        assert!(horizon_from_photo(&trace, &PhotoCalibration { x: [[0.0, 300.0], [0.0, 660.0]], ..cal }).is_err());
+        assert!(horizon_from_photo(&trace[..1], &cal).is_err());
+        // A partial trace notes the uncovered sector.
+        assert!(horizon_from_photo(&trace[1..3], &cal).unwrap().notes.iter().any(|n| n.contains("covers 90°")));
+    }
+}

@@ -540,6 +540,37 @@ mod tests {
     }
 
     #[test]
+    fn a_synthetic_bowl_gives_the_analytic_horizon() {
+        // Paraboloid bowl z = a r^2 out to a rim of radius R, flat plateau beyond. Along any ray the
+        // elevation angle (z - eye) / d grows until the rim, so the horizon is the angle to the rim:
+        // atan((a R^2 - drop(d) - z0 - eye) / d) with d the distance from the observer to the rim.
+        let (n, cell, rim, rim_h) = (401usize, 10.0, 1500.0, 300.0);
+        let a = rim_h / (rim * rim);
+        let origin = [-2000.0, -2000.0];
+        let h: Vec<f64> = (0..n * n).map(|k| {
+            let (x, y) = (origin[0] + (k % n) as f64 * cell, origin[1] + (k / n) as f64 * cell);
+            a * (x * x + y * y).min(rim * rim)
+        }).collect();
+        let grid = HeightGrid { origin, cell, nx: n, ny: n, heights: &h };
+        let o = HorizonOptions { step_deg: 5.0, max_distance_m: 2500.0, eye_height_m: 1.5, refraction: 0.0 };
+        let mut worst = 0.0f64;
+        for observer in [[0.0, 0.0], [600.0, -250.0]] {
+            let z0 = a * (observer[0] * observer[0] + observer[1] * observer[1]);
+            for p in horizon_profile(&grid, observer, 0.0, &o).unwrap() {
+                let (s, c) = p[0].to_radians().sin_cos();
+                // Distance along (s, c) from the observer to the rim circle.
+                let b = observer[0] * s + observer[1] * c;
+                let d = -b + (b * b - (observer[0] * observer[0] + observer[1] * observer[1] - rim * rim)).sqrt();
+                let drop = d * d / (2.0 * EARTH_RADIUS_M);
+                let want = ((rim_h - drop - z0 - o.eye_height_m) / d).atan().to_degrees();
+                worst = worst.max((p[1] - want).abs());
+                assert!((p[1] - want).abs() < 0.5, "observer {observer:?} azimuth {}: {} vs {want}", p[0], p[1]);
+            }
+        }
+        assert!(worst > 0.0 && worst < 0.5, "{worst}");
+    }
+
+    #[test]
     fn horizon_sees_a_ridge_and_the_earth_curves() {
         // Flat plain with a wall 1000 m to the east, 100 m high: elevation atan(99/1000).
         let (n, cell) = (201usize, 20.0);

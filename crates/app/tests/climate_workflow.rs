@@ -261,6 +261,15 @@ fn horizon_import_formats_set_points_and_engine_use() {
             .0, "INVALID_VALUE", "{what}");
     }
     assert_eq!(call_err("import_horizon", json!({"file": f.file, "source": f.write("bad.csv", "0,5\n10,99\n")})).0, "HORIZON_PARSE");
+    // A line traced on a calibrated panorama photo (10 px per degree, north at x = 600).
+    let r = call("horizon_from_photo", json!({"file": f.file, "label": "roof photo",
+        "trace": [[600, 850], [1500, 700], [2400, 905], [3590, 880]],
+        "calibration": {"x": [[0, 300], [3600, 660]], "y": [[900, 0], [800, 10]]}}));
+    assert_eq!(r["horizon"]["points"], json!([[0.0, 5.0], [90.0, 20.0], [180.0, 0.0], [299.0, 2.0]]), "{r}");
+    assert_eq!(f.project()["site"]["horizon"]["source"], "roof photo");
+    assert!(f.ac_kwh() < base, "a 20° eastern horizon must cost yield");
+    assert_eq!(call_err("horizon_from_photo", json!({"file": f.file, "trace": [[0, 0], [1, 1]],
+        "calibration": {"x": [[0, 0], [0, 90]], "y": [[900, 0], [800, 10]]}})).0, "HORIZON_PARSE");
     call("set_horizon", json!({"file": f.file, "points": null}));
     assert!(f.project()["site"].get("horizon").is_none());
     // The generic pointer editor works too, and validation flags bad values.
