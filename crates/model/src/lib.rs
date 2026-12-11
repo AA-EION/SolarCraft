@@ -213,6 +213,10 @@ pub struct BifacialRows {
     /// Select the independent model even when an archived rear series applies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_geometry: bool,
+    /// Average the ground irradiance over the row pitch (pvlib `infinite_sheds` simplification)
+    /// instead of resolving the shaded strips the rear sees.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uniform_ground: bool,
 }
 
 impl BifacialRows {

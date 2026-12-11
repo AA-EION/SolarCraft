@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Rear irradiance for periodic, infinitely long parallel rows over a
 //! horizontal Lambertian surface. Cosine-weighted view factors integrate the
-//! visible sky and ground in the two-dimensional row cross-section.
+//! visible sky and ground in the two-dimensional row cross-section. By default the
+//! rear sees each ground strip with its own beam shading and sky view; with
+//! [`Rows::uniform_ground`] the ground irradiance is averaged over the whole pitch,
+//! the simplification of pvlib-python's `bifacial.infinite_sheds`.
 use crate::irradiance::{Components, Geometry};
 
 const GROUND_SAMPLES: usize = 96;
@@ -27,6 +30,10 @@ pub struct Rows {
     sky_view: f64,
     ground_view: [f64; GROUND_SAMPLES],
     ground_sky: f64,
+    /// Sky view of the ground averaged over the whole pitch, and the rear's total ground view.
+    ground_sky_all: f64,
+    ground_total: f64,
+    uniform: bool,
 }
 
 impl Rows {
@@ -41,6 +48,7 @@ impl Rows {
         let mut rows = Self {
             pitch, lower_edge, run: slant_width * cos_tilt, rise: slant_width * sin_tilt,
             sin_tilt, cos_tilt, sky_view: 0.0, ground_view: [0.0; GROUND_SAMPLES], ground_sky: 0.0,
+            ground_sky_all: 0.0, ground_total: 0.0, uniform: false,
         };
         let weight = 1.0 / (ROW_SAMPLES * RAYS) as f64;
         for sensor in 0..ROW_SAMPLES {
@@ -59,16 +67,21 @@ impl Rows {
                 }
             }
         }
-        for (i, &view) in rows.ground_view.iter().enumerate().filter(|(_, view)| **view > 0.0) {
+        for i in 0..GROUND_SAMPLES {
             let x = rows.ground_x(i);
-            let visible = (0..RAYS).filter(|&ray| {
+            let sky = (0..RAYS).filter(|&ray| {
                 let (dx, dz) = hemisphere(ray);
                 !rows.intercepts_row((x, 0.0), dx, dz)
-            }).count();
-            rows.ground_sky += view * visible as f64 / RAYS as f64;
+            }).count() as f64 / RAYS as f64;
+            rows.ground_sky += rows.ground_view[i] * sky;
+            rows.ground_sky_all += sky / GROUND_SAMPLES as f64;
         }
+        rows.ground_total = rows.ground_view.iter().sum();
         Some(rows)
     }
+
+    /// Average the ground irradiance over the whole pitch instead of resolving the strips the rear sees.
+    pub fn uniform_ground(mut self) -> Self { self.uniform = true; self }
 
     pub fn irradiance(&self, sun: &Geometry, light: &Components, albedo: f64) -> RearPoa {
         let z = crate::cosd(sun.zenith).max(0.0);
@@ -80,16 +93,19 @@ impl Rows {
             let visible = (0..ROW_SAMPLES).filter(|&i| !self.intercepts_row(self.row_point(i), x, z)).count();
             light.dni * rear_cosine * visible as f64 / ROW_SAMPLES as f64
         } else { 0.0 };
+        let sky = diffuse * self.sky_view;
+        if self.uniform {
+            let lit = if horizontal_beam > 0.0 {
+                (0..GROUND_SAMPLES).filter(|&i| !self.intercepts_row((self.ground_x(i), 0.0), x, z)).count() as f64 / GROUND_SAMPLES as f64
+            } else { 0.0 };
+            return RearPoa { direct, sky, reflected: albedo * (diffuse * self.ground_sky_all + horizontal_beam * lit) * self.ground_total };
+        }
         let sunlit_ground_view: f64 = if horizontal_beam > 0.0 {
             self.ground_view.iter().enumerate().filter(|(i, w)| {
                 **w > 0.0 && !self.intercepts_row((self.ground_x(*i), 0.0), x, z)
             }).map(|(_, weight)| weight).sum()
         } else { 0.0 };
-        RearPoa {
-            direct,
-            sky: diffuse * self.sky_view,
-            reflected: albedo * (diffuse * self.ground_sky + horizontal_beam * sunlit_ground_view),
-        }
+        RearPoa { direct, sky, reflected: albedo * (diffuse * self.ground_sky + horizontal_beam * sunlit_ground_view) }
     }
 
     fn row_point(&self, index: usize) -> (f64, f64) {
@@ -151,6 +167,54 @@ mod tests {
         assert!(tight.irradiance(&grazing, &light, 0.0).direct < rows.irradiance(&grazing, &light, 0.0).direct);
         let dark = rows.irradiance(&sun, &Components { ghi: 0.0, dni: 0.0, dhi: 0.0, ..light }, 0.2);
         assert_eq!(dark.direct + dark.sky + dark.reflected, 0.0);
+    }
+
+    // pvlib-python 0.16.1 `infinite_sheds.get_irradiance` rear components (isotropic sky, albedo
+    // 0.25, 2 m slant width, centre 1.5 m high, DNI 800, DHI 150): (tilt, gcr, zenith, sun azimuth,
+    // direct, sky, ground-reflected); modules face south.
+    const SHEDS: [(f64, f64, f64, f64, f64, f64, f64); 24] = [
+        (20.000000, 0.300000, 30.000000, 180.000000, 0.000000, 3.498098, 134.613191),
+        (20.000000, 0.300000, 60.000000, 120.000000, 0.000000, 3.498098, 85.592798),
+        (20.000000, 0.300000, 75.000000, 260.000000, 0.000000, 3.498098, 57.637831),
+        (20.000000, 0.300000, 50.000000, 20.000000, 0.000000, 3.498098, 127.883171),
+        (20.000000, 0.500000, 30.000000, 180.000000, 0.000000, 3.035850, 88.770794),
+        (20.000000, 0.500000, 60.000000, 120.000000, 0.000000, 3.035850, 54.343757),
+        (20.000000, 0.500000, 75.000000, 260.000000, 0.000000, 3.035850, 38.789413),
+        (20.000000, 0.500000, 50.000000, 20.000000, 0.000000, 3.035850, 105.787955),
+        (35.000000, 0.300000, 30.000000, 180.000000, 0.000000, 10.606613, 123.039530),
+        (35.000000, 0.300000, 60.000000, 120.000000, 0.000000, 10.606613, 76.628473),
+        (35.000000, 0.300000, 75.000000, 260.000000, 0.000000, 10.606613, 52.723092),
+        (35.000000, 0.300000, 50.000000, 20.000000, 0.000000, 10.606613, 130.324341),
+        (35.000000, 0.500000, 30.000000, 180.000000, 0.000000, 9.231789, 79.378528),
+        (35.000000, 0.500000, 60.000000, 120.000000, 0.000000, 9.231789, 46.164423),
+        (35.000000, 0.500000, 75.000000, 260.000000, 0.000000, 9.231789, 34.977264),
+        (35.000000, 0.500000, 50.000000, 20.000000, 0.000000, 9.231789, 116.157574),
+        (60.000000, 0.300000, 30.000000, 180.000000, 0.000000, 30.254347, 101.937333),
+        (60.000000, 0.300000, 60.000000, 120.000000, 0.000000, 30.254347, 61.684802),
+        (60.000000, 0.300000, 75.000000, 260.000000, 0.000000, 30.254347, 43.035500),
+        (60.000000, 0.300000, 50.000000, 20.000000, 241.609109, 30.254347, 94.532304),
+        (60.000000, 0.500000, 30.000000, 180.000000, 0.000000, 26.568652, 69.022286),
+        (60.000000, 0.500000, 60.000000, 120.000000, 0.000000, 26.568652, 37.898844),
+        (60.000000, 0.500000, 75.000000, 260.000000, 0.000000, 26.568652, 29.530117),
+        (60.000000, 0.500000, 50.000000, 20.000000, 241.609109, 26.568652, 76.472411),
+    ];
+
+    #[test]
+    fn uniform_ground_matches_pvlib_infinite_sheds_and_resolved_ground_follows_the_row_shadow() {
+        for (tilt, gcr, z, az, direct, sky, ground) in SHEDS {
+            let resolved = Rows::new(tilt, 2.0, 2.0 / gcr, 1.5 - crate::sind(tilt)).unwrap();
+            let uniform = Rows::new(tilt, 2.0, 2.0 / gcr, 1.5 - crate::sind(tilt)).unwrap().uniform_ground();
+            let sun = Geometry { tilt, surface_azimuth: 180.0, zenith: z, sun_azimuth: az };
+            let light = Components { ghi: 800.0 * crate::cosd(z) + 150.0, dni: 800.0, dhi: 150.0, dni_extra: 1366.1 };
+            let (r, u) = (resolved.irradiance(&sun, &light, 0.25), uniform.irradiance(&sun, &light, 0.25));
+            assert!((u.direct - direct).abs() < 1e-6 * direct.max(1.0), "{tilt} {gcr} {z} {az}");
+            assert!((u.sky - sky).abs() < 0.03 * sky, "sky {tilt} {gcr} {z} {az}: {} vs {sky}", u.sky);
+            assert!((u.reflected - ground).abs() < 0.015 * ground, "ground {tilt} {gcr} {z} {az}: {} vs {ground}", u.reflected);
+            let total = direct + sky + ground;
+            assert!((u.direct + u.sky + u.reflected - total).abs() < 0.012 * total);
+            // With the sun straight in front the rear looks at the shadow under its own row.
+            if az == 180.0 { assert!(r.reflected < u.reflected, "{tilt} {gcr} {z} {az}"); }
+        }
     }
 
     #[test]

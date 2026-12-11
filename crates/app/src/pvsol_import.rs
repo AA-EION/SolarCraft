@@ -797,6 +797,7 @@ fn read_bifacial_rows(array: &Array, node: Node<'_, '_>) -> Option<solarcraft_mo
         lower_edge_m: number(node, &["HeightFromGroundOfMountingStructure", "Value"])?,
         mounting_shade: number(node, &["ShadingByMountingStructure", "Value"])?,
         force_geometry: false,
+        uniform_ground: false,
     };
     rows.valid(array.tilt.value).then_some(rows)
 }

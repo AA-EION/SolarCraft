@@ -385,7 +385,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         });
         let row_model = a.bifacial_rows.filter(|_| estimate_rear && finite_rows.is_none())
             .and_then(|rows| solarcraft_pv::bifacial::Rows::new(a.tilt.value, rows.slant_width_m, rows.row_pitch_m, rows.lower_edge_m)
-                .map(|model| (model, 1.0 - rows.mounting_shade)));
+                .map(|model| (if rows.uniform_ground { model.uniform_ground() } else { model }, 1.0 - rows.mounting_shade)));
         let rear_source = rear_profile.map(|profile| if profile.estimated_hourly { RearSource::SavedMonthly } else { RearSource::SavedHourly })
             .or_else(|| finite_rows.as_ref().map(|_| RearSource::SceneGeometry))
             .or_else(|| row_model.as_ref().map(|_| RearSource::RowGeometry));
