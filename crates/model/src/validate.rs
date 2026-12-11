@@ -640,7 +640,8 @@ fn validate_strategy(st: &crate::plant::Storage, base: &str, banks: bool, island
     let sg = &st.strategy;
     if sg.is_default() { return; }
     // Battery effects (temperature, calendar ageing, RC) are per group and allowed with several groups.
-    let group_only = crate::plant::StorageStrategy { effects: None, ..sg.clone() };
+    // So is one PV-generator charge controller per group; extra controllers and the DC bus stay single-group.
+    let group_only = crate::plant::StorageStrategy { effects: None, charge_controller: None, ..sg.clone() };
     if banks && !group_only.is_default() {
         push("STORAGE_STRATEGY_BANKS", Severity::Error, format!("{base}/strategy"), "Delayed, maintenance and optimised charging apply to a single battery group; remove the additional battery groups.".into());
     }
@@ -729,13 +730,19 @@ fn extras_issues(p: &Project, push: &mut Push) {
             || (!st.strategy.extra_charge_controllers.is_empty() && st.strategy.charge_controller.is_none()) {
             push("CHARGE_CONTROLLER", Severity::Error, "/storage/strategy/extra_charge_controllers".into(), "Each additional charge controller needs a valid efficiency and current limit, an existing inverter unit, and a first charge controller must be set.".into());
         }
-        if let Some(cc) = &st.strategy.charge_controller {
-            let unit_ok = crate::derive::electrical(p).inverters.iter().any(|u| u.id == cc.unit_id);
-            if !cc.valid() || !unit_ok || !matches!(st.coupling, Coupling::AcCoupled { .. } | Coupling::Integrated) || !p.additional_storage.is_empty()
-                || matches!(&st.coupling, Coupling::DcHybrid { unit_id } if *unit_id == cc.unit_id) {
-                push("CHARGE_CONTROLLER", Severity::Error, "/storage/strategy/charge_controller".into(),
-                    "PV-generator coupling needs an existing inverter unit, an efficiency of 50-100 %, a positive current limit, a battery with AC coupling or an integrated converter for discharge, and a single battery group.".into());
-            }
+    }
+    // PV-generator coupling: one charge controller per battery group, each on its own inverter unit.
+    let groups: Vec<(String, &crate::plant::Storage)> = p.storage.iter().map(|s| ("/storage".to_string(), s))
+        .chain(p.additional_storage.iter().enumerate().map(|(i, s)| (format!("/additional_storage/{i}"), s))).collect();
+    let hybrid_units: Vec<&str> = groups.iter().filter_map(|(_, s)| match &s.coupling { Coupling::DcHybrid { unit_id } => Some(unit_id.as_str()), _ => None }).collect();
+    let mut taken = std::collections::HashSet::new();
+    for (base, st) in &groups {
+        let Some(cc) = &st.strategy.charge_controller else { continue };
+        let unit_ok = crate::derive::electrical(p).inverters.iter().any(|u| u.id == cc.unit_id);
+        if !cc.valid() || !unit_ok || !matches!(st.coupling, Coupling::AcCoupled { .. } | Coupling::Integrated)
+            || hybrid_units.contains(&cc.unit_id.as_str()) || !taken.insert(cc.unit_id.as_str()) {
+            push("CHARGE_CONTROLLER", Severity::Error, format!("{base}/strategy/charge_controller"),
+                "PV-generator coupling needs an existing inverter unit that no other controller or hybrid battery uses, an efficiency of 50-100 %, a positive current limit, and a battery with AC coupling or an integrated converter for discharge.".into());
         }
     }
 }

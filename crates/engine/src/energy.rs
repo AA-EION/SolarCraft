@@ -609,6 +609,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
     let mut port: Option<&solarcraft_model::equipment::BatteryPort> = None;
     let (mut port_ch, mut port_dis) = (f64::INFINITY, f64::INFINITY);
     let mut ac_fleet = AcFleet::new(p, n)?;
+    // Charge controllers of individual AC battery groups (several groups): (group, inverter unit).
+    let group_chargers: Vec<(usize, usize)> = ac_fleet.as_ref().map_or_else(Vec::new, |fleet| fleet.chargers().into_iter()
+        .filter_map(|(group, cc)| units.iter().position(|u| u.id == cc.unit_id).map(|i| (group, i))).collect());
     let mut dc_fleet = DcFleet::new(p, units, n)?;
     let dc_bank = p.storage_banks().enumerate().find(|(_, bank)| matches!(bank.coupling, Coupling::DcHybrid { .. }));
     let single = if dc_fleet.is_some() { None }
@@ -667,6 +670,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
     let ac_hybrid = hybrid_unit.map_or(ac, |i| ac_modes[i]);
     let ac_links: Vec<_> = units.iter().map(|u| routed.ac.get(u.id)).collect();
     let hybrid_input: Vec<_> = (0..units.len()).map(|i| Some(i) == hybrid_unit || Some(i) == charger_unit
+        || group_chargers.iter().any(|(_, unit)| *unit == i)
         || extra_chargers.iter().any(|(_, unit)| *unit == i)
         || dc_fleet.as_ref().is_some_and(|fleet| fleet.binds(i))).collect();
     let mut f = Flows::default();
@@ -861,6 +865,16 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             charge.cells = (charge.cells - got).max(0.0);
             ch_in += used; conv_loss += used - got; pv_dc_to_batt += used;
             clipped += pv_h - used;
+            }
+        }
+        // Charge controllers of individual battery groups; booked after the hybrid exchange below.
+        let mut group_controller_in = 0.0;
+        if let Some(fleet) = ac_fleet.as_mut() {
+            for &(group, unit) in &group_chargers {
+                let pv_h = units[unit].dc_w[k].max(0.0);
+                let (used, got) = fleet.controller_charge(group, pv_h, lh, outage);
+                group_controller_in += used; conv_loss += used - got; pv_dc_to_batt += used;
+                clipped += pv_h - used;
             }
         }
         // Demand the PV/battery side must meet on the AC bus.
@@ -1082,6 +1096,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             conv_loss += step.loss_wh;
             sd += step.self_discharge_wh;
         }
+        ch_in += group_controller_in;
         let (mut gen_out, mut gen_charge) = (0.0, 0.0);
         if outage {
             if let Some(g) = generator {

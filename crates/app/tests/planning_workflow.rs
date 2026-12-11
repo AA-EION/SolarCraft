@@ -532,3 +532,30 @@ fn battery_first_priority_gives_the_battery_the_surplus_before_the_heat_store() 
     assert!(tank_charge(&battery_first) < tank_charge(&thermal_first));
     std::fs::remove_file(file).ok();
 }
+
+#[test]
+fn battery_groups_take_one_charge_controller_each_on_a_free_inverter_unit() {
+    let file = fixture("group-controllers");
+    let unit = call("stringing", json!({"file":file}))["inverters"][0]["unit"]["id"].clone();
+    let ids = call("add_generic_storage_equipment", json!({"file":file}))["ids"].clone();
+    let group = |controller: Value| json!({
+        "battery_id":ids[1], "units":1, "coupling":{"kind":"ac_coupled", "battery_inverter_id":ids[2]},
+        "model":"simple", "soc_min_pct":10, "soc_max_pct":95, "initial_soc_pct":50,
+        "backup_reserve_pct":0, "grid_services_pct":0, "charge_priority":["backup","self_consumption","grid_services"],
+        "grid_charge_backup":false, "grid_service":{"kind":"none"}, "outages":[],
+        "strategy": if controller.is_null() { json!({}) } else { json!({"charge_controller": controller}) }
+    });
+    let controller = json!({"unit_id":unit, "efficiency":0.95, "max_current_a":10});
+    let issues = |primary: Value, second: Value| {
+        call("set_section", json!({"file":file,"section":"storage","value":primary}));
+        call("set_section", json!({"file":file,"section":"additional_storage","value":[second]}));
+        call("validate", json!({"file":file})).to_string()
+    };
+    // A controller on one group of several is accepted.
+    let ok = issues(group(Value::Null), group(controller.clone()));
+    assert!(!ok.contains("CHARGE_CONTROLLER") && !ok.contains("STORAGE_STRATEGY_BANKS"), "{ok}");
+    // Two controllers on the same inverter unit are not.
+    let twice = issues(group(controller.clone()), group(controller));
+    assert!(twice.contains("/additional_storage/0/strategy/charge_controller"), "{twice}");
+    std::fs::remove_file(file).ok();
+}

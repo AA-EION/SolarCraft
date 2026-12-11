@@ -258,3 +258,33 @@ fn simulation_shows_transformer_losses_in_the_ledger_and_cooling_in_the_load() {
     assert!((r.balance.load_kwh - base.balance.load_kwh - c.electric_kwh).abs() < 1e-3, "cooling joins the load");
     assert!(r.balance.max_abs_residual_wh < 1e-3);
 }
+
+#[test]
+fn each_battery_group_can_have_its_own_charge_controller() {
+    let inv = flat_inverter(5.0);
+    let mut p = storage_project();
+    {
+        let st = p.storage.as_mut().unwrap();
+        st.initial_soc_pct = 20.0;
+        st.strategy.charge_controller = Some(ChargeController { unit_id: "pv".into(), efficiency: 0.95, max_current_a: 10.0, battery_voltage_v: Some(100.0) });
+    }
+    let mut second = p.storage.clone().unwrap();
+    second.strategy.charge_controller = Some(ChargeController { unit_id: "pv2".into(), efficiency: 0.9, max_current_a: 5.0, battery_voltage_v: Some(100.0) });
+    p.additional_storage.push(second);
+    let ac_only = UnitInput { id: "pv3", spec: &inv, dc_w: vec![2000.0, 0.0], v_dc: vec![350.0, 0.0], ac_cap_w: vec![] };
+    let units = [unit(&inv, vec![3000.0, 0.0]), UnitInput { id: "pv2", spec: &inv, dc_w: vec![3000.0, 0.0], v_dc: vec![350.0, 0.0], ac_cap_w: vec![] }, ac_only];
+    let r = dispatch(&p, &units, &[0.0, 800.0], &[12, 20], 1.0).unwrap();
+    let [first, other] = r.flows.battery_banks.as_slice() else { panic!("two battery meters expected") };
+    // Controller limits: 1000 W into the first group (1052.6 W of PV), 500 W into the second (555.6 W of PV).
+    let (pv1, pv2) = (1000.0 / 0.95, 500.0 / 0.9);
+    // The AC unit's 2000 W surplus is shared by converter rating on top of the controller charge.
+    assert!((w(first.charge_wh[0]) - (pv1 + 1000.0)).abs() < 1e-2 && (w(other.charge_wh[0]) - (pv2 + 1000.0)).abs() < 1e-2,
+        "{} {}", first.charge_wh[0], other.charge_wh[0]);
+    assert!((w(r.flows.clipped[0]) - (6000.0 - pv1 - pv2)).abs() < 1e-2);
+    assert!((w(r.flows.pv_ac[0]) - 2000.0).abs() < 1e-6 && w(r.flows.export[0]).abs() < 1e-6);
+    assert!((r.balance.pv_to_battery_dc_kwh - (pv1 + pv2) / 1000.0).abs() < 1e-9);
+    assert!((w(r.flows.batt_charge[0]) - (pv1 + pv2 + 2000.0)).abs() < 1e-2);
+    // At night both groups discharge through their converters into the load.
+    assert!((w(r.flows.battery_to_load[1]) - 800.0).abs() < 1e-6 && w(r.flows.import[1]) == 0.0);
+    assert!(r.balance.max_abs_residual_wh < 1e-6, "{}", r.balance.max_abs_residual_wh);
+}

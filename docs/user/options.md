@@ -140,3 +140,14 @@ chooses who gets the PV surplus first.
   first pass, a few hours can still have both charging at once.
 
 Islanded systems and plants without a battery ignore the setting.
+
+## Charge controllers on battery groups (STO-001)
+
+A charge controller (`strategy.charge_controller`: inverter unit, efficiency, maximum charge current and optional
+battery voltage) feeds a battery straight from that unit's PV input; the unit then delivers no AC. With one
+battery group the group can also have further controllers (`extra_charge_controllers`) behind an optional shared
+DC bus converter (`dc_bus`). With several groups (`additional_storage`), each AC-coupled or integrated group can
+have one controller of its own. Every controller needs its own inverter unit: two controllers, or a controller and
+a DC-coupled hybrid battery, cannot share one (validation code `CHARGE_CONTROLLER`). The controller charge happens
+before the AC bus is balanced, so the group's AC converter can still take a share of the AC surplus in the same
+hour, up to the battery's charge limits.

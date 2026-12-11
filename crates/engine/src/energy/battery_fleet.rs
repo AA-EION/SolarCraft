@@ -11,6 +11,9 @@ struct Bank<'a> {
     charge_w: f64,
     discharge_w: f64,
     meter: BatteryBankFlow,
+    /// This step's PV-generator charge through the group's own charge controller: input and stored energy, Wh.
+    controller_wh: f64,
+    controller_cells_wh: f64,
 }
 
 struct BankHour<'a> {
@@ -75,7 +78,7 @@ impl<'a> Bank<'a> {
         }
         Ok(Self {
             state: Batt::new(st, spec), converter, charge_w, discharge_w,
-            meter: BatteryBankFlow::new(st, hours),
+            meter: BatteryBankFlow::new(st, hours), controller_wh: 0.0, controller_cells_wh: 0.0,
         })
     }
 
@@ -140,8 +143,10 @@ impl<'a> Bank<'a> {
     }
 
     fn finish(&mut self, hour: BankHour<'_>, ambient_c: Option<f64>, step_h: f64) -> f64 {
-        let loss = self.state.finish_group_step(hour.charge_wh, hour.discharge_wh, hour.loss_wh, ambient_c, step_h);
-        self.meter.record_state(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, &self.state);
+        let charge = hour.charge_wh + std::mem::take(&mut self.controller_wh);
+        let controller_loss = charge - hour.charge_wh - std::mem::take(&mut self.controller_cells_wh);
+        let loss = self.state.finish_group_step(charge, hour.discharge_wh, hour.loss_wh + controller_loss, ambient_c, step_h);
+        self.meter.record_state(charge, hour.grid_charge_wh, hour.discharge_wh, &self.state);
         loss
     }
 }
@@ -168,6 +173,29 @@ impl<'a> AcFleet<'a> {
     }
 
     pub(super) fn states(&self) -> impl Iterator<Item = &Batt<'a>> { self.banks.iter().map(|bank| &bank.state) }
+
+    /// Groups with their own PV-generator charge controller: (group index, controller).
+    pub(super) fn chargers(&self) -> Vec<(usize, &'a solarcraft_model::sysext::ChargeController)> {
+        self.banks.iter().enumerate()
+            .filter_map(|(i, bank)| bank.state.st.strategy.charge_controller.as_ref().map(|cc| (i, cc))).collect()
+    }
+
+    /// Charge group `index` straight from its controller's PV input `pv_dc` (W for this step) before the AC
+    /// bus is balanced. Returns (PV energy used, energy stored), Wh; the group's AC budget is unchanged.
+    pub(super) fn controller_charge(&mut self, index: usize, pv_dc: f64, local_hour: u32, outage: bool) -> (f64, f64) {
+        let bank = &mut self.banks[index];
+        let Some(cc) = bank.state.st.strategy.charge_controller.as_ref() else { return (0.0, 0.0) };
+        let limit = cc.max_current_a * cc.battery_voltage_v.unwrap_or(bank.state.v_pack);
+        let terminal = pv_dc.max(0.0).min(limit / cc.efficiency);
+        let eta = cc.efficiency * bank.state.eta_ch(terminal * cc.efficiency);
+        let cells = (bank.limits(local_hour, outage).charge.cells - bank.controller_cells_wh).max(0.0);
+        if terminal <= 0.0 || eta <= 0.0 { return (0.0, 0.0); }
+        let got = bank.state.acc.charge((terminal * eta).min(cells), &bank.state.st.charge_priority);
+        let used = got / eta;
+        bank.controller_wh += used;
+        bank.controller_cells_wh += got;
+        (used, got)
+    }
 
     /// Start every group's thermal node at the first ambient temperature.
     pub(super) fn fx_init(&mut self, ambient_c: f64) {
@@ -206,7 +234,12 @@ impl<'a> AcFleet<'a> {
         hybrid: HybridTransfers, ambient_c: Option<f64>, step_h: f64,
     ) -> FleetHour {
         let mut result = FleetHour { balance_wh: net, ..Default::default() };
-        let mut hours: Vec<_> = self.banks.iter().map(|bank| bank.limits(local_hour, outage)).collect();
+        let mut hours: Vec<_> = self.banks.iter().map(|bank| {
+            let mut hour = bank.limits(local_hour, outage);
+            // Energy already stored through the group's charge controller uses the cells' charge budget.
+            hour.charge.cells = (hour.charge.cells - bank.controller_cells_wh).max(0.0);
+            hour
+        }).collect();
         for (bank, hour) in self.banks.iter_mut().zip(&mut hours) {
             // Each controller receives a share of the same pre-storage bus measurement.
             let share = net * (bank.converter.p_ac_max_w / self.nominal_power_w);
