@@ -12,6 +12,7 @@ pub mod iam;
 pub mod inverter;
 pub mod irradiance;
 pub mod minute;
+pub mod row_shading;
 pub mod snow;
 pub mod spa;
 mod spa_tables;

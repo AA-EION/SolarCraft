@@ -36,6 +36,18 @@ Formats: CSV `azimuth,elevation` (one header line allowed); PVsyst `.hor` text (
 0° = south, east negative); Meteonorm/Horicatcher-style two-column text (non-numeric lines ignored).
 `auto` reads negative azimuths as 0° = south. If the weather file already includes horizon shading, no extra horizon is applied (warning).
 
+## Row-to-row shading (`/arrays/N/row_shading`)
+
+Fixed racks that stand in parallel rows shade each other at low sun. Set `{slant_width_m, row_pitch_m, electrical?}` on an array
+(for example with `set_fields` on `/arrays/0/row_shading`; `null` clears it). The pitch is the distance between corresponding edges of
+neighbouring rows and must cover the projected row width `slant_width_m * cos(tilt)`. The model assumes infinite, identical rows on horizontal ground.
+Each hour it computes the part of the slant in the shadow of the row in front (profile-angle geometry) and removes that share of the beam.
+The isotropic sky-diffuse share is reduced by the view factor averaged over the slant; ground-reflected light is not reduced.
+`electrical` is `"linear"` (default: loss proportional to the shaded share) or `{"substrings": {"rows_per_module": n}}`
+for portrait modules with bypass diodes along the long side: the shadow removes the beam for every cell row it touches, so the loss rounds up to whole
+multiples of `1/n` (booked in the "bypass" irradiance step; the geometric part is in "shading"). Rows are ignored, with a `ROW_SHADING` note, for tracked arrays
+and arrays that already use roof/3D-scene shading or saved 3D shading. Projects without `row_shading` are unaffected.
+
 ## Multi-year weather
 
 * `import_weather_years {file, sources: [paths], replace?, years?: [labels], + import_weather options}`: attaches each file

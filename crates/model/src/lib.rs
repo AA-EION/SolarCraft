@@ -161,6 +161,46 @@ pub struct Array {
     pub archived_shading: Option<ArchivedShading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bifacial_rows: Option<BifacialRows>,
+    /// Row-to-row shading of fixed parallel racks (front-side beam and sky diffuse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_shading: Option<RowShading>,
+}
+
+/// How a row-to-row shadow on the lower slant edge reduces module output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowShadeElectrical {
+    /// Beam loss is proportional to the shaded fraction of the slant.
+    #[default]
+    Linear,
+    /// Portrait modules with bypass diodes along the long side: the shadow removes
+    /// the beam from every cell row it touches, so loss steps in 1/rows_per_module.
+    Substrings { rows_per_module: u32 },
+}
+
+/// Fixed, parallel racks that shade each other (infinite rows on horizontal ground).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RowShading {
+    /// Module slant width of one rack row, m.
+    pub slant_width_m: f64,
+    /// Distance between corresponding edges of neighbouring rows, m.
+    pub row_pitch_m: f64,
+    #[serde(default)]
+    pub electrical: RowShadeElectrical,
+}
+
+impl RowShading {
+    pub fn valid(self, tilt_deg: f64) -> bool {
+        (0.0..=90.0).contains(&tilt_deg)
+            && self.slant_width_m.is_finite() && self.row_pitch_m.is_finite()
+            && (0.01..=1000.0).contains(&self.slant_width_m)
+            && (0.01..=1000.0).contains(&self.row_pitch_m)
+            && self.slant_width_m * tilt_deg.to_radians().cos() <= self.row_pitch_m
+            && match self.electrical {
+                RowShadeElectrical::Linear => true,
+                RowShadeElectrical::Substrings { rows_per_module } => (1..=1000).contains(&rows_per_module),
+            }
+    }
 }
 
 /// Fixed, parallel bifacial racks above a horizontal reflecting surface.
@@ -458,7 +498,7 @@ impl Project {
                 inverter_id: Field::default(String::new()),
                 inverter_count: Field::default(1),
                 roof: None, tracking: None, archived_module_mounting: None, archived_diode_loss_fraction: None,
-                site_shade: None, archived_shading: None, bifacial_rows: None,
+                site_shade: None, archived_shading: None, bifacial_rows: None, row_shading: None,
             }],
             losses: Losses {
                 soiling_pct: Field::default(2.0), soiling_monthly_pct: None, module_quality_pct: Field::default(0.0), lid_pct: Field::default(1.0),
@@ -529,6 +569,16 @@ impl Project {
                 return Err("Bifacial rows need valid dimensions, with pitch covering the projected row width and shading between 0 and 1.".into());
             }
             array.bifacial_rows = rows;
+            return Ok(());
+        }
+        if let ["", "arrays", index, "row_shading"] = parts.as_slice() {
+            let array = index.parse::<usize>().ok().and_then(|i| self.arrays.get_mut(i))
+                .ok_or_else(|| format!("no such field: {pointer}"))?;
+            let rows: Option<RowShading> = serde_json::from_value(value).map_err(|err| err.to_string())?;
+            if rows.is_some_and(|rows| !rows.valid(array.tilt.value)) {
+                return Err("Row shading needs positive row dimensions, a pitch covering the projected row width and at least one cell row per module.".into());
+            }
+            array.row_shading = rows;
             return Ok(());
         }
         let mut doc = serde_json::to_value(&*self).map_err(|e| e.to_string())?;

@@ -89,6 +89,12 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
                     "The independent rear irradiance model uses fixed rows. Rear irradiance for this tracker is omitted.".into());
             }
         }
+        if let Some(rows) = a.row_shading {
+            if !rows.valid(a.tilt.value) {
+                push("ROW_SHADING_INVALID", Severity::Error, format!("{base}/row_shading"),
+                    "Row shading requires positive row dimensions, a pitch at least as large as the projected row width and at least one cell row per module.".into());
+            }
+        }
         if let Some(shade) = &a.archived_shading {
             let wired = archived_counts.as_ref().and_then(|counts| counts.get(&a.id)).copied().unwrap_or_default();
             if !shade.valid() {

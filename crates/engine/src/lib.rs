@@ -451,6 +451,26 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         } else {
             None
         };
+        let inter_row = a.row_shading.and_then(|rows| {
+            let geometry = solarcraft_pv::row_shading::RowGeometry::new(a.tilt.value, rows.slant_width_m, rows.row_pitch_m)
+                .filter(|_| rows.valid(a.tilt.value));
+            let (applies, reason) = if a.tracking.is_some() { (false, "the array tracks the sun") }
+                else if archive.is_some() { (false, "saved 3D shading applies") }
+                else if shade.is_some() { (false, "roof or scene shading applies") }
+                else if geometry.is_none() { (false, "the row geometry is invalid") }
+                else { (true, "") };
+            if applies {
+                warnings.push(Note { code: "ROW_SHADING".into(), subject: a.name.value.clone(), value: 1.0,
+                    text: format!("{}: row-to-row shading from parallel rows (slant {:.2} m, pitch {:.2} m) on horizontal ground. Beam and isotropic sky diffuse are reduced; ground-reflected light is not.", a.name.value, rows.slant_width_m, rows.row_pitch_m) });
+            } else {
+                warnings.push(Note { code: "ROW_SHADING".into(), subject: a.name.value.clone(), value: 0.0,
+                    text: format!("{}: row-to-row shading is ignored because {reason}.", a.name.value) });
+            }
+            geometry.filter(|_| applies).map(|geometry| (geometry, match rows.electrical {
+                solarcraft_model::RowShadeElectrical::Linear => None,
+                solarcraft_model::RowShadeElectrical::Substrings { rows_per_module } => Some(rows_per_module),
+            }, geometry.sky_factor()))
+        });
         ah.area_average_shade = (archive.is_some() && ah.archived.is_none()) || (shade.is_some() && ah.shaded.is_none());
         let voltage_factor = if archive.is_none() && shade.is_none() {
             1.0 - a.archived_diode_loss_fraction.unwrap_or(0.0)
@@ -489,6 +509,9 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             } else if let Some(s) = archive {
                 let beam = 1.0 - f64::from(s.beam_loss[local_hour[k] as usize]);
                 (beam, beam, 1.0 - s.diffuse_loss)
+            } else if let Some((rows, substrings, sky)) = &inter_row {
+                let geometric = rows.shaded_fraction(surface_azimuth, sp.apparent_zenith, sp.azimuth);
+                (1.0 - solarcraft_pv::row_shading::beam_loss(geometric, *substrings), 1.0 - geometric, *sky)
             } else { (1.0, 1.0, 1.0) };
             let (beam_iam, iam_sky, iam_gnd) = if let Some(at_50) = archived_iam_at_50 {
                 let b0 = (1.0 - at_50) / (50.0_f64.to_radians().cos().recip() - 1.0);
