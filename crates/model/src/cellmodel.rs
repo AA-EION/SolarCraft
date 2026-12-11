@@ -132,3 +132,131 @@ impl Ecm {
         k[k.len() - 1][1]
     }
 }
+
+/// Temperature, calendar-ageing and dynamic-voltage options of a battery (STO-003), set on the
+/// storage strategy. All off by default. Coefficients are inputs; the ranges stated on each field
+/// are typical published ones for Li-ion cells, not hidden defaults of a particular product.
+/// The effects act on the single battery group (several groups keep the plain model).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BatteryEffects {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<ThermalNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<CalendarAgeing>,
+    /// First-order RC polarisation element of the equivalent-circuit cell model (needs `cell_model` = `ecm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rc: Option<RcElement>,
+}
+
+impl BatteryEffects {
+    pub fn valid(&self) -> bool {
+        self.thermal.as_ref().is_none_or(ThermalNode::valid) && self.calendar.as_ref().is_none_or(CalendarAgeing::valid) && self.rc.as_ref().is_none_or(RcElement::valid)
+    }
+}
+
+fn d_ref_c() -> f64 { 25.0 }
+
+/// One thermal node for the cell temperature: `C dT/dt = (T_amb + offset - T) / R_th + Q_loss`, solved
+/// exactly per step. The heat input is the battery's conversion and cell loss of the step.
+/// Capacity falls below the reference temperature by a linear rate and the resistance rises with a
+/// Q10-style factor per 10 K of cooling (and falls when warmer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalNode {
+    /// Thermal resistance to ambient, K per kW of loss (a wall-mounted pack 1-5; an air-conditioned container 0.05-0.5).
+    pub r_th_k_per_kw: f64,
+    /// Thermal time constant, h (cabinet batteries 1-6, containers 6-24).
+    pub tau_h: f64,
+    /// Constant offset of the surroundings above the weather file's ambient air, K (garage or technical room: 3-10).
+    #[serde(default)]
+    pub ambient_offset_k: f64,
+    /// Reference temperature of the cell data, C.
+    #[serde(default = "d_ref_c")]
+    pub reference_c: f64,
+    /// Usable capacity lost per kelvin below the reference temperature, % of nominal per K (Li-ion 0.2-1.0, lead-acid 0.5-1.0).
+    #[serde(default = "d_cap_slope")]
+    pub capacity_pct_per_k_below_ref: f64,
+    /// Resistance multiplier per 10 K of cooling (Li-ion 1.3-2.2). Applies to the detailed and the equivalent-circuit models.
+    #[serde(default = "d_q10")]
+    pub resistance_factor_per_10k: f64,
+}
+
+fn d_cap_slope() -> f64 { 0.5 }
+fn d_q10() -> f64 { 1.6 }
+
+impl ThermalNode {
+    pub fn valid(&self) -> bool {
+        (0.0..=50.0).contains(&self.r_th_k_per_kw) && (0.1..=200.0).contains(&self.tau_h) && (-20.0..=40.0).contains(&self.ambient_offset_k)
+            && (0.0..=40.0).contains(&self.reference_c) && (0.0..=2.0).contains(&self.capacity_pct_per_k_below_ref)
+            && (1.0..=4.0).contains(&self.resistance_factor_per_10k)
+    }
+
+    /// Usable-capacity factor (0..1) at a cell temperature.
+    pub fn capacity_factor(&self, t_c: f64) -> f64 {
+        (1.0 - (self.reference_c - t_c).max(0.0) * self.capacity_pct_per_k_below_ref / 100.0).clamp(0.2, 1.0)
+    }
+
+    /// Resistance multiplier at a cell temperature.
+    pub fn resistance_factor(&self, t_c: f64) -> f64 {
+        self.resistance_factor_per_10k.powf((self.reference_c - t_c) / 10.0).clamp(0.3, 10.0)
+    }
+}
+
+/// Calendar capacity fade: `rate = fade_ref * exp(Ea / R * (1/T_ref - 1/T)) * s(SOC)` per year
+/// (Arrhenius), integrated over time at the actual cell temperature and state of charge. `s` is
+/// piecewise linear: `soc_stress_empty` at 0 % SOC, 1 at 50 % and `soc_stress_full` at 100 %.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarAgeing {
+    /// Capacity loss per year at the reference temperature and 50 % SOC, % of nominal (Li-ion 0.5-4).
+    pub fade_pct_per_year_ref: f64,
+    /// Activation energy, kJ/mol (typically 20-70 for Li-ion calendar ageing).
+    #[serde(default = "d_ea")]
+    pub activation_kj_per_mol: f64,
+    #[serde(default = "d_ref_c")]
+    pub reference_c: f64,
+    /// Relative ageing rate at 100 % SOC (1.0-4.0; NMC high, LFP lower).
+    #[serde(default = "d_stress_full")]
+    pub soc_stress_full: f64,
+    /// Relative ageing rate at 0 % SOC (0.2-1.0).
+    #[serde(default = "d_stress_empty")]
+    pub soc_stress_empty: f64,
+}
+
+fn d_ea() -> f64 { 40.0 }
+fn d_stress_full() -> f64 { 2.0 }
+fn d_stress_empty() -> f64 { 0.5 }
+
+impl CalendarAgeing {
+    pub fn valid(&self) -> bool {
+        (0.0..=20.0).contains(&self.fade_pct_per_year_ref) && (5.0..=120.0).contains(&self.activation_kj_per_mol)
+            && (0.0..=40.0).contains(&self.reference_c) && (1.0..=6.0).contains(&self.soc_stress_full) && (0.0..=1.0).contains(&self.soc_stress_empty)
+    }
+
+    pub fn soc_stress(&self, soc: f64) -> f64 {
+        let soc = soc.clamp(0.0, 1.0);
+        if soc >= 0.5 { 1.0 + (self.soc_stress_full - 1.0) * (soc - 0.5) / 0.5 } else { self.soc_stress_empty + (1.0 - self.soc_stress_empty) * soc / 0.5 }
+    }
+
+    /// Capacity loss rate, % of nominal per hour, at a cell temperature (C) and state of charge (0..1).
+    pub fn fade_pct_per_hour(&self, t_c: f64, soc: f64) -> f64 {
+        const R: f64 = 8.314_462;
+        let arrhenius = (self.activation_kj_per_mol * 1000.0 / R * (1.0 / (self.reference_c + 273.15) - 1.0 / (t_c + 273.15))).exp();
+        self.fade_pct_per_year_ref * arrhenius * self.soc_stress(soc) / 8760.0
+    }
+}
+
+/// First-order RC (Thevenin) polarisation element in series with the cell resistance: the voltage
+/// across it follows `dv/dt = (i R1 - v) / (R1 C1)` and adds to the terminal drop. At an hourly step
+/// it has settled to `i R1`; at minute steps its time constant matters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RcElement {
+    /// Polarisation resistance of one cell, mOhm (large prismatic cells 0.2-1.5).
+    pub r1_mohm: f64,
+    /// Polarisation capacitance of one cell, kF (5-60 kF; the time constant R1 C1 is typically 10-60 s).
+    pub c1_kf: f64,
+}
+
+impl RcElement {
+    pub fn valid(&self) -> bool { (0.01..=100.0).contains(&self.r1_mohm) && (0.1..=500.0).contains(&self.c1_kf) }
+    /// Time constant, s.
+    pub fn tau_s(&self) -> f64 { self.r1_mohm * self.c1_kf }
+}

@@ -18,7 +18,8 @@
 //! version, so nothing is hidden. Identical copies are one entry listing all `sources`. Publishing
 //! (`shared_publish`) refuses to overwrite a shared record that differs and is newer than the local
 //! one (`CONFLICT`) unless `force` is set; `shared_pull` takes the shared version into the personal
-//! library as a new revision. Revisions are only ever appended, so a forced publish can be undone by
+//! library as a new revision and remembers it as the base of a later three-way field merge
+//! (`library_merge`: `shared_library_merge`, `shared_library_resolve`). Revisions are only ever appended, so a forced publish can be undone by
 //! publishing the earlier revision again.
 use crate::userlib::{self, Item};
 use crate::{e, Result};
@@ -140,15 +141,25 @@ pub fn publish(personal: &Path, kind: &str, id: &str, force: bool) -> Result<Val
         }
     }
     let it = userlib::put(&file, kind, &mine.record, "published")?;
+    // What both sides now hold is the base of the next three-way merge.
+    crate::library_merge::record_base(personal, kind, id, &mine.record, "shared", it.rev, it.updated_unix)?;
     Ok(json!({"published": true, "file": file, "rev": it.rev, "forced": force}))
 }
 
 /// Copy the winning shared or folder version of a record into the personal library (new revision, source `shared`).
 pub fn pull(personal: &Path, kind: &str, id: &str) -> Result<Value> {
-    for lib in configured_libraries() {
-        if let Some(it) = list_readonly(&lib.path, Some(kind), Some(id), 10_000)?.into_iter().find(|x| x.id == id) {
+    let libs: Vec<(String, PathBuf)> = configured_libraries().into_iter().map(|l| (l.tag, l.path)).collect();
+    pull_from(personal, &libs, kind, id)
+}
+
+/// [`pull`] over an explicit list of tagged libraries. The pulled version is stored as the base of
+/// later three-way merges (`library_merge`).
+pub fn pull_from(personal: &Path, libs: &[(String, PathBuf)], kind: &str, id: &str) -> Result<Value> {
+    for (tag, path) in libs {
+        if let Some(it) = list_readonly(path, Some(kind), Some(id), 10_000)?.into_iter().find(|x| x.id == id) {
             let saved = userlib::put(personal, kind, &it.record, "shared")?;
-            return Ok(json!({"pulled_from": lib.tag, "rev": saved.rev}));
+            crate::library_merge::record_base(personal, kind, id, &it.record, tag, it.rev, it.updated_unix)?;
+            return Ok(json!({"pulled_from": tag, "rev": saved.rev, "base_recorded": true}));
         }
     }
     Err(e("NOT_FOUND", format!("{kind} '{id}' is not in a shared or folder library")))
@@ -206,8 +217,12 @@ mod tests {
         let r = merge_sources(&sources, Some("module"), None, 100).unwrap();
         assert_eq!(r["items"].as_array().unwrap().iter().find(|x| x["id"] == "m-a").unwrap()["source_tag"], "local");
         // A missing library is skipped, not an error.
-        let r = merge_sources(&[("local".to_string(), mine), ("shared".to_string(), dir.join("nowhere.sqlite"))], None, None, 10).unwrap();
+        let r = merge_sources(&[("local".to_string(), mine.clone()), ("shared".to_string(), dir.join("nowhere.sqlite"))], None, None, 10).unwrap();
         assert_eq!(r["items"].as_array().unwrap().len(), 2);
+        // Pulling records the base for the three-way merge.
+        let pulled = pull_from(&mine, &[("shared".to_string(), team.clone())], "module", "m-team").unwrap();
+        assert_eq!(pulled["base_recorded"], true);
+        assert!(crate::library_merge::base_of(&mine, "module", "m-team").unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

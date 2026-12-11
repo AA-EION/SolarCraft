@@ -44,6 +44,16 @@ pub fn transformer_hour(t: &Transformer, gross_ac_w: f64) -> (f64, f64) {
     (no_load, t.load_loss_at(gross_ac_w))
 }
 
+/// Losses of the transformer chain for a gross inverter AC power, W: (no-load, load). With a second
+/// transformer in series (`plant_extras.network.second`) it sees the power left after the first.
+pub fn chain_hour(extras: &solarcraft_model::sysext::SystemExtras, first: &Transformer, gross_ac_w: f64) -> (f64, f64) {
+    let (no_load, copper) = transformer_hour(first, gross_ac_w);
+    let Some(second) = extras.network.as_ref().and_then(|n| n.second.as_ref()) else { return (no_load, copper) };
+    let passed = (gross_ac_w - no_load - copper).max(0.0);
+    let (no_load_2, copper_2) = transformer_hour(&second.transformer, passed);
+    (no_load + no_load_2, copper + copper_2)
+}
+
 /// Hourly power of the monitoring and tracker loads, W: the constant part and the part that only
 /// runs in hours with PV production.
 pub fn consumption_parts(p: &Project, c: &SystemConsumption) -> (f64, f64) {

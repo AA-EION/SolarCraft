@@ -278,3 +278,44 @@ fn template_reorders_sections_per_profile_without_losing_any() {
     assert_eq!(serde_json::from_str::<solarcraft_model::report::ReportTemplate>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
     assert!(!serde_json::to_string(&solarcraft_model::report::ReportTemplate { name: "x".into(), ..Default::default() }).unwrap().contains("section_order"));
 }
+
+#[test]
+fn planner_gets_single_line_and_protection_schematic_only_with_the_data() {
+    use solarcraft_model::cable::{Circuit, Kind, Metal};
+    let (p, r) = fixture();
+    let sections = |p: &Project, lang: Lang| -> Vec<&'static str> { build_view_for(&inp_for(p, &r, lang), ReportType::SystemPlanner).contents.iter().map(|s| s.id).collect() };
+    let base = sections(&p, Lang::En);
+    for id in ["single_line", "protection_schematic", "dimensioned_sheet"] { assert!(!base.contains(&id), "{id} appears without data"); }
+    let mut q = p.clone();
+    q.cable_plan = vec![
+        Circuit { label: "String 1 DC".into(), kind: Kind::DcString, metal: Metal::Copper, length_m: 30.0, extra_m: 2.0, area_mm2: 4.0, temperature_c: 60.0, voltage_v: 600.0, current_a: 10.0, circuits: 1, target_drop_pct: 1.5,
+            source_route: None, ampacity_a: Some(40.0), derating: 0.8, candidates: vec![], binding: None, sizing_factor: 1.0, protection_a: Some(20.0), design_current_a: None, code_protection: None, local_rule: None },
+        Circuit { label: "AC feeder".into(), kind: Kind::AcSingle, metal: Metal::Copper, length_m: 12.0, extra_m: 0.0, area_mm2: 6.0, temperature_c: 40.0, voltage_v: 230.0, current_a: 22.0, circuits: 1, target_drop_pct: 1.0,
+            source_route: None, ampacity_a: Some(44.0), derating: 0.9, candidates: vec![], binding: None, sizing_factor: 1.0, protection_a: Some(32.0), design_current_a: None, code_protection: None, local_rule: None },
+    ];
+    for lang in [Lang::En, Lang::De, Lang::Fr] {
+        let v = build_view_for(&inp_for(&q, &r, lang), ReportType::SystemPlanner);
+        let ids: Vec<_> = v.contents.iter().map(|s| s.id).collect();
+        assert!(ids.contains(&"single_line") && ids.contains(&"protection_schematic"), "{lang:?} {ids:?}");
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("String 1 DC") && json.contains("AC feeder"));
+        let pdf_bytes = pdf::render(&v, (2026, 11, 12)).unwrap_or_else(|e| panic!("{lang:?}: {e}"));
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+    }
+    // Customer reports are not changed by the planner pages.
+    assert!(sections(&q, Lang::En).len() > base.len());
+    let short: Vec<_> = build_view_for(&inp_for(&q, &r, Lang::En), ReportType::CustomerShort).contents.iter().map(|s| s.id).collect();
+    assert!(!short.contains(&"single_line"));
+    // The saved diagram wins over the generated one and is edited by position and label.
+    let mut sl = solarcraft_model::single_line::generate(&q);
+    assert!(sl.nodes.iter().any(|n| n.kind == solarcraft_model::single_line::NodeKind::Inverter) && sl.nodes.iter().any(|n| n.id == "grid"));
+    sl.nodes[0].label = "Dachfeld Süd & <Ost>".into();
+    let svg = solarcraft_report::single_line_svg(&sl, Lang::En);
+    assert!(svg.contains("Dachfeld Süd &amp; &lt;Ost&gt;") && svg.contains("Grid connection") && svg.contains("<circle"));
+    assert!(solarcraft_report::single_line_svg(&sl, Lang::De).contains("Netzanschlusspunkt"));
+    q.single_line = Some(sl);
+    assert!(sections(&q, Lang::En).contains(&"single_line"));
+    let mut only_sl = p.clone();
+    only_sl.single_line = q.single_line.clone();
+    assert!(sections(&only_sl, Lang::En).contains(&"single_line"));
+}

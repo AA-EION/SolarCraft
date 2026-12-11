@@ -242,6 +242,7 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
     if view.report_type == SystemPlanner {
         view.contents.extend(planner_sections(input));
         crate::detail::planner(view, input);
+        crate::sld::planner_pages(view, input);
     }
     if !short && !input.project.hourly_cables.is_empty() {
         let mut wiring = ContentSection::new("hourly_wiring", tr(l, "Hourly cable losses", "Pérdidas horarias de cableado", "Stündliche Leitungsverluste", "Perdas horárias nos cabos"));

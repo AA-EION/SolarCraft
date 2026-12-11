@@ -12,16 +12,17 @@
 //! Import: 3DFACE groups become mesh objects (by layer); closed polylines
 //! become flat-roofed building footprints (height from the polyline
 //! thickness, else `default_height`).
-use super::{items, role_name, Fidelity, Format, Imported};
+use super::{items, role_name, Fidelity, Format};
 use crate::mesh::{self, Role};
-use crate::{Kind, MeshFace, Object, Roof, Source, P2, V3};
-use serde_json::Value;
+use crate::{Kind, V3};
 use solarcraft_ingetrazo::hlr::Occluders;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 pub mod sheet;
 pub use sheet::SheetOptions;
+mod svg;
+pub use svg::{render_dxf, sheet_svg};
 
 fn aci(role: &str) -> i32 {
     match role { "roof" => 1, "wall" => 8, "floor" => 9, "opening" => 4, "obstacle" => 9, "crown" => 3, "trunk" => 30, "terrain" => 82, "module" | "modules" => 5, "strings" => 6, _ => 7 }
@@ -158,94 +159,5 @@ fn export_with(s: &crate::Scene, sheet_options: Option<&SheetOptions>) -> Result
     Ok((w.s.into_bytes(), w.fid))
 }
 
-/// $INSUNITS → metres per unit.
-fn unit_scale(code: i64) -> Option<f64> {
-    Some(match code { 0 | 6 => 1.0, 1 => 0.0254, 2 => 0.3048, 4 => 0.001, 5 => 0.01, 7 => 1000.0, 14 => 0.1, _ => return None })
-}
-
-pub fn import(bytes: &[u8], name: &str, options: &Value) -> Result<Imported, String> {
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() < 2 { return Err("empty DXF".into()); }
-    if text.starts_with("AutoCAD Binary DXF") { return Err("binary DXF is not supported; save as ASCII DXF".into()); }
-    let pairs: Vec<(i32, &str)> = lines.as_chunks::<2>().0.iter().map(|c| (c[0].trim().parse().unwrap_or(-1), c[1].trim())).collect();
-    let mut fid = Fidelity::new(Format::Dxf, "import");
-    fid.axes = "x, y, z as in the drawing (z up)".into();
-    let default_h = options.get("default_height").and_then(Value::as_f64).unwrap_or(3.0);
-    let mut scale = options.get("unit_scale").and_then(Value::as_f64);
-    // Header $INSUNITS.
-    for (i, (c, v)) in pairs.iter().enumerate() {
-        if *c == 9 && *v == "$INSUNITS" { if let Some((70, u)) = pairs.get(i + 1) { if scale.is_none() { scale = unit_scale(u.parse().unwrap_or(0)); } } }
-    }
-    let sc = scale.unwrap_or(1.0);
-    if sc != 1.0 { fid.note(format!("drawing units scaled by {sc} to metres")); }
-    let start = pairs.iter().position(|(c, v)| *c == 2 && *v == "ENTITIES").ok_or("no ENTITIES section")?;
-    // Split into entities.
-    let mut ents: Vec<(&str, Vec<(i32, &str)>)> = vec![];
-    for &(c, v) in &pairs[start + 1..] {
-        if c == 0 { if v == "ENDSEC" { break; } ents.push((v, vec![])); } else if let Some(e) = ents.last_mut() { e.1.push((c, v)); }
-    }
-    let num = |e: &[(i32, &str)], code: i32| e.iter().find(|x| x.0 == code).and_then(|x| x.1.parse::<f64>().ok());
-    let mut meshes: BTreeMap<String, Vec<MeshFace>> = BTreeMap::new();
-    let mut footprints: Vec<(String, Vec<P2>, f64, f64)> = vec![];
-    let mut other: BTreeMap<String, usize> = BTreeMap::new();
-    let mut i = 0;
-    while i < ents.len() {
-        let (kind, e) = (&ents[i].0, &ents[i].1);
-        let layer = e.iter().find(|x| x.0 == 8).map_or("0", |x| x.1).to_string();
-        match *kind {
-            "3DFACE" => {
-                let p = |k: i32| -> Option<V3> { Some([num(e, 10 + k)? * sc, num(e, 20 + k)? * sc, num(e, 30 + k).unwrap_or(0.0) * sc]) };
-                let mut v: Vec<V3> = [0, 1, 2, 3].iter().filter_map(|k| p(*k)).collect();
-                v.dedup_by(|a, b| mesh::dist(*a, *b) < 1e-9);
-                if v.len() >= 3 && mesh::dist(v[0], *v.last().unwrap()) < 1e-9 { v.pop(); }
-                if v.len() >= 3 { meshes.entry(layer).or_default().push(MeshFace { outer: v, holes: vec![] }); }
-            }
-            "LWPOLYLINE" => {
-                let closed = num(e, 70).unwrap_or(0.0) as i64 & 1 == 1;
-                let xs: Vec<f64> = e.iter().filter(|x| x.0 == 10).filter_map(|x| x.1.parse().ok()).collect();
-                let ys: Vec<f64> = e.iter().filter(|x| x.0 == 20).filter_map(|x| x.1.parse().ok()).collect();
-                let pts: Vec<P2> = xs.iter().zip(&ys).map(|(x, y)| [x * sc, y * sc]).collect();
-                if closed && pts.len() >= 3 { footprints.push((layer, pts, num(e, 38).unwrap_or(0.0) * sc, num(e, 39).unwrap_or(0.0) * sc)); } else { *other.entry("open LWPOLYLINE".into()).or_default() += 1; }
-            }
-            "POLYLINE" => {
-                let flags = num(e, 70).unwrap_or(0.0) as i64;
-                let thick = num(e, 39).unwrap_or(0.0) * sc;
-                let mut pts: Vec<V3> = vec![];
-                let mut j = i + 1;
-                while j < ents.len() && ents[j].0 == "VERTEX" { let v = &ents[j].1; pts.push([num(v, 10).unwrap_or(0.0) * sc, num(v, 20).unwrap_or(0.0) * sc, num(v, 30).unwrap_or(0.0) * sc]); j += 1; }
-                if j < ents.len() && ents[j].0 == "SEQEND" { j += 1; }
-                i = j;
-                if flags & (16 | 64) != 0 { *other.entry("polygon/polyface mesh POLYLINE".into()).or_default() += 1; continue; }
-                if layer.starts_with("SC_PLAN") || layer.starts_with("SC_SHEET") { continue; }
-                if flags & 1 == 1 && pts.len() >= 3 { footprints.push((layer, pts.iter().map(|p| [p[0], p[1]]).collect(), pts[0][2], thick)); } else { *other.entry("open POLYLINE".into()).or_default() += 1; }
-                continue;
-            }
-            "LINE" | "TEXT" | "MTEXT" if layer.starts_with("SC_PLAN") || layer.starts_with("SC_SHEET") => {}
-            "INSERT" if layer.starts_with("SC_SHEET") => {}
-            k => *other.entry(k.to_string()).or_default() += 1,
-        }
-        i += 1;
-    }
-    let mut imp = Imported::default();
-    let mut used = HashSet::new();
-    for (layer, faces) in meshes {
-        let (id, ext) = match layer.strip_prefix("SC3D_").and_then(|r| r.rsplit_once('_')) { Some((id, _role)) => (id.to_string(), layer.clone()), None => (super::sanitize(&layer), layer.clone()) };
-        fid.triangles += faces.iter().map(|f| f.outer.len() - 2).sum::<usize>();
-        if let Some(o) = imp.objects.iter_mut().find(|o| o.id == id) { if let Kind::Mesh { faces: fs, .. } = &mut o.kind { fs.extend(faces); continue; } }
-        used.insert(id.clone());
-        imp.objects.push(super::mesh_object(id.clone(), id, name, Format::Dxf, ext, faces, 1.0, "imported"));
-    }
-    for (k, (layer, pts, z, thick)) in footprints.into_iter().enumerate() {
-        if solarcraft_geometry::poly::ring_area(&pts).abs() < 0.5 { *other.entry("closed polylines under 0.5 m²".into()).or_default() += 1; continue; }
-        let h = if thick > 0.0 { thick } else { default_h };
-        if thick <= 0.0 { fid.note(format!("closed polylines without thickness became flat-roofed buildings {default_h} m high; adjust heights and roofs")); }
-        let mut id = format!("dxf-fp-{}", k + 1);
-        while !used.insert(id.clone()) { id.push('_'); }
-        imp.objects.push(Object { id: id.clone(), name: format!("{layer} footprint {}", k + 1), layer: "imported".into(), kind: Kind::Building { footprint: pts, base_z: z, eave_height: h, roof: Roof::Flat, openings: vec![] }, hidden: false, properties: Default::default(), source: Some(Source { format: "dxf".into(), file: name.into(), external_id: format!("{layer}#{}", k + 1), local_geometry: false }) });
-    }
-    for (k, n) in other { fid.lost(format!("{n} × {k}")); }
-    fid.georeference = "none (DXF has no georeference); the scene keeps its own".into();
-    imp.fidelity = fid;
-    Ok(imp)
-}
+mod read;
+pub use read::import;

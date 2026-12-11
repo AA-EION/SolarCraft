@@ -5,11 +5,11 @@
 //! |---|---|---|---|
 //! | glTF 2.0 / GLB | yes | yes | node names + `extras.solarcraft` (lossless round trip) |
 //! | Wavefront OBJ | yes | yes | `o` names + `# solarcraft` comments (lossless round trip) |
-//! | DXF R12 (AutoCAD) | 3D faces + hidden-line plan + modules/strings + dimension texts | 3DFACE, closed (LW)POLYLINE footprints | layer names `SC3D_<id>_<ROLE>` |
+//! | DXF R12 (AutoCAD) | 3D faces + hidden-line plan + modules/strings + dimension texts | ASCII R12-R2000+: 3DFACE, (LW)POLYLINE, polyface/polygon mesh, MESH, nested INSERT blocks, $INSUNITS | layer names `SC3D_<id>_<ROLE>` |
 //! | IFC4 (Revit, ArchiCAD, BlenderBIM) | spatial tree, IfcRoof/IfcWall/IfcSlab/IfcSolarDevice…, Pset_SolarCraft | tessellated, faceted-brep and extruded geometry | `Tag` + deterministic `GlobalId` + `Pset_SolarCraft` |
 //! | IngeTrazo `.igz` (format 1) | groups with `uid`, layers, IFC tags, datum | groups, prototypes/instances, loose faces | group `uid` + `ext.solarcraft` |
 //! | COLLADA 1.4.1 `.dae` | triangulated, Z_UP, meter, materials by object class | no | node names |
-//! | CityGML 2.0/3.0 LoD2 `.gml` | no | buildings (roof, wall, ground surfaces), UTM/EPSG georeference | `gml:id` as external id, `citygml:*` properties |
+//! | CityGML 2.0/3.0 `.gml` | no | LoD1-LoD3 buildings and parts (roof, wall, ground surfaces, windows/doors as keep-outs), UTM/EPSG georeference | `gml:id` as external id, `citygml:*` properties |
 //! | OpenStreetMap `.osm` XML | no | building ways/multipolygons (height, levels, roof:shape) | `way/<id>` as external id |
 //! | SolarCraft scene JSON | yes | yes | exact |
 //!

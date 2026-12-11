@@ -680,6 +680,11 @@ fn extras_issues(p: &Project, push: &mut Push) {
                 "No grid-forming device (battery inverter, hybrid inverter or integrated system) can supply the outage, so PV cannot operate in it. Set plant_extras.backup.require_grid_forming to model the lost PV energy.".into());
         }
     }
+    for (i, r) in p.library.pinned_categories.iter().enumerate() {
+        if !crate::pinned::valid(r) { push("PINNED_RECORD_INVALID", Severity::Error, format!("/library/pinned_categories/{i}"), "A pinned category record needs a known kind and an id equal to its record's id.".into()); }
+        if p.library.pinned_categories[..i].iter().any(|o| o.kind == r.kind && o.id == r.id) { push("PINNED_RECORD_DUPLICATE", Severity::Error, format!("/library/pinned_categories/{i}"), "A kind and id can be pinned only once.".into()); }
+    }
+    for f in crate::pinned::check_protection(p) { push(f.code, Severity::Warning, f.pointer, f.message); }
     for (i, inv) in p.library.inverters.iter().enumerate() {
         if inv.voltage_efficiency.as_ref().is_some_and(|v| !v.valid()) {
             push("INVERTER_VOLTAGE_EFFICIENCY", Severity::Error, format!("/library/inverters/{i}/voltage_efficiency"), "Voltage-dependent efficiency needs one to three curves with ascending DC voltage, ascending load fractions and efficiencies from 0 to 1.".into());
@@ -698,7 +703,23 @@ fn extras_issues(p: &Project, push: &mut Push) {
             push("BATTERY_CELL_MODEL_BANKS", Severity::Warning, format!("/library/batteries/{i}/cell_model"), "Cell models apply fully to a single battery group; with several groups only their power limits and ageing apply.".into());
         }
     }
+    if p.plant_extras.network.as_ref().is_some_and(|n| !n.valid()) {
+        push("TRANSFORMER_NETWORK", Severity::Error, "/plant_extras/network".into(), "Check the transformer network data: impedance voltage 1-25 %, X/R 0.5-50, voltages, short-circuit power, inverter fault current 1-2.5 pu and c_max 1.0-1.2.".into());
+    }
     if let Some(st) = &p.storage {
+        if st.strategy.effects.as_ref().is_some_and(|e| !e.valid()) {
+            push("BATTERY_EFFECTS", Severity::Error, "/storage/strategy/effects".into(), "Check the battery temperature, calendar-ageing and RC parameters against their documented ranges.".into());
+        }
+        if st.strategy.effects.as_ref().is_some_and(|e| e.rc.is_some()) && !p.library.battery(&st.battery_id).is_some_and(|b| matches!(b.cell_model, Some(crate::cellmodel::CellModel::Ecm(_)))) {
+            push("BATTERY_EFFECTS_RC", Severity::Warning, "/storage/strategy/effects/rc".into(), "The RC element only acts together with the equivalent-circuit (ecm) cell model.".into());
+        }
+        if st.strategy.dc_bus.as_ref().is_some_and(|b| !b.valid()) || (st.strategy.dc_bus.is_some() && st.strategy.charge_controller.is_none()) {
+            push("DC_BUS_CONVERTER", Severity::Error, "/storage/strategy/dc_bus".into(), "A DC bus converter needs a valid efficiency and power limit and at least one charge controller.".into());
+        }
+        if st.strategy.extra_charge_controllers.iter().any(|c| !c.valid() || !crate::derive::electrical(p).inverters.iter().any(|u| u.id == c.unit_id))
+            || (!st.strategy.extra_charge_controllers.is_empty() && st.strategy.charge_controller.is_none()) {
+            push("CHARGE_CONTROLLER", Severity::Error, "/storage/strategy/extra_charge_controllers".into(), "Each additional charge controller needs a valid efficiency and current limit, an existing inverter unit, and a first charge controller must be set.".into());
+        }
         if let Some(cc) = &st.strategy.charge_controller {
             let unit_ok = crate::derive::electrical(p).inverters.iter().any(|u| u.id == cc.unit_id);
             if !cc.valid() || !unit_ok || !matches!(st.coupling, Coupling::AcCoupled { .. } | Coupling::Integrated) || !p.additional_storage.is_empty()

@@ -246,6 +246,23 @@ impl VoltageEfficiency {
                 && c.curve.windows(2).all(|w| w[1][0] > w[0][0]) && c.curve.iter().all(|k| k[0] > 0.0 && (0.0..=1.0).contains(&k[1])))
     }
 
+    /// Curves from the CEC/Sandia inverter test: efficiencies at the load fractions 10, 20, 30, 50, 75 and
+    /// 100 % of the rated AC power for the minimum, nominal and maximum MPP voltage. `pac_over_pdc_nominal`
+    /// is the rated AC power over the DC power the efficiency curve's load axis refers to
+    /// (`InverterSpec::pdc_nominal_w`), so the AC load fractions become DC load fractions
+    /// `f * P_ac / (eta * P_dc,nominal)`.
+    pub fn from_cec_test(voltages: [f64; 3], efficiencies: [[f64; 6]; 3], pac_over_pdc_nominal: f64) -> Option<Self> {
+        const LOAD: [f64; 6] = [0.1, 0.2, 0.3, 0.5, 0.75, 1.0];
+        let curves: Vec<VoltageCurve> = voltages.iter().zip(&efficiencies).map(|(&v_dc, eta)| {
+            let mut curve: Vec<[f64; 2]> = LOAD.iter().zip(eta).filter(|(_, e)| **e > 0.0).map(|(f, e)| [f * pac_over_pdc_nominal / e, *e]).collect();
+            curve.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            curve.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9);
+            VoltageCurve { v_dc, curve }
+        }).collect();
+        let result = Self { curves };
+        result.valid().then_some(result)
+    }
+
     /// Efficiency at a load fraction and a DC voltage.
     pub fn efficiency(&self, load: f64, v_dc: f64) -> f64 {
         let at = |c: &VoltageCurve| curve_efficiency(&c.curve, load);
@@ -637,6 +654,10 @@ pub struct Library {
     pub battery_inverters: Vec<BatteryInverterSpec>,
     #[serde(default)]
     pub generators: Vec<GeneratorSpec>,
+    /// Category records (trackers, mounting systems, protection devices, cables, thermal
+    /// equipment) pinned from the user library; see `pinned.rs`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_categories: Vec<crate::pinned::PinnedRecord>,
 }
 
 impl Library {
@@ -651,7 +672,7 @@ impl Library {
             catalog_ref: None, voc_initial_increase: None, requires_transformer_inverter: false, nameplate_w: None, description: String::new(), max_series_fuse_a: None, iam: None,
         };
         m.fit().expect("generic module fits");
-        Library { modules: vec![m], inverters: vec![], batteries: vec![], battery_inverters: vec![], generators: vec![] }
+        Library { modules: vec![m], inverters: vec![], batteries: vec![], battery_inverters: vec![], generators: vec![], pinned_categories: vec![] }
     }
     pub fn module(&self, id: &str) -> Option<&ModuleSpec> { self.modules.iter().find(|m| m.id == id) }
     pub fn inverter(&self, id: &str) -> Option<&InverterSpec> { self.inverters.iter().find(|i| i.id == id) }

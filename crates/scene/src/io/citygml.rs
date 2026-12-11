@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CityGML 2.0 / 3.0 building import, level of detail 2 (INT-007).
+//! CityGML 2.0 / 3.0 building import, LoD1 to LoD3 (INT-007).
+//!
+//! LoD1 (block solids), LoD2 and LoD3 (roof/wall surfaces; windows and doors are kept out of the shading
+//! mesh and roof windows become keep-out holes in the roof face) are read, the highest per building;
+//! `BuildingPart`s become objects of their own (`citygml:part_of`). The LoD2 description follows.
 //!
 //! Each `bldg:Building` (and `BuildingPart`) becomes one imported mesh object. Its faces are the
 //! `gml:Polygon`s found under the LoD2 geometry (`lod2MultiSurface`, `lod2Solid`, …) of its
@@ -106,19 +110,52 @@ fn polygon(n: Node, skipped: &mut usize) -> Option<Poly> {
 }
 
 /// Polygons below `n`, resolving `xlink:href` members through `ids`, not entering nested buildings.
-fn collect_polys<'a, 'b>(n: Node<'a, 'b>, ids: &HashMap<&'a str, Node<'a, 'b>>, lod2_only: bool, out: &mut Vec<Node<'a, 'b>>, depth: u32) {
+fn collect_polys<'a, 'b>(n: Node<'a, 'b>, ids: &HashMap<&'a str, Node<'a, 'b>>, lod: Option<&str>, out: &mut Vec<Node<'a, 'b>>, depth: u32) {
     for c in elems(n) {
         match local(&c) {
-            "Building" | "BuildingPart" => continue,
-            "Polygon" => { if !lod2_only || c.ancestors().any(|a| local(&a).starts_with("lod2")) { out.push(c); } }
+            "Building" | "BuildingPart" | "opening" | "Window" | "Door" => continue,
+            "Polygon" => { if lod.is_none_or(|l| c.ancestors().any(|a| local(&a).starts_with(l))) { out.push(c); } }
             _ => {
                 if let Some(h) = c.attributes().find(|a| a.name() == "href").map(|a| a.value().trim_start_matches('#')) {
-                    if depth < 4 && c.ancestors().any(|a| local(&a).starts_with("lod2")) { if let Some(t) = ids.get(h) { if local(t) == "Polygon" { out.push(*t); } else { collect_polys(*t, ids, false, out, depth + 1); } } }
+                    if depth < 4 && lod.is_none_or(|l| c.ancestors().any(|a| local(&a).starts_with(l))) { if let Some(t) = ids.get(h) { if local(t) == "Polygon" { out.push(*t); } else { collect_polys(*t, ids, None, out, depth + 1); } } }
                 }
-                collect_polys(c, ids, lod2_only, out, depth);
+                collect_polys(c, ids, lod, out, depth);
             }
         }
     }
+}
+
+/// Polygons of one window or door at the given LoD (resolving xlink members).
+fn collect_polys_under<'a, 'b>(w: Node<'a, 'b>, ids: &HashMap<&'a str, Node<'a, 'b>>, pre: &str, out: &mut Vec<Node<'a, 'b>>) {
+    for c in w.descendants().filter(Node::is_element) {
+        if local(&c) == "Polygon" && c.ancestors().any(|a| local(&a).starts_with(pre)) { out.push(c); }
+        if let Some(h) = c.attributes().find(|a| a.name() == "href").map(|a| a.value().trim_start_matches('#')) {
+            if c.ancestors().any(|a| local(&a).starts_with(pre)) { if let Some(t) = ids.get(h) { if local(t) == "Polygon" { out.push(*t); } } }
+        }
+    }
+}
+
+/// Opening polygons lying in a roof face become holes in it (keep-outs for module placement).
+fn cut_roof_holes(roofs: &mut [MeshFace], opens: &[Vec<V3>]) -> usize {
+    let mut n_cut = 0;
+    for o in opens {
+        for r in roofs.iter_mut() {
+            let n = mesh::normal(&r.outer);
+            if n.iter().all(|c| c.abs() < 1e-9) { continue; }
+            if o.iter().any(|p| dot(sub(*p, r.outer[0]), n).abs() > 0.05) { continue; }
+            let d = if n[0].abs() >= n[1].abs() && n[0].abs() >= n[2].abs() { 0 } else if n[1].abs() >= n[2].abs() { 1 } else { 2 };
+            let pr = |p: &V3| -> [f64; 2] { match d { 0 => [p[1], p[2]], 1 => [p[0], p[2]], _ => [p[0], p[1]] } };
+            let outer: Vec<[f64; 2]> = r.outer.iter().map(pr).collect();
+            let ring: Vec<[f64; 2]> = o.iter().map(pr).collect();
+            if !ring.iter().all(|p| solarcraft_geometry::poly::point_in_ring(*p, &outer)) { continue; }
+            let c = [ring.iter().map(|p| p[0]).sum::<f64>() / ring.len() as f64, ring.iter().map(|p| p[1]).sum::<f64>() / ring.len() as f64];
+            if r.holes.iter().any(|h| solarcraft_geometry::poly::point_in_ring(c, &h.iter().map(pr).collect::<Vec<_>>())) { break; }
+            r.holes.push(o.clone());
+            n_cut += 1;
+            break;
+        }
+    }
+    n_cut
 }
 
 struct Surf { role: &'static str, poly: Poly }
@@ -138,39 +175,63 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
     let geographic = matches!(code, Some(4326 | 4258 | 4979 | 4937 | 4269));
     let mut fid = Fidelity { format: Format::Gml.name().into(), direction: "import".into(), units: "m".into(), ..Default::default() };
     fid.axes = "x east, y north, z up".into();
-    fid.note(format!("CityGML {version}, level of detail 2 buildings"));
+    fid.note(format!("CityGML {version}"));
     let mut skipped_rings = 0usize;
     // Collect buildings (parts are separate objects).
-    struct B { id: String, name: String, class: String, surfaces: Vec<Surf> }
+    struct B { id: String, name: String, class: String, parent: Option<String>, lod: u8, surfaces: Vec<Surf>, openings: Vec<(bool, Poly)> }
     let mut buildings: Vec<B> = vec![];
-    let (mut no_lod2, mut unknown_surface) = (0usize, 0usize);
+    let (mut no_geom, mut unknown_surface) = (0usize, 0usize);
+    let mut lod_count = [0usize; 4];
     for (k, b) in doc.descendants().filter(|n| n.is_element() && matches!(local(n), "Building" | "BuildingPart")).enumerate() {
         let gid = b.attributes().find(|a| a.name() == "id").map_or_else(|| format!("building-{}", k + 1), |a| a.value().to_string());
+        let is_mine = |n: &Node| n.ancestors().find(|a| matches!(local(a), "Building" | "BuildingPart")) == Some(b);
+        let owned: Vec<Node> = b.descendants().filter(|n| n.is_element() && SURFACES.contains(&local(n))).filter(is_mine).collect();
         let mut surfaces = vec![];
-        // Thematic surfaces owned by this building (not by a nested part).
-        let owned: Vec<Node> = b.descendants().filter(|n| n.is_element() && SURFACES.contains(&local(n)))
-            .filter(|n| n.ancestors().find(|a| matches!(local(a), "Building" | "BuildingPart")) == Some(b)).collect();
-        for s in &owned {
-            let mut polys = vec![];
-            collect_polys(*s, &ids, true, &mut polys, 0);
-            let role = match local(s) { "RoofSurface" => "roof", "GroundSurface" | "OuterFloorSurface" => "floor", _ => "wall" };
-            for p in polys { if let Some(poly) = polygon(p, &mut skipped_rings) { surfaces.push(Surf { role, poly }); } }
+        let mut openings: Vec<(bool, Poly)> = vec![];
+        let mut used_lod = 0u8;
+        // Highest level of detail with geometry: thematic surfaces first, else a bare solid or surface.
+        for lod in [3u8, 2, 1] {
+            let pre = format!("lod{lod}");
+            for s in &owned {
+                let mut polys = vec![];
+                collect_polys(*s, &ids, Some(&pre), &mut polys, 0);
+                let role = match local(s) { "RoofSurface" => "roof", "GroundSurface" | "OuterFloorSurface" => "floor", _ => "wall" };
+                for p in polys { if let Some(poly) = polygon(p, &mut skipped_rings) { surfaces.push(Surf { role, poly }); } }
+                // Windows and doors (`opening`, `Window`, `Door`) of this surface.
+                for w in s.descendants().filter(|n| n.is_element() && matches!(local(n), "Window" | "Door")) {
+                    let mut wp = vec![];
+                    collect_polys_under(w, &ids, &pre, &mut wp);
+                    for p in wp { if let Some(poly) = polygon(p, &mut skipped_rings) { openings.push((role == "roof", poly)); } }
+                }
+            }
+            if surfaces.is_empty() {
+                let mut polys = vec![];
+                collect_polys(b, &ids, Some(&pre), &mut polys, 0);
+                polys.dedup_by(|a, c| a == c);
+                for p in polys { if let Some(poly) = polygon(p, &mut skipped_rings) { surfaces.push(Surf { role: if lod == 1 { "solid" } else { "other" }, poly }); } }
+            }
+            if !surfaces.is_empty() { used_lod = lod; break; }
+            openings.clear();
         }
         if surfaces.is_empty() {
-            let mut polys = vec![];
-            collect_polys(b, &ids, true, &mut polys, 0);
-            polys.dedup_by(|a, c| a == c);
-            for p in polys { if let Some(poly) = polygon(p, &mut skipped_rings) { surfaces.push(Surf { role: "other", poly }); } }
+            // A container whose geometry lives in its parts is not an error.
+            if !b.descendants().any(|n| n != b && n.is_element() && matches!(local(&n), "BuildingPart" | "Building")) { no_geom += 1; }
+            continue;
         }
-        if surfaces.is_empty() { no_lod2 += 1; continue; }
+        lod_count[used_lod as usize] += 1;
         unknown_surface += surfaces.iter().filter(|s| s.role == "other").count();
-        buildings.push(B { id: gid, name: text_of(b, "name").unwrap_or("").to_string(), class: text_of(b, "class").or_else(|| text_of(b, "function")).unwrap_or("").to_string(), surfaces });
+        let parent = b.ancestors().skip(1).find(|a| matches!(local(a), "Building" | "BuildingPart")).and_then(|a| a.attributes().find(|x| x.name() == "id").map(|x| x.value().to_string()));
+        buildings.push(B { id: gid, name: text_of(b, "name").unwrap_or("").to_string(), class: text_of(b, "class").or_else(|| text_of(b, "function")).unwrap_or("").to_string(), parent, lod: used_lod, surfaces, openings });
     }
-    if buildings.is_empty() { return Err("no Building with LoD2 geometry (lod2MultiSurface / lod2Solid) found".into()); }
-    if no_lod2 > 0 { fid.lost(format!("{no_lod2} buildings without LoD2 geometry")); }
+    if buildings.is_empty() { return Err("no Building with LoD1, LoD2 or LoD3 geometry (lodNSolid / lodNMultiSurface) found".into()); }
+    fid.note(format!("buildings read at the highest level of detail present: {} × LoD3, {} × LoD2, {} × LoD1", lod_count[3], lod_count[2], lod_count[1]));
+    if lod_count[1] > 0 { fid.note("LoD1 block solids: horizontal faces at the top become the roof (flat), the rest walls and floor"); }
+    if no_geom > 0 { fid.lost(format!("{no_geom} buildings without LoD1-3 geometry")); }
     if skipped_rings > 0 { fid.lost(format!("{skipped_rings} degenerate or malformed rings")); }
-    if unknown_surface > 0 { fid.note(format!("{unknown_surface} polygons of a bare LoD2 solid have no roof/wall class; they are imported as plain faces and no roof faces are listed for them")); }
-    for what in ["lod1Solid", "lod3MultiSurface", "lod3Solid", "lod4Solid", "Window", "Door", "textureMap", "ParameterizedTexture", "GenericAttribute"] {
+    if unknown_surface > 0 { fid.note(format!("{unknown_surface} polygons of a bare LoD2/LoD3 solid have no roof/wall class; they are imported as plain faces and no roof faces are listed for them")); }
+    let n_open: usize = buildings.iter().map(|b| b.openings.len()).sum();
+    if n_open > 0 { fid.note(format!("{n_open} window/door polygons are not part of the shading mesh (transparent); openings in roof surfaces are cut out of the roof face as keep-out holes")); }
+    for what in ["lod4Solid", "lod4MultiSurface", "textureMap", "ParameterizedTexture", "GenericAttribute"] {
         let n = doc.descendants().filter(|x| x.is_element() && local(x) == what).count();
         if n > 0 { fid.lost(format!("{n} × {what}")); }
     }
@@ -202,11 +263,19 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
     let mut imp = Imported { georef, ..Default::default() };
     let mut reoriented = 0usize;
     let mut used = std::collections::HashSet::new();
+    let mut roof_holes = 0usize;
     for (k, b) in buildings.into_iter().enumerate() {
         let mut roofs = vec![];
         let mut rest = vec![];
-        for s in b.surfaces {
+        let solid_top = b.surfaces.iter().filter(|s| s.role == "solid").flat_map(|s| s.poly.outer.pts.iter()).map(|p| conv(*p)[2]).fold(f64::MIN, f64::max);
+        for mut s in b.surfaces {
             let tr = |r: &Ring| -> Vec<V3> { r.pts.iter().map(|p| conv(*p)).collect() };
+            if s.role == "solid" {
+                // LoD1 block: horizontal faces at the top are the roof, the rest are walls and floor.
+                let pts = tr(&s.poly.outer);
+                let nz = mesh::normal(&pts)[2].abs();
+                s.role = if nz > 0.99 && pts.iter().all(|p| (p[2] - solid_top).abs() < 1e-3) { "roof" } else { "wall" };
+            }
             let mut face = MeshFace { outer: tr(&s.poly.outer), holes: s.poly.holes.iter().map(tr).collect() };
             if s.role == "roof" && mesh::normal(&face.outer)[2] < 0.0 {
                 face.outer.reverse();
@@ -222,6 +291,8 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
             };
             if s.role == "roof" { roofs.extend(faces); } else { rest.extend(faces); }
         }
+        let roof_opens: Vec<Vec<V3>> = b.openings.iter().filter(|(r, _)| *r).map(|(_, p)| p.outer.pts.iter().map(|q| conv(*q)).collect()).collect();
+        roof_holes += cut_roof_holes(&mut roofs, &roof_opens);
         let roof_count = roofs.len();
         let mut faces = roofs;
         faces.extend(rest);
@@ -234,11 +305,15 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
         let label = if b.name.is_empty() { b.id.clone() } else { b.name.clone() };
         let mut o = mesh_object(id, label, name, Format::Gml, b.id.clone(), faces, 1.0, "buildings");
         o.properties.insert("citygml:id".into(), b.id);
+        o.properties.insert("citygml:lod".into(), b.lod.to_string());
+        if let Some(p) = b.parent { o.properties.insert("citygml:part_of".into(), p); }
+        if !b.openings.is_empty() { o.properties.insert("citygml:openings".into(), b.openings.len().to_string()); }
         if !b.class.is_empty() { o.properties.insert("citygml:class".into(), b.class); }
         o.properties.insert("citygml:roof_faces".into(), (0..roof_count).map(|i| format!("f{i}")).collect::<Vec<_>>().join(","));
         o.properties.insert("citygml:roof_area_m2".into(), format!("{roof_area:.3}"));
         imp.objects.push(o);
     }
+    if roof_holes > 0 { fid.note(format!("{roof_holes} roof openings (windows) cut out of roof faces as keep-outs")); }
     if reoriented > 0 { fid.note(format!("{reoriented} roof faces pointed downward and were flipped to face up")); }
     imp.fidelity = fid;
     Ok(imp)
@@ -353,14 +428,48 @@ mod tests {
             <cityObjectMember><bldg:Building gml:id=\"b2\"><bldg:lod1Solid><gml:Solid/></bldg:lod1Solid></bldg:Building></cityObjectMember>\
             <lib>{}{}</lib></CityModel>", sq(0.0).replace("<gml:Polygon>", "<gml:Polygon gml:id=\"p1\">"), sq(3.0).replace("<gml:Polygon>", "<gml:Polygon gml:id=\"p2\">"));
         let imp = import(xml.as_bytes(), "x.gml").unwrap();
-        assert_eq!(imp.objects.len(), 1, "b2 has no LoD2 geometry");
+        assert_eq!(imp.objects.len(), 1, "b2 has no geometry");
         let crate::Kind::Mesh { faces, .. } = &imp.objects[0].kind else { panic!() };
         assert_eq!(faces.len(), 2);
         assert!(imp.georef.is_none());
         assert!(imp.fidelity.georeference.contains("no srsName"));
-        assert!(imp.fidelity.unsupported.iter().any(|u| u.contains("without LoD2")), "{:?}", imp.fidelity.unsupported);
+        assert!(imp.fidelity.unsupported.iter().any(|u| u.contains("without LoD1-3")), "{:?}", imp.fidelity.unsupported);
         assert_eq!(imp.objects[0].properties["citygml:roof_faces"], "");
         assert!(import(b"<a/>", "x.gml").is_err());
         assert!(import(b"not xml", "x.gml").is_err());
+    }
+
+    #[test]
+    fn lod1_block_lod3_windows_and_building_parts() {
+        let sq = |x0: f64, z0: f64, z1: f64| poly(&[[x0, 0.0, z0], [x0 + 4.0, 0.0, z0], [x0 + 4.0, 3.0, z1], [x0, 3.0, z1]]);
+        let wrap = |inner: &str| format!("<CityModel xmlns=\"http://www.opengis.net/citygml/2.0\" xmlns:bldg=\"http://www.opengis.net/citygml/building/2.0\" xmlns:gml=\"http://www.opengis.net/gml\">{inner}</CityModel>");
+        let ms = |lod: &str, polys: &[String]| format!("<bldg:{lod}MultiSurface><gml:MultiSurface>{}</gml:MultiSurface></bldg:{lod}MultiSurface>", polys.iter().map(|p| format!("<gml:surfaceMember>{p}</gml:surfaceMember>")).collect::<String>());
+        // LoD1: a 4 x 3 x 3 block as a solid; top is the roof.
+        let b = |z: f64| poly(&[[0.0, 0.0, z], [4.0, 0.0, z], [4.0, 3.0, z], [0.0, 3.0, z]]);
+        let w = |y: f64| poly(&[[0.0, y, 0.0], [4.0, y, 0.0], [4.0, y, 3.0], [0.0, y, 3.0]]);
+        let solid: String = [b(0.0), b(3.0), w(0.0), w(3.0)].iter().map(|p| format!("<gml:surfaceMember>{p}</gml:surfaceMember>")).collect();
+        let xml = wrap(&format!("<cityObjectMember><bldg:Building gml:id=\"blk\"><bldg:lod1Solid><gml:Solid><gml:exterior><gml:CompositeSurface>{solid}</gml:CompositeSurface></gml:exterior></gml:Solid></bldg:lod1Solid></bldg:Building></cityObjectMember>"));
+        let imp = import(xml.as_bytes(), "b.gml").unwrap();
+        assert_eq!(imp.objects[0].properties["citygml:lod"], "1");
+        assert_eq!(imp.objects[0].properties["citygml:roof_faces"], "f0");
+        // LoD3: roof with a roof window, wall with a door; both opening polygons stay out of the mesh.
+        let roof = poly(&[[0.0, 0.0, 3.0], [4.0, 0.0, 3.0], [4.0, 3.0, 3.0], [0.0, 3.0, 3.0]]);
+        let roof_win = poly(&[[1.0, 1.0, 3.0], [2.0, 1.0, 3.0], [2.0, 2.0, 3.0], [1.0, 2.0, 3.0]]);
+        let door = poly(&[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 2.0], [1.0, 0.0, 2.0]]);
+        let lod3 = format!("<bldg:Building gml:id=\"house\"><bldg:boundedBy><bldg:RoofSurface>{}<bldg:opening><bldg:Window>{}</bldg:Window></bldg:opening></bldg:RoofSurface></bldg:boundedBy>\
+            <bldg:boundedBy><bldg:WallSurface>{}<bldg:opening><bldg:Door>{}</bldg:Door></bldg:opening></bldg:WallSurface></bldg:boundedBy>\
+            <bldg:consistsOfBuildingPart><bldg:BuildingPart gml:id=\"annex\"><bldg:boundedBy><bldg:RoofSurface>{}</bldg:RoofSurface></bldg:boundedBy></bldg:BuildingPart></bldg:consistsOfBuildingPart></bldg:Building>",
+            ms("lod3", &[roof]), ms("lod3", &[roof_win]), ms("lod3", &[sq(0.0, 0.0, 0.0).replace("0 3 0", "0 0 0")]), ms("lod3", &[door]), ms("lod3", &[sq(10.0, 3.0, 3.0)]));
+        let imp = import(wrap(&format!("<cityObjectMember>{lod3}</cityObjectMember>")).as_bytes(), "h.gml").unwrap();
+        assert_eq!(imp.objects.len(), 2, "house + annex part");
+        let house = imp.objects.iter().find(|o| o.id == "house").unwrap();
+        assert_eq!(house.properties["citygml:lod"], "3");
+        assert_eq!(house.properties["citygml:openings"], "2");
+        let crate::Kind::Mesh { faces, .. } = &house.kind else { panic!() };
+        assert_eq!(faces.len(), 2, "roof + wall only: {faces:?}");
+        assert_eq!(faces[0].holes.len(), 1, "the roof window is a keep-out hole");
+        let annex = imp.objects.iter().find(|o| o.id == "annex").unwrap();
+        assert_eq!(annex.properties["citygml:part_of"], "house");
+        assert!(imp.fidelity.conversions.iter().any(|c| c.contains("window/door")), "{:?}", imp.fidelity.conversions);
     }
 }

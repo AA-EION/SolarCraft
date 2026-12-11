@@ -36,10 +36,10 @@ fn v<T: serde::Serialize>(x: &T) -> Value { serde_json::to_value(x).unwrap_or(Va
 pub const METHODS: &[&str] = &[
     "scene_get", "scene_edit", "scene_place_roof", "scene_bind", "scene_view", "scene_image", "scene_pick", "scene_svg", "scene_shading", "scene_export", "scene_import",
     "scene_library", "scene_rules", "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables",
-    "scene_import_dem", "terrain_horizon", "parse_coordinates", "scene_trace_plan", "scene_select", "scene_dxf_sheet",
+    "scene_import_dem", "terrain_horizon", "parse_coordinates", "scene_trace_plan", "scene_select", "scene_dxf_sheet", "single_line_get", "single_line_update", "single_line_render",
     "version", "ui_strings", "create_project", "get_project", "import_pvsol", "compare_pvsol", "set_fields", "set_mode", "validate", "fetch_weather_pvgis", "import_weather", "import_weather_years", "simulate_years", "yield_uncertainty", "offgrid_sizing", "import_horizon", "set_horizon", "set_albedo_monthly",
     "use_demo_weather", "set_roof", "photo_source", "photo_saved", "photo_layout", "add_module", "simulate", "explain", "export_report", "undo", "history",
-    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "weather_correct", "weather_correction_get", "weather_correction_revert", "weather_compare", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
+    "workflow_get", "workflow_set", "add_array", "cable_plan", "network_faults", "transformer_network", "design_schedule", "set_section", "add_equipment", "add_generic_storage_equipment", "import_load", "import_prices", "weather_correct", "weather_correction_get", "weather_correction_revert", "weather_compare", "stringing", "set_stringing", "bill_of_materials", "protection_devices", "phase_report", "results_summary", "results_hours",
     "cash_flow", "sensitivity", "size_debt", "create_variant", "list_variants", "apply_variant", "delete_variant", "compare_variants",
     "export_results", "results_channels", "results_heatmap", "results_environment", "iv_curves",
     "map_providers", "map_provider_set", "map_provider_remove", "map_tile_fetch", "map_tile",
@@ -49,7 +49,7 @@ pub const METHODS: &[&str] = &[
     "save_template", "list_templates", "delete_template", "create_from_template", "user_defaults", "set_user_defaults",
     "redo", "restore_backup", "recent_projects", "clear_recent_projects", "open_project", "example_projects",
     "autosave_session_open", "autosave_session_close", "autosave_tick", "recovery_list", "recovery_restore", "recovery_discard",
-    "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search",
+    "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search", "category_pin", "category_unpin", "category_pinned", "category_apply_tracker", "ev_vehicle_generics", "fleet_apply_vehicle", "catalog_compare", "shared_library_merge", "shared_library_resolve", "help_topics", "help_search", "help_topic", "update_check",
     "diagnostics", "diagnostics_errors", "diagnostics_clear_errors", "app_data_status", "app_data_migrate",
     "catalog_notifications", "consumption_list", "consumption_get", "consumption_import", "consumption_export", "consumption_delete", "consumption_apply", "consumption_monthly",
 ];
@@ -238,6 +238,12 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
             };
             app::planning::network_faults(&path(params, "file")?, studies, save)
         }
+        "transformer_network" => {
+            let project = app::get_project(&path(params, "file")?)?;
+            let peak = params.get("peak_ac_kw").and_then(Value::as_f64);
+            let study = solarcraft_engine::network::study(&project, peak).map_err(bad)?;
+            Ok(serde_json::to_value(study).unwrap_or(Value::Null))
+        }
         "design_schedule" => {
             let project = app::get_project(&path(params, "file")?)?;
             let routes: Vec<_> = project.scene.as_ref().into_iter().flat_map(|scene| &scene.fields).flat_map(|field| {
@@ -377,6 +383,9 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "parse_coordinates" => app::site_ops::parse_coordinates(params),
         "scene_trace_plan" => app::site_ops::trace_plan(&path(params, "file")?, params),
         "scene_select" => app::site_ops::select_modules(&path(params, "file")?, params),
+        "single_line_get" => app::single_line_ops::get(&path(params, "file")?, params),
+        "single_line_update" => app::single_line_ops::update(&path(params, "file")?, params),
+        "single_line_render" => app::single_line_ops::render(&path(params, "file")?, params),
         "scene_dxf_sheet" => app::site_ops::dxf_sheet(&path(params, "file")?, &path(params, "output")?, params.get("options").unwrap_or(&Value::Null)),
         "scene_get" => app::scene_ops::get(&path(params, "file")?),
         "scene_edit" => app::scene_ops::edit(&path(params, "file")?, arg(params, "edits")?, params.get("preview").and_then(Value::as_bool).unwrap_or(false)),
@@ -443,6 +452,30 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
             let hits = app::categories::search(&libraries_for(params), params.get("category").and_then(Value::as_str), params.get("query").and_then(Value::as_str).unwrap_or(""), params.get("filters").unwrap_or(&Value::Null), params.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize)?;
             Ok(json!({"items": hits}))
         }
+        "category_pin" => app::categories::pin(&lib_path(params), params.get("library_tag").and_then(Value::as_str).unwrap_or("local"), &path(params, "file")?, &s(params, "kind")?, &s(params, "id")?),
+        "category_unpin" => app::categories::unpin(&path(params, "file")?, &s(params, "kind")?, &s(params, "id")?),
+        "category_pinned" => app::categories::pinned(&path(params, "file")?),
+        "category_apply_tracker" => app::categories::apply_tracker(&path(params, "file")?, params.get("array").and_then(Value::as_u64).unwrap_or(0) as usize, &s(params, "tracker_id")?, params),
+        "ev_vehicle_generics" => if flag(params, "save") { app::categories::save_generic_ev_vehicles(&lib_path(params)) } else { Ok(json!({"vehicles": app::categories::generic_ev_vehicles()})) },
+        "fleet_apply_vehicle" => app::categories::apply_vehicle(&lib_path(params), &path(params, "file")?, params.get("group").and_then(Value::as_u64).unwrap_or(0) as usize, &s(params, "vehicle_id")?, params.get("daily_km").and_then(Value::as_f64)),
+        "catalog_compare" => {
+            let family = s(params, "family")?;
+            let items: Vec<(String, Option<i64>)> = match (params.get("items"), params.get("ids")) {
+                (Some(list), _) => list.as_array().ok_or_else(|| bad("'items' must be an array of {id, version?}"))?.iter().map(|x| Ok((s(x, "id")?, x.get("version").and_then(Value::as_i64)))).collect::<Result<_, AppError>>()?,
+                (None, Some(ids)) => ids.as_array().ok_or_else(|| bad("'ids' must be an array of ids"))?.iter().map(|x| x.as_str().map(|i| (i.to_string(), None)).ok_or_else(|| bad("'ids' must be an array of ids"))).collect::<Result<_, _>>()?,
+                _ => return Err(bad("give 'ids' or 'items' (2 to 6 records)")),
+            };
+            app::compare::compare(params.get("source").and_then(Value::as_str).unwrap_or("catalog"), &cat_path(params), &lib_path(params), &family, &items)
+        }
+        "shared_library_merge" | "shared_library_resolve" => {
+            let libs: Vec<(String, PathBuf)> = app::shared_library::configured_libraries().into_iter().map(|l| (l.tag, l.path)).collect();
+            let resolve = method == "shared_library_resolve";
+            app::library_merge::merge(&lib_path(params), &libs, &s(params, "kind")?, &s(params, "id")?, params.get("choices").unwrap_or(&Value::Null), resolve || flag(params, "apply"))
+        }
+        "help_topics" => Ok(app::help::topics()),
+        "help_search" => app::help::search(&s(params, "query")?, params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize),
+        "help_topic" => app::help::topic(&s(params, "id")?, params.get("section").and_then(Value::as_str)),
+        "update_check" => app::help::update_check(params.get("url").and_then(Value::as_str), flag(params, "confirm_network"), env!("CARGO_PKG_VERSION")),
         // Diagnostics and app data (CAT-012).
         "diagnostics" => app::diagnostics::bundle(&path(params, "output")?, &app::diagnostics::BundleOptions {
             project: opt_path(params, "file"), include_customer_data: flag(params, "include_customer_data"), overwrite: flag(params, "overwrite"),

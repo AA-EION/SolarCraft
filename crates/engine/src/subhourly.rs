@@ -8,14 +8,22 @@
 //! hourly values (`solarcraft_pv::minute`, hourly means preserved exactly). Both runs share every
 //! simplification, so their difference isolates the effect of the time resolution.
 //!
-//! What the check does not do: storage strategies (delayed or maintenance charging, optimised
+//! With `full_ledger` the complete grid-connected energy ledger of the engine (`energy::dispatch_bus`:
+//! delayed and maintenance charging, peak shaving, grid charging, backup reserve, DC-coupled and
+//! multi-group stages, transformer, inverter conversion and clipping) is also run at the sub-hourly
+//! step and aggregated back to hours (see [`full_ledger`]).
+//!
+//! What the simplified check does not do: storage strategies (delayed or maintenance charging, optimised
 //! dispatch, peak shaving, grid charging, backup reserve), DC-coupled conversion stages and
-//! EV/heating control run only in the hourly engine. Batteries are one aggregate of the banks with
+//! EV/heating control run only in the hourly engine (or in the full ledger). Batteries are one aggregate of the banks with
 //! the cells' round-trip efficiency, the SOC window, the cell power limits and the AC converter limit.
 //! Minute PV is the hourly AC output scaled by the minute-to-hour irradiance ratio and clipped at the
 //! plant AC rating; hours without sun are repeated. Loads are repeated or interpolated (hourly
 //! energy preserved).
 use serde::{Deserialize, Serialize};
+use crate::energy::{self, EnergyResult, UnitInput};
+use crate::wiring::{Delivery, Routed};
+use solarcraft_model::equipment::BatterySpec;
 use solarcraft_model::plant::{Coupling, FeedIn};
 use solarcraft_model::simmodels::SubHourly;
 use solarcraft_model::Project;
@@ -61,6 +69,9 @@ pub struct SubHourlyResult {
     pub engine_self_consumption_rate: f64,
     pub engine_autarky: f64,
     pub notes: Vec<String>,
+    /// Full storage ledger at the sub-hourly step against the hourly engine (`full_ledger`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerComparison>,
 }
 
 struct Battery { capacity_wh: f64, min_wh: f64, max_wh: f64, p_charge_w: f64, p_discharge_w: f64, eta_c: f64, eta_d: f64, start_wh: f64 }
@@ -210,7 +221,7 @@ pub(crate) fn run(p: &Project, w: &Weather, cfg: &SubHourly, pv_ac_w: &[f32], lo
         delta_self_consumption_pts: (sub.self_consumption_rate - hourly.self_consumption_rate) * 100.0,
         delta_autarky_pts: (sub.autarky - hourly.autarky) * 100.0,
         hourly, sub_hourly: sub, extra_clipping_kwh: extra_clipping_wh / 1000.0,
-        engine_self_consumption_rate: engine.0, engine_autarky: engine.1, notes,
+        engine_self_consumption_rate: engine.0, engine_autarky: engine.1, notes, ledger: None,
     })
 }
 
@@ -255,6 +266,51 @@ mod tests {
     }
 
     #[test]
+    fn a_dilated_run_over_constant_hours_reproduces_the_hourly_ledger() {
+        use solarcraft_model::equipment::{BatteryInverterSpec, InverterSpec};
+        use solarcraft_model::plant::{BatteryModel, EnergyUse, GridService, Storage};
+        let mut p = Project::new("d", "D", 47.0, 8.0);
+        let mut battery = BatterySpec::generic_lfp(6.0);
+        battery.self_discharge_pct_per_month = 3.0;
+        battery.p_charge_max_kw = 2.0;
+        battery.p_discharge_max_kw = 2.0;
+        let id = battery.id.clone();
+        p.library.batteries.push(battery);
+        let mut bi = BatteryInverterSpec::generic(4.0);
+        bi.id = "ac".into();
+        p.library.battery_inverters.push(bi);
+        p.storage = Some(Storage {
+            battery_id: id, units: 1, coupling: Coupling::AcCoupled { battery_inverter_id: "ac".into() }, model: BatteryModel::Simple,
+            soc_min_pct: 10.0, soc_max_pct: 100.0, initial_soc_pct: 40.0, backup_reserve_pct: 0.0, grid_services_pct: 0.0,
+            charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
+            grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None,
+            timed_charge: None, timed_discharge: None, strategy: Default::default(),
+        });
+        let inv = InverterSpec::generic(3.0);
+        let pv = [4000.0, 3500.0, 600.0, 0.0, 0.0, 2500.0, 3000.0, 0.0];
+        let load = [700.0, 900.0, 1200.0, 1500.0, 800.0, 600.0, 500.0, 1800.0];
+        let hours: Vec<u32> = (0..8).collect();
+        let unit = |dc: Vec<f64>| UnitInput { id: "pv", spec: &inv, v_dc: dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect(), dc_w: dc };
+        let hourly = energy::dispatch(&p, &[unit(pv.to_vec())], &load, &hours, 1.0).unwrap();
+        // Two half-hour steps per hour with the same power.
+        let twice = |v: &[f64]| -> Vec<f64> { v.iter().flat_map(|x| [*x, *x]).collect() };
+        let mut dilated = p.clone();
+        for b in &mut dilated.library.batteries { dilate(b, 0.5); }
+        let steps_hours: Vec<u32> = hours.iter().flat_map(|h| [*h, *h]).collect();
+        let ac = Delivery { fixed_pct: 0.0, hourly_pct: None, availability: 1.0 };
+        let vehicles = energy::VehiclePower { step_h: 0.5, ..Default::default() };
+        let sub = energy::dispatch_bus(&dilated, &[unit(twice(&pv))], &twice(&load), &steps_hours, ac, vehicles, &Routed::default()).unwrap();
+        let total = |v: &[f32], scale: f64| v.iter().map(|x| f64::from(*x)).sum::<f64>() * scale;
+        for (name, a, b) in [("import", &hourly.flows.import, &sub.flows.import), ("export", &hourly.flows.export, &sub.flows.export),
+            ("charge", &hourly.flows.batt_charge, &sub.flows.batt_charge), ("discharge", &hourly.flows.batt_discharge, &sub.flows.batt_discharge)] {
+            let (x, y) = (total(a, 1.0), total(b, 0.5));
+            assert!((x - y).abs() < 1e-3 * x.max(1.0), "{name}: {x} vs {y}");
+        }
+        // State of charge at the end of each hour agrees too.
+        for k in 0..8 { assert!((hourly.flows.soc_pct[k] - sub.flows.soc_pct[2 * k + 1]).abs() < 1e-2, "hour {k}: {} vs {} (half {})", hourly.flows.soc_pct[k], sub.flows.soc_pct[2 * k + 1], sub.flows.soc_pct[2 * k]); }
+    }
+
+    #[test]
     fn interpolated_load_keeps_the_hourly_energy() {
         let load = [100.0, 400.0, 250.0, 900.0];
         for k in 0..4 {
@@ -265,4 +321,185 @@ mod tests {
         let m = load_minutes(&load, 1, true);
         assert!(m[0] < m[30] && m[0] > 100.0);
     }
+}
+
+// ------------------------------------------------------------------ full ledger (SIM-011)
+
+/// Annual totals of one full-ledger run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LedgerTotals {
+    pub pv_kwh: f64,
+    pub load_kwh: f64,
+    pub import_kwh: f64,
+    pub export_kwh: f64,
+    pub curtailed_kwh: f64,
+    pub clipped_kwh: f64,
+    pub inverter_loss_kwh: f64,
+    pub battery_charge_kwh: f64,
+    pub battery_discharge_kwh: f64,
+    pub battery_conversion_loss_kwh: f64,
+    pub transformer_loss_kwh: f64,
+    pub self_consumption_rate: f64,
+    pub autarky: f64,
+    pub battery_full_cycles: f64,
+    /// Highest mean grid import power over one step of this run, kW.
+    pub peak_import_kw: f64,
+    /// Largest energy-balance residual of any step, Wh.
+    pub max_residual_wh: f64,
+}
+
+/// Sub-hourly results summed back to the hours of the year (Wh per hour, state of charge at the end of the hour).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LedgerHours {
+    pub import_wh: Vec<f32>,
+    pub export_wh: Vec<f32>,
+    pub clipped_wh: Vec<f32>,
+    pub battery_charge_wh: Vec<f32>,
+    pub battery_discharge_wh: Vec<f32>,
+    pub soc_pct: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LedgerComparison {
+    pub step_min: u32,
+    /// The hourly engine's totals.
+    pub hourly: LedgerTotals,
+    /// The same ledger run at `step_min` minutes, aggregated to the year.
+    pub sub_hourly: LedgerTotals,
+    pub delta_import_kwh: f64,
+    pub delta_export_kwh: f64,
+    pub delta_clipped_kwh: f64,
+    pub delta_self_consumption_pts: f64,
+    pub delta_autarky_pts: f64,
+    pub delta_peak_import_kw: f64,
+    /// Sub-hourly results aggregated back to hours.
+    pub aggregated: LedgerHours,
+    pub notes: Vec<String>,
+}
+
+/// Inputs of the hourly engine that the full ledger repeats at a finer step.
+pub(crate) struct LedgerInputs<'a, 'b> {
+    pub units: &'a [UnitInput<'b>],
+    pub load_w: &'a [f64],
+    pub local_hour: &'a [u32],
+    pub ac: Delivery,
+    pub routed: &'a Routed,
+    pub ev_site: &'a [f32],
+    pub ev_grid: &'a [f32],
+    pub ambient_c: &'a [f32],
+}
+
+/// Express a battery for a step of `d` hours: the engine's ledger works in energy per step, so the
+/// energy capacity (and every rate-times-time quantity of the cell models) is divided by `d` while
+/// powers stay in W. The time constants that are really per hour (KiBaM rate constant, Peukert
+/// rated hours, C-rates, cell Ah) are rescaled with it.
+fn dilate(spec: &mut BatterySpec, d: f64) {
+    use solarcraft_model::cellmodel::{CellModel, RateModel};
+    spec.capacity_kwh /= d;
+    match spec.cell_model.as_mut() {
+        Some(CellModel::Ecm(e)) => { e.cell_capacity_ah /= d; e.max_charge_c *= d; e.max_discharge_c *= d; }
+        Some(CellModel::LeadAcid(l)) => match &mut l.rate {
+            RateModel::Peukert { rated_hours, .. } => *rated_hours /= d,
+            RateModel::Kibam { k_per_h, .. } => *k_per_h *= d,
+        },
+        None => {}
+    }
+}
+
+fn totals(b: &energy::Balance, scale: f64, peak_w: f64, residual_wh: f64) -> LedgerTotals {
+    LedgerTotals {
+        pv_kwh: b.pv_generation_kwh * scale, load_kwh: b.load_kwh * scale, import_kwh: b.import_kwh * scale, export_kwh: b.export_kwh * scale,
+        curtailed_kwh: b.curtailed_kwh * scale, clipped_kwh: b.clipped_kwh * scale, inverter_loss_kwh: b.inverter_loss_kwh * scale,
+        battery_charge_kwh: b.batt_charge_kwh * scale, battery_discharge_kwh: b.batt_discharge_kwh * scale,
+        battery_conversion_loss_kwh: b.batt_conversion_loss_kwh * scale, transformer_loss_kwh: (b.transformer_loss_kwh + b.transformer_no_load_kwh) * scale,
+        self_consumption_rate: b.self_consumption_rate, autarky: b.autarky, battery_full_cycles: b.battery_full_cycles,
+        peak_import_kw: peak_w / 1000.0, max_residual_wh: residual_wh,
+    }
+}
+
+/// Run the engine's full grid-connected ledger at the sub-hourly step of `cfg` and compare it with
+/// the hourly run `hourly`. PV DC power of every inverter input is the hourly value scaled by the
+/// synthesised minute irradiance (hourly means preserved), loads are repeated or interpolated; the
+/// storage strategies, converter stages and inverter model are those of the project, evaluated per step.
+///
+/// Time is handled by expressing each sub-step as one engine step: powers stay in W, battery energy
+/// capacities are divided by the step length (see [`dilate`]) and the explicit time models (self-discharge,
+/// battery thermal node, calendar ageing, RC element) get the real step length.
+/// Not supported (an explanatory error is returned): off-grid and full feed-in systems, optimised
+/// (price-driven) dispatch and generator control, whose hold times count hours.
+pub(crate) fn full_ledger(p: &Project, w: &Weather, cfg: &SubHourly, inp: &LedgerInputs, hourly: &EnergyResult) -> Result<LedgerComparison, String> {
+    let n = w.hours.len();
+    if p.workflow.system.islanded() || p.grid.feed_in == FeedIn::Full {
+        return Err("The sub-hourly ledger is not available for off-grid systems or full feed-in.".into());
+    }
+    if p.storage_banks().any(|s| s.strategy.optimized.is_some()) {
+        return Err("The sub-hourly ledger does not support optimised (price-driven) dispatch; use the hourly engine.".into());
+    }
+    if p.storage_banks().any(|s| s.generator_id.is_some()) {
+        return Err("The sub-hourly ledger does not support generator control (hold times count hours).".into());
+    }
+    if inp.load_w.len() != n || inp.local_hour.len() != n || inp.units.iter().any(|u| u.dc_w.len() != n) {
+        return Err("The sub-hourly ledger needs the hourly series of the full year.".into());
+    }
+    let per_step = cfg.step_min as usize;
+    let m = 60 / per_step;
+    let d = per_step as f64 / 60.0;
+    let mut dilated = p.clone();
+    for battery in &mut dilated.library.batteries { dilate(battery, d); }
+    for bank in dilated.storage.iter_mut().chain(dilated.additional_storage.iter_mut()) {
+        if let Some(maintenance) = bank.strategy.maintenance.as_mut() { maintenance.hold_hours = (f64::from(maintenance.hold_hours) / d).round() as u32; }
+    }
+    let starts: Vec<i64> = w.hours.iter().map(|h| w.interval_start(h)).collect();
+    let ghi: Vec<f64> = w.hours.iter().map(|h| h.ghi.max(0.0)).collect();
+    let minutes = minute::synthesize(p.site.latitude.value, p.site.longitude.value, &starts, &ghi, cfg.dwell_min, cfg.seed);
+    let steps = n * m;
+    let mut ratio = vec![1.0f64; steps];
+    for k in 0..n {
+        if ghi[k] <= 0.0 { continue; }
+        for g in 0..m {
+            let r = 60 * k + g * per_step..60 * k + (g + 1) * per_step;
+            ratio[k * m + g] = minutes[r].iter().sum::<f64>() / per_step as f64 / ghi[k];
+        }
+    }
+    let units: Vec<UnitInput> = inp.units.iter().map(|u| UnitInput {
+        id: u.id, spec: u.spec,
+        dc_w: (0..steps).map(|i| u.dc_w[i / m].max(0.0) * ratio[i]).collect(),
+        v_dc: (0..steps).map(|i| u.v_dc.get(i / m).copied().unwrap_or(0.0)).collect(),
+    }).collect();
+    let mut load = Vec::with_capacity(steps);
+    for k in 0..n {
+        let per_minute = load_minutes(inp.load_w, k, cfg.interpolate_load);
+        for g in 0..m { load.push(per_minute[g * per_step..(g + 1) * per_step].iter().sum::<f64>() / per_step as f64); }
+    }
+    let repeat_u32 = |v: &[u32]| -> Vec<u32> { (0..steps).map(|i| v[i / m]).collect() };
+    let repeat_f32 = |v: &[f32]| -> Vec<f32> { if v.is_empty() { vec![] } else { (0..steps).map(|i| v.get(i / m).copied().unwrap_or(0.0)).collect() } };
+    let (local, ev_site, ev_grid, ambient) = (repeat_u32(inp.local_hour), repeat_f32(inp.ev_site), repeat_f32(inp.ev_grid), repeat_f32(inp.ambient_c));
+    let vehicles = energy::VehiclePower { site: &ev_site, grid: &ev_grid, prices: None, ambient_c: &ambient, step_h: d };
+    let run = energy::dispatch_bus(&dilated, &units, &load, &local, inp.ac, vehicles, inp.routed)?;
+
+    // Aggregate to hours: dilated energy per step times the step length is the real energy.
+    let sum_hours = |series: &[f32]| -> Vec<f32> { (0..n).map(|k| (series[k * m..(k + 1) * m].iter().map(|v| f64::from(*v)).sum::<f64>() * d) as f32).collect() };
+    let aggregated = LedgerHours {
+        import_wh: sum_hours(&run.flows.import), export_wh: sum_hours(&run.flows.export), clipped_wh: sum_hours(&run.flows.clipped),
+        battery_charge_wh: sum_hours(&run.flows.batt_charge), battery_discharge_wh: sum_hours(&run.flows.batt_discharge),
+        soc_pct: (0..n).map(|k| run.flows.soc_pct[(k + 1) * m - 1]).collect(),
+    };
+    let peak = |f: &[f32]| f.iter().fold(0.0f64, |a, v| a.max(f64::from(*v)));
+    let hourly_totals = totals(&hourly.balance, 1.0, peak(&hourly.flows.import), hourly.balance.max_abs_residual_wh);
+    let sub_totals = totals(&run.balance, d, peak(&run.flows.import), run.balance.max_abs_residual_wh * d);
+    let mut notes = vec![
+        format!("The complete grid-connected ledger was run at {} min steps with minute irradiance synthesised from the hourly values (seeded Markov model, hourly means preserved) and aggregated to hours; storage strategies, DC-coupled stages and the inverter and transformer models are those of the hourly run.", cfg.step_min),
+        "Not applied at the sub-hourly step: optimised (price-driven) dispatch, generator control, off-grid systems and an adaptive step (the step is uniform in the whole year).".into(),
+    ];
+    if p.storage_banks().next().is_none() { notes.push("The project has no battery; the difference shows the effect of time resolution on clipping, inverter efficiency and self-consumption.".into()); }
+    Ok(LedgerComparison {
+        step_min: cfg.step_min,
+        delta_import_kwh: sub_totals.import_kwh - hourly_totals.import_kwh,
+        delta_export_kwh: sub_totals.export_kwh - hourly_totals.export_kwh,
+        delta_clipped_kwh: sub_totals.clipped_kwh - hourly_totals.clipped_kwh,
+        delta_self_consumption_pts: (sub_totals.self_consumption_rate - hourly_totals.self_consumption_rate) * 100.0,
+        delta_autarky_pts: (sub_totals.autarky - hourly_totals.autarky) * 100.0,
+        delta_peak_import_kw: sub_totals.peak_import_kw - hourly_totals.peak_import_kw,
+        hourly: hourly_totals, sub_hourly: sub_totals, aggregated, notes,
+    })
 }

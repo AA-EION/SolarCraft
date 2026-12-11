@@ -29,6 +29,7 @@ pub mod snow;
 pub mod subhourly;
 pub mod lifetime;
 pub mod sysext;
+pub mod network;
 mod cellstate;
 pub mod uncertainty;
 mod partial_shading;
@@ -275,7 +276,12 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let elec = solarcraft_model::derive::electrical(p);
     let assigned = solarcraft_model::derive::modules_by_array(&elec);
     let mut irr_tot = [0.0f64; IRR_KEYS.len()];
+    let per_array_lifetime = p.simulation.lifetime.as_ref().is_some_and(|l| !l.array_degradation_pct_per_year.is_empty());
+    let mut tracker_series = TrackerSeries::new();
     let mut e_tot = [0.0f64; E_KEYS.len()];
+    // ELEC-007 (opt-in): DC power below the inverter start threshold gets its own loss step.
+    let threshold_booking = p.plant_extras.inverter_threshold_loss;
+    let mut threshold_total = 0.0f64;
     let mut area_tot = 0.0;
     let mut monthly = vec![Month::default(); 12];
     for (i, m) in monthly.iter_mut().enumerate() { m.month = i as u32 + 1; }
@@ -717,6 +723,8 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let p_max: f64 = if micro { ins[0].p_max_w.unwrap_or(f64::INFINITY) }
                 else if ins.iter().all(|i| i.p_max_w.is_some()) { ins.iter().filter_map(|i| i.p_max_w).sum() } else { f64::INFINITY };
             let mut native_composite_hours = 0;
+            // Per-array lifetime degradation (SIM-013): keep this tracker's DC series and its arrays' STC weights.
+            let mut tracker_dc: Vec<f64> = if per_array_lifetime { vec![0.0; n] } else { vec![] };
             for k in 0..n {
                 if k % 2190 == 0 && !progress(0.6 + 0.3 * (ui as f64 + k as f64 / n as f64) / nu as f64) { return Err(SimError("cancelled".into())); }
                 let state = |g: &solarcraft_model::plant::StringGroup| {
@@ -836,6 +844,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                     raw - loss * scale
                 } else { dc_wire.after_wire(raw, mr.stc_kw * 1000.0) };
                 let d = inv.adapted_tracker_dc(wired, tracker_rating);
+                if per_array_lifetime { tracker_dc[k] = d; }
                 after_wiring[k] += wired;
                 mr.dc_kwh += d / 1000.0;
                 dc[k] += d;
@@ -851,6 +860,14 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             }
             if mr.limited_hours > 0 { warnings.push(Note { code: "MPP_WINDOW_HOURS".into(), subject: format!("{} MPPT {}", u.name, mi + 1), value: mr.limited_hours as f64, text: format!("{} MPPT {}: {} h limited by the MPP voltage window or input current", u.name, mi + 1, mr.limited_hours) }); }
             ur.mppts.push(mr);
+            if per_array_lifetime {
+                let weights: Vec<(String, f64)> = groups.iter().map(|g| {
+                    let kw = p.arrays.iter().find(|a| a.id == g.array_id).and_then(|a| p.library.module(&a.module_id.value))
+                        .map_or(0.0, |m| g.strings as f64 * g.modules_per_string as f64 * m.pmp_stc());
+                    (g.array_id.clone(), kw)
+                }).collect();
+                tracker_series.entry(u.id.clone()).or_default().push((weights, tracker_dc));
+            }
         }
         if micro_archived_notes.remove(&u.name) {
             warnings.push(Note { code: "MICRO_ARCHIVED_SHADE".into(), subject: u.name.clone(), value: 0.0,
@@ -867,7 +884,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             let wired = after_wiring[k];
             hourly.dc_cable_wh[k] += (mm - wired).max(0.0) as f32;
             let vk = Some(v_dc[k]).filter(|v| *v > 0.0);
-            let (unclipped, clipped) = if dcw > 0.0 { let (ac, used) = energy::inverter_ac(inv, dcw, vk); (if used > 0.0 { dcw * inv.efficiency_v(dcw, vk) } else { 0.0 }, ac) } else { (0.0, 0.0) };
+            let (unclipped, clipped) = if dcw > 0.0 {
+                let (ac, used) = energy::inverter_ac(inv, dcw, vk);
+                if threshold_booking && used <= 0.0 && inv.start_power_w.is_some_and(|start| dcw < start) { threshold_total += dcw; }
+                (if used > 0.0 { dcw * inv.efficiency_v(dcw, vk) } else { 0.0 }, ac)
+            } else { (0.0, 0.0) };
             let night = if dcw > 0.0 { clipped } else { -inv.night_w };
             let acw = unit_ac_wire.after_wire(night, inv.pac_max_w);
             let avail = acw * f(l.availability_pct.value);
@@ -985,12 +1006,21 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     let mut clusters = vec![];
     let mut lifetime_table: Option<lifetime::LifetimeResult> = None;
     let mut lifetime_factors: Option<lifetime::YieldFactors> = None;
+    let mut ledger: Option<subhourly::LedgerComparison> = None;
     let en = if p.workflow.system.islanded() && !p.island_clusters.is_empty() {
         let run = islands::simulate(p, &units, &load_w, &local_hour, ac_wire, &routed, island_series).map_err(SimError)?;
         clusters = run.clusters;
         hourly.cluster_unserved_wh = run.unserved_wh;
         hourly.cluster_load_wh = run.requested_wh;
         hourly.cluster_soc_pct = run.soc_pct;
+        let years = p.economics.horizon_years.min(60);
+        if let (Some(settings), true) = (p.simulation.lifetime.as_ref(), years > 0) {
+            let engine = |aged: &solarcraft_model::Project, scaled: &[energy::UnitInput]| {
+                islands::simulate(aged, scaled, &load_w, &local_hour, ac_wire, &routed, island_series).map(|run| run.energy.balance)
+            };
+            let (table, _) = lifetime_run(p, settings, years, &units, &tracker_series, &run.energy.balance, &engine).map_err(SimError)?;
+            lifetime_table = Some(table);
+        }
         run.energy
     } else {
         let optimized = p.storage.as_ref().is_some_and(|s| s.strategy.optimized.is_some());
@@ -1000,22 +1030,27 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             if p.tariff.dynamic.is_some() { tariff.spot = prices.clone(); }
             energy::DispatchPrices::from_tariff(&tariff, &schedule_hour)
         });
-        let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref() };
+        let ambient_c: Vec<f32> = if p.storage.as_ref().is_some_and(|st| st.strategy.effects.is_some()) { w.hours.iter().map(|h| h.temp_air as f32).collect() } else { vec![] };
+        let ev = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref(), ambient_c: &ambient_c, step_h: 0.0 };
         let en = energy::dispatch_bus(p, &units, &load_w, &local_hour, ac_wire, ev, &routed).map_err(SimError)?;
         let years = p.economics.horizon_years.min(60);
-        if let (Some(settings), true) = (p.simulation.lifetime.as_ref(), years > 0 && !p.workflow.system.islanded()) {
-            let cycle_life = p.storage_banks().filter_map(|bank| p.library.battery(&bank.battery_id)).map(|b| b.cycle_life).reduce(f64::min);
-            let mut aged = p.clone();
-            let nominal: Vec<f64> = aged.library.batteries.iter().map(|b| b.capacity_kwh).collect();
-            let rerun = |pv: f64, capacity: f64| -> Result<energy::Balance, String> {
-                for (battery, kwh) in aged.library.batteries.iter_mut().zip(&nominal) { battery.capacity_kwh = kwh * capacity; }
-                let scaled: Vec<energy::UnitInput> = units.iter().map(|u| energy::UnitInput { id: u.id, spec: u.spec, dc_w: u.dc_w.iter().map(|w| w * pv).collect(), v_dc: u.v_dc.clone() }).collect();
-                let vehicles = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref() };
-                energy::dispatch_bus(&aged, &scaled, &load_w, &local_hour, ac_wire, vehicles, &routed).map(|run| run.balance)
+        if let (Some(settings), true) = (p.simulation.lifetime.as_ref(), years > 0) {
+            let engine = |aged: &solarcraft_model::Project, scaled: &[energy::UnitInput]| {
+                let vehicles = energy::VehiclePower { site: &hourly.ev_discharge_wh, grid: &vehicle_export, prices: dispatch_prices.as_ref(), ambient_c: &ambient_c, step_h: 0.0 };
+                energy::dispatch_bus(aged, scaled, &load_w, &local_hour, ac_wire, vehicles, &routed).map(|run| run.balance)
             };
-            let (table, factors) = lifetime::build(settings, p.economics.degradation_pct_per_year, years, &en.balance, cycle_life, rerun).map_err(SimError)?;
+            let (table, factors) = lifetime_run(p, settings, years, &units, &tracker_series, &en.balance, &engine).map_err(SimError)?;
             lifetime_table = Some(table);
-            lifetime_factors = Some(factors);
+            // Island finance does not use per-year factors.
+            if !p.workflow.system.islanded() { lifetime_factors = Some(factors); }
+        }
+        if let Some(cfg) = p.simulation.sub_hourly.as_ref().filter(|c| c.full_ledger) {
+            let inputs = subhourly::LedgerInputs { units: &units, load_w: &load_w, local_hour: &local_hour, ac: ac_wire, routed: &routed,
+                ev_site: &hourly.ev_discharge_wh, ev_grid: &vehicle_export, ambient_c: &ambient_c };
+            match subhourly::full_ledger(p, w, cfg, &inputs, &en) {
+                Ok(result) => ledger = Some(result),
+                Err(reason) => warnings.push(Note { code: "SUB_HOURLY_LEDGER".into(), subject: String::new(), value: 0.0, text: reason }),
+            }
         }
         en
     };
@@ -1029,14 +1064,15 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         label, loss_kwh: series.iter().map(|&w| f64::from(w)).sum::<f64>() / 1000.0,
     }).collect();
     progress(0.95);
-    let sub_hourly = p.simulation.sub_hourly.as_ref().and_then(|cfg| subhourly::run(p, w, cfg, &hourly.ac_w, &load_w, &month_of, ac_kw, (en.balance.self_consumption_rate, en.balance.autarky)));
+    let mut sub_hourly = p.simulation.sub_hourly.as_ref().and_then(|cfg| subhourly::run(p, w, cfg, &hourly.ac_w, &load_w, &month_of, ac_kw, (en.balance.self_consumption_rate, en.balance.autarky)));
+    if let (Some(sub), Some(full)) = (sub_hourly.as_mut(), ledger.take()) { sub.ledger = Some(full); }
     if p.simulation.sub_hourly.is_some() && sub_hourly.is_none() {
         warnings.push(Note { code: "SUB_HOURLY_UNSUPPORTED".into(), subject: String::new(), value: 0.0,
             text: "The sub-hourly check is not available for off-grid systems or full feed-in.".into() });
     }
     if p.simulation.lifetime.is_some() && lifetime_table.is_none() {
         warnings.push(Note { code: "LIFETIME_UNSUPPORTED".into(), subject: String::new(), value: 0.0,
-            text: "The lifetime energy table needs a grid-connected system and an economic horizon of at least one year.".into() });
+            text: "The lifetime energy table needs an economic horizon of at least one year.".into() });
     }
 
     // 4. Bills and cash flow.
@@ -1138,11 +1174,17 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let scale = 1.0 / area_tot / 1000.0;
         snow::result(run, &snow_before.map(|v| v * scale), &snow_lost.map(|v| v * scale), snow_covered_hours)
     });
-    let energy_ledger = if nonlinear_hours > 0 {
+    let energy_ledger = if nonlinear_hours > 0 || threshold_total > 0.0 {
         let mut keys = E_KEYS.to_vec();
         let mut totals = e_tot.to_vec();
-        keys.insert(3, ("substring_shading", "Within-string partial shading"));
-        totals.insert(3, p_independent_wh);
+        if threshold_total > 0.0 {
+            keys.insert(11, ("inverter_threshold", "Inverter start threshold (standby)"));
+            totals.insert(11, e_tot[10] - threshold_total);
+        }
+        if nonlinear_hours > 0 {
+            keys.insert(3, ("substring_shading", "Within-string partial shading"));
+            totals.insert(3, p_independent_wh);
+        }
         mk(&keys, &totals, 1.0 / 1000.0)
     } else { mk(&E_KEYS, &e_tot, 1.0 / 1000.0) };
     let mut energy_ledger = energy_ledger;
@@ -1153,7 +1195,7 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         // The MV transformer sits after the inverters: its losses in producing hours (no-load loss only
         // while energised for feed-in) come off the energy delivered to the grid.
         let loss_kwh: f64 = hourly.ac_w.iter().map(|&w| f64::from(w)).filter(|w| *w > 0.0)
-            .map(|w| { let (no_load, copper) = sysext::transformer_hour(t, w); (no_load + copper).min(w) }).sum::<f64>() / 1000.0;
+            .map(|w| { let (no_load, copper) = sysext::chain_hour(&p.plant_extras, t, w); (no_load + copper).min(w) }).sum::<f64>() / 1000.0;
         let grid = energy_ledger.pop().expect("ledger has steps");
         let before = energy_ledger.last().map_or(0.0, |s| s.value);
         let after = before - loss_kwh;
@@ -1172,6 +1214,51 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     })
 }
 
+/// MPP tracker DC series of each inverter unit with the STC weights of its arrays (per-array lifetime degradation).
+type TrackerSeries = std::collections::HashMap<String, Vec<(Vec<(String, f64)>, Vec<f64>)>>;
+/// Repeats the ledger for a project and scaled inverter inputs.
+type LifetimeEngine<'a> = dyn Fn(&Project, &[energy::UnitInput<'_>]) -> Result<energy::Balance, String> + 'a;
+
+/// Lifetime table over the economic horizon (SIM-013): every year's DC power is rebuilt from the
+/// per-tracker series (or scaled when no array has its own rate) and the full ledger, including the
+/// inverter conversion, is run again by `engine`.
+fn lifetime_run(p: &Project, settings: &solarcraft_model::simmodels::Lifetime, years: u32, units: &[energy::UnitInput<'_>],
+    trackers: &TrackerSeries, base: &energy::Balance,
+    engine: &LifetimeEngine) -> Result<(lifetime::LifetimeResult, lifetime::YieldFactors), String> {
+    let econ = p.economics.degradation_pct_per_year;
+    let per_array = !settings.array_degradation_pct_per_year.is_empty() && !trackers.is_empty();
+    let mut array_weight: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+    for (weights, _) in trackers.values().flatten() { for (id, kw) in weights { *array_weight.entry(id.as_str()).or_default() += kw; } }
+    let total_weight: f64 = array_weight.values().sum();
+    let mean_factor = |year: u32| -> f64 {
+        if per_array && total_weight > 0.0 { array_weight.iter().map(|(id, w)| settings.array_factor(id, year, econ) * w).sum::<f64>() / total_weight }
+        else { settings.pv_factor(year, econ) }
+    };
+    let cycle_life = p.storage_banks().filter_map(|bank| p.library.battery(&bank.battery_id)).map(|b| b.cycle_life).reduce(f64::min);
+    let mut aged = p.clone();
+    let nominal: Vec<f64> = aged.library.batteries.iter().map(|b| b.capacity_kwh).collect();
+    let rerun = |year: u32, pv: f64, capacity: f64| -> Result<energy::Balance, String> {
+        for (battery, kwh) in aged.library.batteries.iter_mut().zip(&nominal) { battery.capacity_kwh = kwh * capacity; }
+        let scaled: Vec<energy::UnitInput> = units.iter().map(|u| {
+            let dc_w = match trackers.get(u.id).filter(|t| per_array && !t.is_empty()) {
+                Some(list) => {
+                    let mut out = vec![0.0; u.dc_w.len()];
+                    for (weights, series) in list {
+                        let total: f64 = weights.iter().map(|w| w.1).sum();
+                        let factor = if total > 0.0 { weights.iter().map(|(id, kw)| settings.array_factor(id, year, econ) * kw).sum::<f64>() / total } else { settings.pv_factor(year, econ) };
+                        for (o, v) in out.iter_mut().zip(series) { *o += v * factor; }
+                    }
+                    out
+                }
+                None => u.dc_w.iter().map(|w| w * pv).collect(),
+            };
+            energy::UnitInput { id: u.id, spec: u.spec, dc_w, v_dc: u.v_dc.clone() }
+        }).collect();
+        engine(&aged, &scaled)
+    };
+    lifetime::build(settings, econ, years, base, cycle_life, mean_factor, rerun)
+}
+
 /// Fingerprint of everything that determines a result.
 pub fn inputs_hash(p: &Project, weather_hash: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -1183,6 +1270,7 @@ pub fn inputs_hash(p: &Project, weather_hash: &str) -> String {
         fields.remove("weather_years"); // Extra years feed the multi-year run only.
         fields.remove("uncertainty"); // Post-processing inputs; the hourly simulation does not read them.
         fields.remove("ac_phases"); // Phase assignment only feeds the grid-code unbalance check.
+        if let Some(library) = fields.get_mut("library").and_then(serde_json::Value::as_object_mut) { library.remove("pinned_categories"); } // Pinned category records feed the BOM and checks only.
         for key in p.extra.keys() { fields.remove(key); } // Preserved unknown fields are never read by the engine.
         if p.workflow.system == solarcraft_model::workflow::SystemType::Custom {
             fields.remove("workflow");

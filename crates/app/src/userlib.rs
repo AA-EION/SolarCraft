@@ -126,7 +126,7 @@ pub fn delete(lib: &Path, kind: &str, id: &str) -> Result<()> {
 
 /// Copy a library record into a project (the project keeps its own copy).
 pub fn pin(lib: &Path, project: &Path, kind: &str, id: &str) -> Result<Value> {
-    if crate::categories::is_category(kind) { return Err(e("NOT_PINNABLE", format!("{kind} records are reference data; the project model has no slot for them yet"))); }
+    if crate::categories::is_category(kind) { return Err(e("NOT_PINNABLE", format!("{kind} records are pinned with category_pin (they have their own project slot)"))); }
     let it = get(lib, kind, id)?;
     // Imported modules are fitted when first used.
     let rec = canonical_equipment(kind, &it.record)?;

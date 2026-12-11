@@ -159,9 +159,14 @@ pub struct SubHourly {
     /// Interpolate the load linearly between hours (hourly energy preserved) instead of repeating it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interpolate_load: bool,
+    /// Run the complete grid-connected energy ledger (storage strategies, DC-coupled stages,
+    /// backup reserve, peak shaving, transformer and inverter models) at the sub-hourly step and
+    /// compare it with the hourly run (SIM-011). Not available with optimised (price-driven) dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_ledger: bool,
 }
 
-impl Default for SubHourly { fn default() -> Self { Self { step_min: 1, seed: 1, dwell_min: 6.0, interpolate_load: false } } }
+impl Default for SubHourly { fn default() -> Self { Self { step_min: 1, seed: 1, dwell_min: 6.0, interpolate_load: false, full_ledger: false } } }
 
 impl SubHourly {
     pub fn validate(&self) -> Result<(), String> {
@@ -197,18 +202,33 @@ pub struct Lifetime {
     /// The remaining capacity never falls below this share of nominal, %.
     #[serde(default = "d_eol")]
     pub battery_floor_pct: f64,
+    /// Yearly degradation per array, % (array id to rate). Arrays not listed use `degradation_pct_per_year`
+    /// (or the economics value). The DC power of every MPP tracker is scaled by the power-weighted mean of
+    /// its arrays' factors, so arrays that age differently feed the same inverter correctly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub array_degradation_pct_per_year: std::collections::BTreeMap<String, f64>,
 }
 
 fn is_zero(v: &f64) -> bool { *v == 0.0 }
 
 impl Default for Lifetime {
-    fn default() -> Self { Self { degradation_pct_per_year: None, first_year_loss_pct: 0.0, linear: false, battery_calendar_fade_pct_per_year: 1.0, battery_floor_pct: 60.0 } }
+    fn default() -> Self { Self { degradation_pct_per_year: None, first_year_loss_pct: 0.0, linear: false, battery_calendar_fade_pct_per_year: 1.0, battery_floor_pct: 60.0, array_degradation_pct_per_year: Default::default() } }
 }
 
 impl Lifetime {
     /// Fraction of the first year's PV output remaining in `year` (1-based).
     pub fn pv_factor(&self, year: u32, economics_degradation_pct: f64) -> f64 {
-        let d = self.degradation_pct_per_year.unwrap_or(economics_degradation_pct) / 100.0;
+        self.factor_at(self.degradation_pct_per_year.unwrap_or(economics_degradation_pct), year)
+    }
+
+    /// Factor of an array: its own rate when listed, else the project rate.
+    pub fn array_factor(&self, array_id: &str, year: u32, economics_degradation_pct: f64) -> f64 {
+        self.factor_at(self.array_degradation_pct_per_year.get(array_id).copied()
+            .unwrap_or_else(|| self.degradation_pct_per_year.unwrap_or(economics_degradation_pct)), year)
+    }
+
+    fn factor_at(&self, rate_pct: f64, year: u32) -> f64 {
+        let d = rate_pct / 100.0;
         let age = f64::from(year.saturating_sub(1));
         let aging = if self.linear { (1.0 - d * age).max(0.0) } else { (1.0 - d).powf(age) };
         (1.0 - self.first_year_loss_pct / 100.0) * aging
@@ -219,6 +239,7 @@ impl Lifetime {
         if !self.first_year_loss_pct.is_finite() || !(0.0..=10.0).contains(&self.first_year_loss_pct) { return Err("The first-year loss must be between 0 and 10 %.".into()); }
         if !self.battery_calendar_fade_pct_per_year.is_finite() || !(0.0..=10.0).contains(&self.battery_calendar_fade_pct_per_year) { return Err("Battery calendar fade must be between 0 and 10 % per year.".into()); }
         if !self.battery_floor_pct.is_finite() || !(0.0..=100.0).contains(&self.battery_floor_pct) { return Err("The battery capacity floor must be between 0 and 100 %.".into()); }
+        if self.array_degradation_pct_per_year.values().any(|d| !d.is_finite() || !(0.0..=5.0).contains(d)) { return Err("Yearly degradation per array must be between 0 and 5 %.".into()); }
         Ok(())
     }
 }

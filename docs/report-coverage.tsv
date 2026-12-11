@@ -129,9 +129,9 @@ order	reference_section	short	extended_default	planner_default	status	solarcraft
 118	Plans		yes	yes	group		The report uses SolarCraft section groups
 119	PhotoOfPhotoPlan		yes	yes	available	photo_plan	Rectified user photograph and current roof overlay, when attached
 120	PlanOfRoofPlan		yes	yes	available	roof_plans	Editable roof outline, setbacks, modules and associated figures
-121	CircuitDiagram		yes	yes	partial	connection_plan	PV-to-grid overview. Detailed device, conductor and protection schematics are absent.
+121	CircuitDiagram		yes	yes	partial	connection_plan; single_line; protection_schematic	PV-to-grid overview, the editable single-line diagram and per-circuit protection and conductor schematics (planner, when a cable plan or saved diagram exists). Standards-symbol drawings are not reproduced; symbols are SolarCraft's own.
 122	OverviewPlan		yes	yes	available	scene_plans	Current 3D scene, when present
-123	DimensioningPlan		yes	yes	partial	roof_plans; photo_plan	Roof dimensions are in the plan data. A dedicated dimension sheet is absent.
+123	DimensioningPlan		yes	yes	partial	roof_plans; photo_plan; dimensioned_sheet	Roof dimensions are in the plan data; with a scene, the planner report adds the dimensioned DXF sheet as a figure page.
 124	StringPlan		yes	yes	available	scene_plans	Top-down identified strings with planned modules, when routed
 125	CablePlan		yes	yes	partial	string_routes; specified_cables; hourly_wiring; protection_checks; fault_coordination; local_cable_checks	Routed lengths and circuit sizing. Links to MPPTs and inverter feeders drive per-circuit hourly losses. Selected NEC and IEC checks, radial AC fault and device-pair coordination, and RETIE path checks are included. Installer diagrams and network-wide coordination are pending.
 126	Partslist		yes	yes	partial	equipment	Assigned module, inverter, battery, battery inverter and generator quantities. Mounting, hardware and conductor bill of materials is absent.

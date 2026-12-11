@@ -6,6 +6,11 @@ One per-user document, `ui_settings.json` in the configuration folder, read with
 changed with `set_ui_settings` (every key optional, `null` clears it; unknown keys and invalid values
 are refused). Both desktop shells show it as the Options page or dialog.
 
+From the command line: `solarcraft options get [key]` prints the document (with `--json`, or one key of its `settings`) and
+`solarcraft options set language=de autosave_interval_s=120 currency=null` saves keys (values are JSON,
+bare words are text, `null` clears a key). It is the same API call as the dialog, so the same
+validation applies.
+
 | Key | Values |
 |---|---|
 | `language` | `en`, `es`, `de`, `pt-BR`, `fr`, `it`, `pl`, `cs`, `tr` (also used when the shell starts) |
@@ -42,12 +47,43 @@ shows the newest revision (ties: local, shared, folders), marks it `conflict` an
 shared record (`CONFLICT`) unless `force`; `shared_library_pull` copies the shared version into your
 library as a new revision. Nothing is deleted by merging.
 
+**Three-way merge.** A pull or a publish stores the shared version as the record's *base*. If you
+edited your copy and a colleague edited the shared one, `shared_library_merge {kind, id}` compares
+base, yours and theirs field by field: a field changed on one side only (or to the same value on
+both) merges by itself; a field changed differently on both sides is listed under `conflicts` with
+the base, your and their value. `shared_library_resolve {kind, id, choices}` saves the merged record
+as a new revision once every conflict has a choice (`"mine"`, `"theirs"` or `{"value": ...}`, keyed
+by the field's JSON pointer such as `/i_mp`). A record that was never pulled has no base, so every
+difference is a conflict. Fitted module parameters are recomputed from the merged datasheet fields.
+
 ## Catalog categories (CAT-013)
 
 Trackers, mounting systems, fuses, circuit breakers, SPDs, cables, heat pumps, boilers and hot water
-tanks are library kinds with schemas (`category_schemas`), validation on save, filtered search
-(`category_search`) and the normal JSON/CSV library exchange. They are reference data for now: the
-project model has no slot for them, so they cannot be pinned (`NOT_PINNABLE`).
+tanks, and electric vehicles (`ev_vehicle`: battery kWh, AC and DC charge power, consumption per
+100 km, V2G capability) are library kinds with schemas (`category_schemas`), validation on save,
+filtered search (`category_search`) and the normal JSON/CSV library exchange.
+
+`category_pin {file, kind, id}` embeds a copy of a record in the project with its provenance
+(library, revision, time) in `library.pinned_categories`; `category_unpin` and `category_pinned`
+remove and list them. Pinned records do not change the simulation or its results. Pinned mounting
+systems (matched to the scene's mount type), cables (same use, conductor and cross-section as a cable
+plan row) and fuses, circuit breakers and SPDs (when their rating meets the computed duty) name the
+parts in the bill of materials. `validate` warns (`PINNED_FUSE_RATING`, `PINNED_BREAKER_RATING`,
+`PINNED_SPD_RATING`) when a pinned protection device does not meet the duty of a device in the design.
+`category_apply_tracker {file, array, tracker_id, axis_azimuth_deg?, gcr?, set_motor_power?}` copies a
+pinned tracker into an array's tracker settings. `ev_vehicle_generics {save: true}` adds four generic,
+illustrative vehicles to your library; `fleet_apply_vehicle {file, group, vehicle_id, daily_km?}` fills
+a fleet group from a vehicle (battery, AC charge power, V2G discharge power, energy per trip).
+`catalog_compare {family, ids, source?}` compares 2 to 6 records side by side with derived values.
+
+## Help and updates (CAT-012)
+
+The user documentation is part of the application: `help_topics`, `help_search {query}` and
+`help_topic {id, section?}` work offline. The update check is off. It has no address until you set
+`update_manifest_url` (an `https://`, `http://` or `file://` address of a small JSON file such as
+`{"latest": "1.2.0", "notes": "..."}`) and it only runs when you call `update_check` with
+`confirm_network: true` (a `file://` manifest needs no network). It compares versions and reports;
+it never downloads or installs anything and sends no project data.
 
 ## Diagnostics and app data (CAT-012)
 

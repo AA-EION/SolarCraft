@@ -50,3 +50,21 @@ pub fn render(view: &View, date: (i32, u8, u8)) -> Result<Vec<u8>, String> {
     let doc: PagedDocument = typst::compile(&world).output.map_err(|errs| errs.iter().map(|e| e.message.to_string()).collect::<Vec<_>>().join("; "))?;
     typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(|errs| errs.iter().map(|e| e.message.to_string()).collect::<Vec<_>>().join("; "))
 }
+
+const SINGLE_PAGE: &str = "#set page(paper: \"a4\", flipped: true, margin: 10mm)\n#align(center + horizon)[#image(\"figure-0.svg\", width: 100%, height: 100%, fit: \"contain\")]\n";
+
+/// One landscape A4 page showing an SVG drawing (the stand-alone single-line diagram).
+pub fn render_svg_page(svg: &str, date: (i32, u8, u8)) -> Result<Vec<u8>, String> {
+    let fonts: Vec<Font> = crate::FONTS.iter().flat_map(|b| Font::iter(Bytes::new(b.to_vec()))).collect();
+    let world = ReportWorld {
+        template: SINGLE_PAGE,
+        library: LazyHash::new(Library::default()),
+        book: LazyHash::new(FontBook::from_fonts(&fonts)),
+        fonts,
+        main: id("main.typ"),
+        files: vec![(id("figure-0.svg"), Bytes::new(svg.as_bytes().to_vec()))],
+        today: Datetime::from_ymd(date.0, date.1, date.2).ok_or("invalid date")?,
+    };
+    let doc: PagedDocument = typst::compile(&world).output.map_err(|errs| errs.iter().map(|e| e.message.to_string()).collect::<Vec<_>>().join("; "))?;
+    typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(|errs| errs.iter().map(|e| e.message.to_string()).collect::<Vec<_>>().join("; "))
+}

@@ -8,9 +8,11 @@
 //! library as modules and inverters, so the existing exchange formats (`solarcraft-library/1`
 //! JSON and CSV, `library_export` / `library_import_data`) carry them unchanged.
 //!
-//! These records are reference data: they are searchable and exchangeable, but the project model
-//! has no slot for them yet, so `library_pin` refuses them (`NOT_PINNABLE`). Nothing here reaches a
-//! simulation input. Standard ratings of protection devices reuse the lists of
+//! A category record can be pinned into a project (`pin`): an embedded copy with its provenance
+//! in `library.pinned_categories`, used by the bill of materials, the protection-rating check and
+//! `apply_tracker` (see `solarcraft_model::pinned`). `library_pin` still refuses them
+//! (`NOT_PINNABLE`; use `category_pin`). Pinned records never reach the hourly simulation; a
+//! tracker's geometry reaches it only when `apply_tracker` copies it into an array's tracker settings. Standard ratings of protection devices reuse the lists of
 //! `solarcraft_model::devices` and are offered as `standard` hints, not enforced: manufacturers make
 //! other ratings too.
 use crate::userlib::Item;
@@ -109,6 +111,15 @@ pub static CATEGORIES: &[Category] = &[
         f("ampacity_a", Number, "A", false, POS, None),
         f("outer_diameter_mm", Number, "mm", false, POS, None),
     ] },
+    Category { kind: "ev_vehicle", group: "mobility", label: "Electric vehicle", fields: &[
+        f("vehicle_class", Choice(&["compact", "family", "suv", "van", "truck", "bus"]), "", false, None, None),
+        f("battery_kwh", Number, "kWh", true, Some(1.0), Some(1000.0)),
+        f("ac_charge_kw", Number, "kW", true, Some(0.1), Some(500.0)),
+        f("dc_charge_kw", Number, "kW", false, POS, Some(1500.0)),
+        f("consumption_kwh_per_100km", Number, "kWh/100 km", true, Some(1.0), Some(500.0)),
+        f("v2g_capable", Bool, "", false, None, None),
+        f("v2g_discharge_kw", Number, "kW", false, POS, Some(500.0)),
+    ] },
     Category { kind: "heat_pump", group: "thermal", label: "Heat pump", fields: &[
         f("hp_type", Choice(&["air_water", "brine_water", "water_water", "air_air"]), "", true, None, None),
         f("rated_heating_kw", Number, "kW", true, Some(0.1), Some(5000.0)),
@@ -171,7 +182,7 @@ pub fn schemas() -> Value {
             o
         }).collect::<Vec<_>>(),
     })).collect();
-    json!({"schema": "solarcraft-categories/1", "common_fields": common, "categories": cats, "pinnable": false})
+    json!({"schema": "solarcraft-categories/1", "common_fields": common, "categories": cats, "pinnable": true, "pin_method": "category_pin"})
 }
 
 fn bad(m: String) -> crate::AppError { e("EQUIPMENT_INVALID", m) }
@@ -238,6 +249,10 @@ pub fn canonical(kind: &str, record: &Value) -> Result<Value> {
     match kind {
         "tracker" => if num("rotation_min_deg") >= num("rotation_max_deg") { return Err(bad("tracker: rotation_min_deg must be below rotation_max_deg".into())); },
         "mounting_system" => if let (Some(a), Some(b)) = (num("tilt_min_deg"), num("tilt_max_deg")) { if a > b { return Err(bad("mounting_system: tilt_min_deg must not exceed tilt_max_deg".into())); } },
+        "ev_vehicle" => {
+            if num("v2g_discharge_kw").is_some_and(|x| x > 0.0) && rec.get("v2g_capable").and_then(Value::as_bool) != Some(true) { return Err(bad("ev_vehicle: v2g_discharge_kw needs v2g_capable".into())); }
+            if rec.get("v2g_capable").and_then(Value::as_bool) == Some(true) && !num("v2g_discharge_kw").is_some_and(|x| x > 0.0) { return Err(bad("ev_vehicle: a V2G-capable vehicle needs v2g_discharge_kw".into())); }
+        }
         "spd" => {
             if rec["current_type"] == "ac" && !(num("uc_v").is_some_and(|u| u > 0.0)) { return Err(bad("spd: uc_v is required".into())); }
             if rec["spd_type"] == "type1" && num("iimp_ka").is_none() { return Err(bad("spd: a type 1 device needs iimp_ka".into())); }
@@ -292,6 +307,133 @@ pub fn default_libraries(personal: &Path) -> Vec<(String, std::path::PathBuf)> {
     libs
 }
 
+fn pinned_of(p: &solarcraft_model::Project, kind: &str, id: &str) -> Result<solarcraft_model::pinned::PinnedRecord> {
+    p.library.pinned_categories.iter().find(|r| r.kind == kind && r.id == id).cloned().ok_or_else(|| e("NOT_FOUND", format!("{kind} '{id}' is not pinned in this project")))
+}
+
+/// Pin a library record into the project (replacing an earlier pin of the same kind and id).
+/// `library_tag` names the library the record was read from (provenance).
+pub fn pin(lib: &Path, library_tag: &str, project: &Path, kind: &str, id: &str) -> Result<Value> {
+    if !is_category(kind) { return Err(e("INVALID_ARGUMENT", format!("'{kind}' is not a catalog category; use {}", kinds().join(", ")))); }
+    let it = crate::userlib::get(lib, kind, id)?;
+    let record = canonical(kind, &it.record)?;
+    let pinned = solarcraft_model::pinned::PinnedRecord { kind: kind.into(), id: id.into(), record, source: solarcraft_model::pinned::PinSource { library: library_tag.into(), rev: it.rev, updated_unix: it.updated_unix }, used_by: vec![] };
+    let (mut s, mut p) = crate::open(project)?;
+    let list = &mut p.library.pinned_categories;
+    match list.iter_mut().find(|r| r.kind == kind && r.id == id) { Some(r) => *r = pinned.clone(), None => list.push(pinned.clone()) }
+    crate::save(&mut s, &p, &format!("pin {kind} {id} rev {}", it.rev))?;
+    Ok(json!({"pinned": pinned, "issues": solarcraft_model::validate::validate(&p).into_iter().filter(|i| i.code.starts_with("PINNED_")).collect::<Vec<_>>()}))
+}
+
+/// Generic, illustrative vehicle classes (round numbers, not any manufacturer's data).
+pub fn generic_ev_vehicles() -> Vec<Value> {
+    let v = |id: &str, model: &str, class: &str, kwh: f64, ac: f64, dc: f64, cons: f64, v2g: Option<f64>| {
+        let mut r = json!({"id": id, "manufacturer": "Generic", "model": model, "provenance": "generic", "vehicle_class": class, "battery_kwh": kwh, "ac_charge_kw": ac, "dc_charge_kw": dc, "consumption_kwh_per_100km": cons,
+            "description": "Illustrative generic vehicle class; replace with the datasheet values of the real vehicle."});
+        if let Some(kw) = v2g { r["v2g_capable"] = json!(true); r["v2g_discharge_kw"] = json!(kw); }
+        r
+    };
+    vec![
+        v("generic-ev-compact-40", "Compact EV 40 kWh", "compact", 40.0, 7.4, 50.0, 15.0, None),
+        v("generic-ev-family-60", "Family EV 60 kWh", "family", 60.0, 11.0, 120.0, 17.0, None),
+        v("generic-ev-suv-80-v2g", "SUV EV 80 kWh, V2G", "suv", 80.0, 11.0, 150.0, 20.0, Some(10.0)),
+        v("generic-ev-van-75", "Delivery van 75 kWh", "van", 75.0, 11.0, 100.0, 26.0, None),
+    ]
+}
+
+/// Save the generic vehicles into a library (new revisions; existing ids are not changed unless they differ).
+pub fn save_generic_ev_vehicles(lib: &Path) -> Result<Value> {
+    let mut saved = vec![];
+    for r in generic_ev_vehicles() {
+        let rec = canonical("ev_vehicle", &r)?;
+        let id = rec["id"].as_str().unwrap_or("").to_string();
+        if crate::userlib::get(lib, "ev_vehicle", &id).is_ok_and(|it| it.record == rec) { continue; }
+        crate::userlib::put(lib, "ev_vehicle", &rec, "generic")?;
+        saved.push(id);
+    }
+    Ok(json!({"saved": saved}))
+}
+
+/// Fill a fleet group from a pinned vehicle (pinning it from the library first when needed):
+/// battery capacity, AC charge power, V2G discharge power (only for V2G-capable vehicles) and, with
+/// `daily_km`, the energy per trip (`consumption x km`, at most the battery capacity). Everything
+/// else in the group stays as the user set it.
+pub fn apply_vehicle(lib: &Path, project: &Path, group: usize, vehicle_id: &str, daily_km: Option<f64>) -> Result<Value> {
+    if !solarcraft_model::pinned::of_kind(&crate::open(project)?.1, "ev_vehicle").any(|r| r.id == vehicle_id) { pin(lib, "local", project, "ev_vehicle", vehicle_id)?; }
+    let (mut s, mut p) = crate::open(project)?;
+    let r = pinned_of(&p, "ev_vehicle", vehicle_id)?;
+    let fleet = p.fleet.as_mut().ok_or_else(|| e("INVALID_ARGUMENT", "the project has no fleet; configure the fleet first"))?;
+    let g = fleet.groups.get_mut(group).ok_or_else(|| e("INVALID_ARGUMENT", format!("fleet group {group} does not exist")))?;
+    let (kwh, ac) = (r.num("battery_kwh").unwrap_or(g.battery_kwh), r.num("ac_charge_kw").unwrap_or(g.charge_kw));
+    g.battery_kwh = kwh;
+    g.charge_kw = ac;
+    g.discharge_kw = if r.record.get("v2g_capable").and_then(Value::as_bool) == Some(true) { r.num("v2g_discharge_kw").unwrap_or(0.0) } else { 0.0 };
+    if let (Some(km), Some(c)) = (daily_km, r.num("consumption_kwh_per_100km")) {
+        if !(0.0..=3000.0).contains(&km) { return Err(e("INVALID_ARGUMENT", "daily_km must be between 0 and 3000")); }
+        g.trip_kwh = (c * km / 100.0).min(kwh);
+    }
+    g.trip_kwh = g.trip_kwh.min(kwh);
+    if !g.valid() { return Err(e("INVALID_ARGUMENT", format!("the vehicle values do not fit fleet group {group} (check the charge power and any surplus-charging start)"))); }
+    let pointer = format!("/fleet/groups/{group}");
+    let used = &mut p.library.pinned_categories.iter_mut().find(|x| x.kind == "ev_vehicle" && x.id == vehicle_id).expect("pinned above").used_by;
+    if !used.contains(&pointer) { used.push(pointer); }
+    let result = json!({"group": p.fleet.as_ref().map(|f| &f.groups[group]), "vehicle": vehicle_id});
+    crate::save(&mut s, &p, &format!("apply vehicle {vehicle_id} to fleet group {group}"))?;
+    Ok(result)
+}
+
+pub fn unpin(project: &Path, kind: &str, id: &str) -> Result<Value> {
+    let (mut s, mut p) = crate::open(project)?;
+    let before = p.library.pinned_categories.len();
+    p.library.pinned_categories.retain(|r| !(r.kind == kind && r.id == id));
+    if p.library.pinned_categories.len() == before { return Err(e("NOT_FOUND", format!("{kind} '{id}' is not pinned in this project"))); }
+    crate::save(&mut s, &p, &format!("unpin {kind} {id}"))?;
+    Ok(json!({"unpinned": true}))
+}
+
+pub fn pinned(project: &Path) -> Result<Value> {
+    let (_, p) = crate::open(project)?;
+    Ok(json!({"pinned": p.library.pinned_categories, "protection_findings": solarcraft_model::pinned::check_protection(&p).into_iter().map(|f| json!({"code": f.code, "pointer": f.pointer, "message": f.message})).collect::<Vec<_>>()}))
+}
+
+/// Copy a pinned tracker's geometry into an array's tracker settings. Single-axis trackers take the
+/// axis tilt and the smaller rotation limit (the model rotates symmetrically); backtracking is
+/// enabled when the record says so and `gcr` is given. Dual-axis trackers use `center_azimuth_deg`
+/// (default 180) and a maximum tilt of `max_tilt_deg` (default 90), travel from the rotation range.
+/// With `set_motor_power` the record's `power_consumption_w` becomes the plant's tracker motor load.
+pub fn apply_tracker(project: &Path, array: usize, tracker_id: &str, params: &Value) -> Result<Value> {
+    let (mut s, mut p) = crate::open(project)?;
+    let r = pinned_of(&p, "tracker", tracker_id)?;
+    if array >= p.arrays.len() { return Err(e("INVALID_ARGUMENT", format!("array {array} does not exist"))); }
+    let num = |k: &str| params.get(k).and_then(Value::as_f64);
+    let (lo, hi) = (r.num("rotation_min_deg").unwrap_or(-60.0), r.num("rotation_max_deg").unwrap_or(60.0));
+    let tracker = match r.text("tracker_type") {
+        "dual_axis" => solarcraft_model::tracking::Tracker::DualAxis { center_azimuth_deg: num("center_azimuth_deg").unwrap_or(180.0), max_tilt_deg: num("max_tilt_deg").unwrap_or(90.0), azimuth_travel_deg: (hi - lo).min(360.0) },
+        kind => solarcraft_model::tracking::Tracker::SingleAxis {
+            axis_azimuth_deg: num("axis_azimuth_deg").unwrap_or(0.0),
+            axis_tilt_deg: if kind == "single_axis_tilted" { r.num("axis_tilt_deg").unwrap_or(0.0) } else { 0.0 },
+            max_rotation_deg: (-lo).min(hi),
+            backtracking_gcr: if r.record.get("backtracking").and_then(Value::as_bool) == Some(true) { num("gcr") } else { None },
+        },
+    };
+    if !tracker.valid() { return Err(e("INVALID_ARGUMENT", "the tracker settings derived from the record are out of range; check the axis azimuth and ground cover ratio")); }
+    p.arrays[array].tracking = Some(tracker);
+    let pointer = format!("/arrays/{array}/tracking");
+    if let Some(x) = p.library.pinned_categories.iter_mut().find(|x| x.kind == "tracker" && x.id == tracker_id) { if !x.used_by.contains(&pointer) { x.used_by.push(pointer); } }
+    let mut motor = None;
+    if params.get("set_motor_power").and_then(Value::as_bool) == Some(true) {
+        if let Some(w) = r.num("power_consumption_w") {
+            let mut x = p.plant_extras.clone();
+            x.consumption.get_or_insert(solarcraft_model::sysext::SystemConsumption { monitoring_w: 0.0, tracker_motor_w: 0.0, tracker_count: None }).tracker_motor_w = w;
+            p.plant_extras = x;
+            motor = Some(w);
+        }
+    }
+    solarcraft_model::derive::derive(&mut p);
+    crate::save(&mut s, &p, &format!("apply pinned tracker {tracker_id} to array {array}"))?;
+    Ok(json!({"array": array, "tracking": p.arrays[array].tracking, "tracker": tracker_id, "motor_w": motor, "issues": solarcraft_model::validate::validate(&p)}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +449,7 @@ mod tests {
             "heat_pump" => json!({"id": "hp-1", "manufacturer": "Acme", "model": "AW 8", "hp_type": "air_water", "rated_heating_kw": 8, "cop_a7w35": 4.2, "cop_curve": [[-7, 2.9], [2, 3.5], [7, 4.2]]}),
             "boiler" => json!({"id": "bo-1", "manufacturer": "Acme", "model": "Gas 20", "fuel": "gas", "rated_kw": 20, "efficiency": 0.98}),
             "hot_water_tank" => json!({"id": "tank-1", "manufacturer": "Acme", "model": "DHW 300", "volume_l": 300, "standing_loss_kwh_per_day": 1.6}),
+            "ev_vehicle" => json!({"id": "ev-1", "manufacturer": "Generic", "model": "EV 60", "battery_kwh": 60, "ac_charge_kw": 11, "consumption_kwh_per_100km": 17}),
             _ => unreachable!(),
         }
     }
@@ -344,6 +487,68 @@ mod tests {
         let mut fu = sample("fuse");
         fu["fuse_class"] = json!("GPV");
         assert_eq!(canonical("fuse", &fu).unwrap()["fuse_class"], "gPV", "choices are matched without regard to case");
+    }
+
+    #[test]
+    fn pinning_records_provenance_applies_trackers_and_leaves_unpinned_projects_alone() {
+        let dir = std::env::temp_dir().join(format!("sc-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (lib, file) = (dir.join("lib.sqlite"), dir.join("p.solarcraft"));
+        crate::create_project(&file, "p", 48.0, 11.0, Some(8.0)).unwrap();
+        let hash_of = |f: &Path| { let p = crate::get_project(f).unwrap(); solarcraft_engine::inputs_hash(&p, "w") };
+        let before = hash_of(&file);
+        let mut t = sample("tracker");
+        t["power_consumption_w"] = json!(12.0);
+        crate::userlib::put(&lib, "tracker", &canonical("tracker", &t).unwrap(), "user").unwrap();
+        crate::userlib::put(&lib, "fuse", &canonical("fuse", &sample("fuse")).unwrap(), "user").unwrap();
+        assert_eq!(crate::userlib::pin(&lib, &file, "tracker", "trk-1").unwrap_err().code, "NOT_PINNABLE");
+        let r = pin(&lib, "local", &file, "tracker", "trk-1").unwrap();
+        assert_eq!(r["pinned"]["source"]["rev"], 1);
+        pin(&lib, "local", &file, "fuse", "fus-1").unwrap();
+        pin(&lib, "local", &file, "tracker", "trk-1").unwrap();
+        let listed = pinned(&file).unwrap();
+        assert_eq!(listed["pinned"].as_array().unwrap().len(), 2, "re-pinning replaces");
+        assert_eq!(hash_of(&file), before, "pinned records alone do not change the simulation inputs");
+        let a = apply_tracker(&file, 0, "trk-1", &json!({"axis_azimuth_deg": 0, "gcr": 0.4, "set_motor_power": true})).unwrap();
+        assert_eq!(a["tracking"]["kind"], "single_axis");
+        assert_eq!(a["tracking"]["max_rotation_deg"], 55.0);
+        assert_eq!(a["tracking"]["backtracking_gcr"], 0.4);
+        assert_eq!(a["motor_w"], 12.0);
+        assert_ne!(hash_of(&file), before);
+        assert_eq!(apply_tracker(&file, 0, "nope", &json!({})).unwrap_err().code, "NOT_FOUND");
+        unpin(&file, "fuse", "fus-1").unwrap();
+        assert!(unpin(&file, "fuse", "fus-1").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn generic_vehicles_are_valid_and_fill_a_fleet_group() {
+        let dir = std::env::temp_dir().join(format!("sc-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (lib, file) = (dir.join("lib.sqlite"), dir.join("p.solarcraft"));
+        for r in generic_ev_vehicles() { canonical("ev_vehicle", &r).unwrap(); }
+        assert_eq!(save_generic_ev_vehicles(&lib).unwrap()["saved"].as_array().unwrap().len(), 4);
+        assert!(save_generic_ev_vehicles(&lib).unwrap()["saved"].as_array().unwrap().is_empty(), "idempotent");
+        let mut bad = generic_ev_vehicles()[2].clone();
+        bad["v2g_discharge_kw"] = json!(0.0);
+        assert!(canonical("ev_vehicle", &bad).is_err());
+        crate::create_project(&file, "p", 48.0, 11.0, Some(8.0)).unwrap();
+        let fleet = json!({"groups": [{"name": "Staff", "vehicles": 3, "battery_kwh": 50.0, "initial_soc_pct": 50.0, "departure_soc_pct": 80.0, "trip_kwh": 10.0, "weekdays": [0, 1, 2, 3, 4],
+            "arrival_hour": 17, "departure_hour": 7, "charge_kw": 3.7, "charge_efficiency": 0.9}], "site_charge_kw": 30.0, "site_discharge_kw": 10.0});
+        crate::set_fields(&file, &[("/fleet".to_string(), fleet)]).unwrap();
+        let r = apply_vehicle(&lib, &file, 0, "generic-ev-suv-80-v2g", Some(40.0)).unwrap();
+        assert_eq!(r["group"]["battery_kwh"], 80.0);
+        assert_eq!(r["group"]["charge_kw"], 11.0);
+        assert_eq!(r["group"]["discharge_kw"], 10.0);
+        assert_eq!(r["group"]["trip_kwh"], 8.0);
+        let p = crate::get_project(&file).unwrap();
+        assert_eq!(p.library.pinned_categories[0].used_by, vec!["/fleet/groups/0".to_string()]);
+        assert!(apply_vehicle(&lib, &file, 3, "generic-ev-suv-80-v2g", None).is_err());
+        let r = apply_vehicle(&lib, &file, 0, "generic-ev-compact-40", None).unwrap();
+        assert_eq!(r["group"]["discharge_kw"], 0.0, "a vehicle without V2G cannot discharge");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

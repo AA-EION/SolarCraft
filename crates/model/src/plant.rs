@@ -306,6 +306,15 @@ pub struct StorageStrategy {
     /// inverter unit's PV input; the battery discharges through its battery inverter (AC coupling).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_controller: Option<crate::sysext::ChargeController>,
+    /// Further charge controllers on the same battery (STO-001); each takes one more inverter unit's PV input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_charge_controllers: Vec<crate::sysext::ChargeController>,
+    /// One DC bus converter shared by all charge controllers instead of one battery link each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_bus: Option<crate::sysext::DcBusConverter>,
+    /// Temperature dependence, calendar ageing and RC dynamics of the battery (STO-003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<crate::cellmodel::BatteryEffects>,
 }
 
 impl StorageStrategy {

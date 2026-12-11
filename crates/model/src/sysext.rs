@@ -25,6 +25,13 @@ pub struct SystemExtras {
     pub backup: Option<BackupBehaviour>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling: Option<Cooling>,
+    /// Book DC power below the inverter start threshold (`InverterSpec::start_power_w`) as its own
+    /// loss step (standby/threshold loss) instead of clipping (ELEC-007). Energy is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverter_threshold_loss: bool,
+    /// Network model of the transformer(s): impedance, short circuit, regulation (ELEC-008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<TransformerNetwork>,
 }
 
 impl SystemExtras {
@@ -62,6 +69,99 @@ impl Transformer {
     pub fn load_loss_at(&self, ac_w: f64) -> f64 {
         let loading = ac_w.max(0.0) / (self.rated_kva * 1000.0);
         self.load_loss_w * loading * loading
+    }
+}
+
+/// Network data of the plant transformer(s) for voltage-regulation and short-circuit studies
+/// (ELEC-008). Impedances follow the usual per-unit form: `z = u_k / 100`, split into `r` and `x`
+/// by the X/R ratio. The study (`solarcraft_engine::network`) refers everything to a common base.
+/// The first transformer is `plant_extras.transformer`; `second` is a second one in series
+/// (for example MV/LV at the inverters and HV/MV towards the grid). Losses of both are booked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransformerNetwork {
+    /// Impedance voltage of the first transformer, % (distribution transformers 4-6 %, larger 6-12 %).
+    pub uk_pct: f64,
+    /// X/R ratio of its short-circuit impedance (about 2-6 below 1 MVA, 5-15 above).
+    #[serde(default = "d_xr")]
+    pub x_over_r: f64,
+    /// Line-to-line voltage on the inverter side of the first transformer, kV.
+    #[serde(default = "d_lv_kv")]
+    pub lv_kv: f64,
+    /// Line-to-line voltage at the point of connection (grid side of the last transformer), kV.
+    #[serde(default = "d_pcc_kv")]
+    pub pcc_kv: f64,
+    /// Voltage between the two transformers, kV (only with `second`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_kv: Option<f64>,
+    /// Initial symmetrical short-circuit power of the grid at the point of connection, MVA. Absent: stiff grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_short_circuit_mva: Option<f64>,
+    /// X/R of the grid source impedance.
+    #[serde(default = "d_grid_xr")]
+    pub grid_x_over_r: f64,
+    /// Short-circuit current of the inverters as a multiple of their rated AC current (1.0-2.0; grid-following inverters about 1.1-1.5).
+    #[serde(default = "d_fault_pu")]
+    pub inverter_fault_current_pu: f64,
+    /// Voltage factor c_max of IEC 60909 (1.05 for low voltage with +6 % tolerance, 1.10 otherwise).
+    #[serde(default = "d_cmax")]
+    pub c_max: f64,
+    /// Apply the impedance correction factor K_T = 0.95 c_max / (1 + 0.6 x_T) of IEC 60909-0 to the transformers.
+    #[serde(default = "d_true")]
+    pub apply_kt: bool,
+    /// Reactive power exported with the active power at the plant's peak, % of P (positive: over-excited,
+    /// raises the voltage; negative: absorbing, as with a Q(U) or fixed power-factor setting).
+    #[serde(default, skip_serializing_if = "d_is_zero")]
+    pub reactive_pct_of_p: f64,
+    /// A second transformer in series, towards the grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<SeriesTransformer>,
+}
+
+/// Second transformer of the chain: its own losses (booked in series with the first) and impedance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeriesTransformer {
+    pub transformer: Transformer,
+    pub uk_pct: f64,
+    #[serde(default = "d_xr")]
+    pub x_over_r: f64,
+}
+
+fn d_xr() -> f64 { 6.0 }
+fn d_lv_kv() -> f64 { 0.4 }
+fn d_pcc_kv() -> f64 { 20.0 }
+fn d_grid_xr() -> f64 { 10.0 }
+fn d_fault_pu() -> f64 { 1.1 }
+fn d_cmax() -> f64 { 1.05 }
+fn d_true() -> bool { true }
+fn d_is_zero(v: &f64) -> bool { *v == 0.0 }
+
+impl TransformerNetwork {
+    pub fn valid(&self) -> bool {
+        let stage = |uk: f64, xr: f64| uk.is_finite() && (1.0..=25.0).contains(&uk) && xr.is_finite() && (0.5..=50.0).contains(&xr);
+        stage(self.uk_pct, self.x_over_r)
+            && (0.1..=200.0).contains(&self.lv_kv) && (0.1..=500.0).contains(&self.pcc_kv)
+            && self.mid_kv.is_none_or(|v| (0.1..=500.0).contains(&v))
+            && self.grid_short_circuit_mva.is_none_or(|s| s.is_finite() && s > 0.0 && s <= 1.0e6)
+            && self.grid_x_over_r.is_finite() && (0.1..=50.0).contains(&self.grid_x_over_r)
+            && (1.0..=2.5).contains(&self.inverter_fault_current_pu) && (1.0..=1.2).contains(&self.c_max)
+            && (-100.0..=100.0).contains(&self.reactive_pct_of_p)
+            && self.second.as_ref().is_none_or(|s| s.transformer.valid() && stage(s.uk_pct, s.x_over_r))
+    }
+}
+
+/// DC bus converter shared by several charge controllers (STO-001): every controller delivers
+/// onto one DC bus and a single converter with its own efficiency and power limit feeds the battery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DcBusConverter {
+    /// Bus-to-battery conversion efficiency, 0-1 (typical 0.96-0.99).
+    pub efficiency: f64,
+    /// Maximum power the converter passes into the battery, kW (input side).
+    pub max_power_kw: f64,
+}
+
+impl DcBusConverter {
+    pub fn valid(&self) -> bool {
+        (0.5..=1.0).contains(&self.efficiency) && self.max_power_kw.is_finite() && self.max_power_kw > 0.0
     }
 }
 

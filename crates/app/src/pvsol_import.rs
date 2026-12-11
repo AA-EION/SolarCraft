@@ -464,9 +464,9 @@ fn read(source: &Path) -> Result<Imported> {
     project.weather = Some(solarcraft_model::WeatherRef { hash: weather_hash.clone(), provider: weather.provenance.provider.clone(),
         summary: format!("{weather_member} · {HOURS} hours") });
     derive::derive(&mut project);
-    if let Some(temperatures) = saved_temperatures.filter(|_| !legacy_module_inputs) {
-        calibrate_module_temperature(&mut project, &weather, &weather_hash, temperatures, &mut warnings);
-    }
+    let calibrated = saved_temperatures.filter(|_| !legacy_module_inputs)
+        .is_some_and(|temperatures| calibrate_module_temperature(&mut project, &weather, &weather_hash, temperatures, &mut warnings));
+    if !calibrated { default_roof_temperature(&mut project, &mut warnings); }
     if system == "OnGridPVWithThermal" {
         if let Err(error) = thermal::apply(&mut project, root, &weather, &mut warnings) {
             warnings.push(format!("The saved thermal system could not be imported: {}", error.message));
@@ -799,14 +799,14 @@ fn read_saved_temperatures(bytes: &[u8]) -> Option<([f64; 12], [f64; 12])> {
 /// temperature matches the archived run. The Faiman rise is G / (u0 + u1·v), so
 /// dividing both coefficients by one factor scales the rise exactly.
 fn calibrate_module_temperature(project: &mut Project, weather: &Weather, weather_hash: &str,
-    (ambient, module): ([f64; 12], [f64; 12]), warnings: &mut Vec<String>) {
-    if project.arrays.len() != 1 { return; }
+    (ambient, module): ([f64; 12], [f64; 12]), warnings: &mut Vec<String>) -> bool {
+    if project.arrays.len() != 1 { return false; }
     let mut probe = project.clone();
     probe.storage = None;
     probe.loads.profile = LoadProfile::Synthetic { profile: solarcraft_model::plant::SyntheticProfile::Flat };
     let Ok(result) = solarcraft_engine::simulate(&probe, weather, weather_hash, None, |_| true) else {
         warnings.push("The archived module temperatures could not be used for calibration because the design does not simulate.".into());
-        return;
+        return false;
     };
     let mut sums = [[0.0f64; 3]; 12];
     for (k, hour) in weather.hours.iter().enumerate() {
@@ -820,7 +820,7 @@ fn calibrate_module_temperature(project: &mut Project, weather: &Weather, weathe
         let n = sums[m][2].max(1.0);
         if (sums[m][0] / n - ambient[m]).abs() > 0.5 {
             warnings.push("The archived ambient temperatures differ from the embedded weather; module temperatures are not calibrated.".into());
-            return;
+            return false;
         }
         ours += sums[m][1] / n - sums[m][0] / n;
         theirs += module[m] - ambient[m];
@@ -828,13 +828,29 @@ fn calibrate_module_temperature(project: &mut Project, weather: &Weather, weathe
     let ratio = theirs / ours;
     if !(0.3..=3.0).contains(&ratio) {
         warnings.push(format!("The archived module temperature rise differs from SolarCraft's by a factor of {ratio:.2}; not calibrated."));
-        return;
+        return false;
     }
     let sim = &mut project.simulation;
     sim.faiman_u0 = Field::user(sim.faiman_u0.value / ratio);
     sim.faiman_u1 = Field::user(sim.faiman_u1.value / ratio);
     warnings.push(format!("Module temperature: the archived monthly module temperatures rise {:.0} % as much above ambient as SolarCraft's {:?} model; its coefficients are scaled to match (Faiman U0 {:.1} W/m²K).",
         ratio * 100.0, sim.mounting.value, sim.faiman_u0.value));
+    true
+}
+
+/// Module temperature rise of PV*SOL's roof-mounted designs relative to SolarCraft's
+/// `RoofMounted` Faiman coefficients. Every example archive that saves monthly module
+/// temperatures for a roof-mounted design calibrates to 55-70 % (median 66 %), so archives
+/// without them use the median rather than SolarCraft's own default.
+const PVSOL_ROOF_RISE: f64 = 0.66;
+
+fn default_roof_temperature(project: &mut Project, warnings: &mut Vec<String>) {
+    let sim = &mut project.simulation;
+    if sim.mounting.value != solarcraft_model::Mounting::RoofMounted || sim.faiman_u0.origin == solarcraft_model::Origin::User { return; }
+    sim.faiman_u0 = Field::user(sim.faiman_u0.value / PVSOL_ROOF_RISE);
+    sim.faiman_u1 = Field::user(sim.faiman_u1.value / PVSOL_ROOF_RISE);
+    warnings.push(format!("Module temperature: the archive has no monthly module temperatures; the roof-mounted rise is set to {:.0} % of SolarCraft's default, the value PV*SOL roof-mounted archives calibrate to (Faiman U0 {:.1} W/m²K).",
+        PVSOL_ROOF_RISE * 100.0, sim.faiman_u0.value));
 }
 
 fn read_monthly_rear(root: Node<'_, '_>) -> Option<[f64; 12]> {

@@ -13,7 +13,30 @@ const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HolidayDate { pub month: u32, pub day: u32 }
 
-/// Built-in national holiday rules (fixed dates, Easter-relative and nth-weekday rules).
+/// Built-in holiday rules (fixed dates, Easter-relative and nth-weekday rules).
+///
+/// `de` and `es` are the nationwide holidays. A regional code (`de-by`, `es-ct`, ISO 3166-2
+/// subdivision in lower case) is the nationwide set plus the region's own statutory holidays that
+/// follow a fixed or Easter-relative rule. Rules that depend on the year's decree (for example
+/// Spanish Santiago on 25 July, which regions move or drop yearly) or on the municipality
+/// (Augsburg Peace Festival, Corpus Christi in parts of Saxony and Thuringia, Assumption in parts
+/// of Bavaria) are not included. Whit Sunday and Easter Sunday (statutory in Brandenburg) are
+/// Sundays already.
+///
+/// Germany (added to the nationwide set): Epiphany 6 Jan in BW, BY, ST; International Women's Day
+/// 8 Mar in BE and MV; Corpus Christi (Easter + 60) in BW, BY, HE, NW, RP, SL; Assumption 15 Aug in
+/// SL; World Children's Day 20 Sep in TH; Reformation Day 31 Oct in BB, HB, HH, MV, NI, SN, SH, ST,
+/// TH; All Saints 1 Nov in BW, BY, NW, RP, SL; Day of Repentance and Prayer (the Wednesday before
+/// 23 Nov) in SN.
+///
+/// Spain (added to the nationwide set; Holy Thursday is Easter - 3, Easter Monday Easter + 1):
+/// AN 28 Feb and Holy Thursday; AR 23 Apr and Holy Thursday; AS 8 Sep and Holy Thursday; CB 28 Jul,
+/// 15 Sep and Holy Thursday; CL 23 Apr and Holy Thursday; CM 31 May, Corpus Christi (Easter + 60) and
+/// Holy Thursday; CN 30 May and Holy Thursday; CT Easter Monday, 24 Jun, 11 Sep and 26 Dec; EX
+/// 8 Sep and Holy Thursday; GA Holy Thursday; IB 1 Mar, Holy Thursday and Easter Monday; MC 19 Mar,
+/// 9 Jun and Holy Thursday; MD 2 May and Holy Thursday; NC 3 Dec, Holy Thursday and Easter Monday;
+/// PV Holy Thursday and Easter Monday; RI 9 Jun and Holy Thursday; VC 19 Mar, Easter Monday,
+/// 24 Jun and 9 Oct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HolidayRegion {
@@ -29,6 +52,105 @@ pub enum HolidayRegion {
     Mx,
     /// Colombia, national holidays with the Emiliani-law Monday transfers.
     Co,
+    /// Germany: nationwide holidays plus those of the state BW.
+    #[serde(rename = "de-bw")]
+    DeBw,
+    /// Germany: nationwide holidays plus those of the state BY.
+    #[serde(rename = "de-by")]
+    DeBy,
+    /// Germany: nationwide holidays plus those of the state BE.
+    #[serde(rename = "de-be")]
+    DeBe,
+    /// Germany: nationwide holidays plus those of the state BB.
+    #[serde(rename = "de-bb")]
+    DeBb,
+    /// Germany: nationwide holidays plus those of the state HB.
+    #[serde(rename = "de-hb")]
+    DeHb,
+    /// Germany: nationwide holidays plus those of the state HH.
+    #[serde(rename = "de-hh")]
+    DeHh,
+    /// Germany: nationwide holidays plus those of the state HE.
+    #[serde(rename = "de-he")]
+    DeHe,
+    /// Germany: nationwide holidays plus those of the state MV.
+    #[serde(rename = "de-mv")]
+    DeMv,
+    /// Germany: nationwide holidays plus those of the state NI.
+    #[serde(rename = "de-ni")]
+    DeNi,
+    /// Germany: nationwide holidays plus those of the state NW.
+    #[serde(rename = "de-nw")]
+    DeNw,
+    /// Germany: nationwide holidays plus those of the state RP.
+    #[serde(rename = "de-rp")]
+    DeRp,
+    /// Germany: nationwide holidays plus those of the state SL.
+    #[serde(rename = "de-sl")]
+    DeSl,
+    /// Germany: nationwide holidays plus those of the state SN.
+    #[serde(rename = "de-sn")]
+    DeSn,
+    /// Germany: nationwide holidays plus those of the state ST.
+    #[serde(rename = "de-st")]
+    DeSt,
+    /// Germany: nationwide holidays plus those of the state SH.
+    #[serde(rename = "de-sh")]
+    DeSh,
+    /// Germany: nationwide holidays plus those of the state TH.
+    #[serde(rename = "de-th")]
+    DeTh,
+    /// Spain: nationwide holidays plus those of the autonomous community AN.
+    #[serde(rename = "es-an")]
+    EsAn,
+    /// Spain: nationwide holidays plus those of the autonomous community AR.
+    #[serde(rename = "es-ar")]
+    EsAr,
+    /// Spain: nationwide holidays plus those of the autonomous community AS.
+    #[serde(rename = "es-as")]
+    EsAs,
+    /// Spain: nationwide holidays plus those of the autonomous community CB.
+    #[serde(rename = "es-cb")]
+    EsCb,
+    /// Spain: nationwide holidays plus those of the autonomous community CL.
+    #[serde(rename = "es-cl")]
+    EsCl,
+    /// Spain: nationwide holidays plus those of the autonomous community CM.
+    #[serde(rename = "es-cm")]
+    EsCm,
+    /// Spain: nationwide holidays plus those of the autonomous community CN.
+    #[serde(rename = "es-cn")]
+    EsCn,
+    /// Spain: nationwide holidays plus those of the autonomous community CT.
+    #[serde(rename = "es-ct")]
+    EsCt,
+    /// Spain: nationwide holidays plus those of the autonomous community EX.
+    #[serde(rename = "es-ex")]
+    EsEx,
+    /// Spain: nationwide holidays plus those of the autonomous community GA.
+    #[serde(rename = "es-ga")]
+    EsGa,
+    /// Spain: nationwide holidays plus those of the autonomous community IB.
+    #[serde(rename = "es-ib")]
+    EsIb,
+    /// Spain: nationwide holidays plus those of the autonomous community MC.
+    #[serde(rename = "es-mc")]
+    EsMc,
+    /// Spain: nationwide holidays plus those of the autonomous community MD.
+    #[serde(rename = "es-md")]
+    EsMd,
+    /// Spain: nationwide holidays plus those of the autonomous community NC.
+    #[serde(rename = "es-nc")]
+    EsNc,
+    /// Spain: nationwide holidays plus those of the autonomous community PV.
+    #[serde(rename = "es-pv")]
+    EsPv,
+    /// Spain: nationwide holidays plus those of the autonomous community RI.
+    #[serde(rename = "es-ri")]
+    EsRi,
+    /// Spain: nationwide holidays plus those of the autonomous community VC.
+    #[serde(rename = "es-vc")]
+    EsVc,
 }
 
 /// Which weekday a holiday is billed as.
@@ -95,9 +217,48 @@ fn next_monday(doy: u32) -> u32 { doy + (7 - weekday(doy)) % 7 }
 
 fn fixed(month: u32, day: u32) -> u32 { CUM[month as usize - 1] + day - 1 }
 
+/// Regional extras of a German state (uppercase ISO code without `DE-`).
+fn de_extras(code: &str, e: u32, out: &mut dyn FnMut(u32)) {
+    let has = |list: &[&str]| list.contains(&code);
+    if has(&["BW", "BY", "ST"]) { out(fixed(1, 6)); }
+    if has(&["BE", "MV"]) { out(fixed(3, 8)); }
+    if has(&["BW", "BY", "HE", "NW", "RP", "SL"]) { out(e + 60); }
+    if has(&["SL"]) { out(fixed(8, 15)); }
+    if has(&["TH"]) { out(fixed(9, 20)); }
+    if has(&["BB", "HB", "HH", "MV", "NI", "SN", "SH", "ST", "TH"]) { out(fixed(10, 31)); }
+    if has(&["BW", "BY", "NW", "RP", "SL"]) { out(fixed(11, 1)); }
+    if has(&["SN"]) { if let Some(d) = (fixed(11, 16)..=fixed(11, 22)).find(|&d| weekday(d) == 2) { out(d); } }
+}
+
+/// Regional extras of a Spanish autonomous community (uppercase ISO code without `ES-`).
+fn es_extras(code: &str, e: u32, out: &mut dyn FnMut(u32)) {
+    let holy_thursday = !matches!(code, "CT" | "VC");
+    if holy_thursday { out(e - 3); }
+    let easter_monday = matches!(code, "CT" | "IB" | "NC" | "PV" | "VC");
+    if easter_monday { out(e + 1); }
+    let fixed_days: &[(u32, u32)] = match code {
+        "AN" => &[(2, 28)], "AR" | "CL" => &[(4, 23)], "AS" | "EX" => &[(9, 8)], "CB" => &[(7, 28), (9, 15)], "CM" => &[(5, 31)], "CN" => &[(5, 30)],
+        "CT" => &[(6, 24), (9, 11), (12, 26)], "GA" => &[(5, 17), (7, 25)], "IB" => &[(3, 1)], "MC" => &[(3, 19), (6, 9)], "MD" => &[(5, 2)], "NC" => &[(12, 3)], "RI" => &[(6, 9)],
+        "VC" => &[(3, 19), (6, 24), (10, 9)], _ => &[],
+    };
+    for &(m, d) in fixed_days { out(fixed(m, d)); }
+    if code == "CM" { out(e + 60); }
+}
+
 impl HolidayRegion {
+    /// The ISO subdivision code of a regional variant (`BY`, `CT`) and its country.
+    fn regional(self) -> Option<(&'static str, String)> {
+        let name = serde_json::to_value(self).ok()?.as_str()?.to_string();
+        let (country, code) = name.split_once('-')?;
+        Some((if country == "de" { "de" } else { "es" }, code.to_uppercase()))
+    }
+
     fn visit(self, out: &mut dyn FnMut(u32)) {
         let e = easter();
+        if let Some((country, code)) = self.regional() {
+            if country == "de" { HolidayRegion::De.visit(out); de_extras(&code, e, out); } else { HolidayRegion::Es.visit(out); es_extras(&code, e, out); }
+            return;
+        }
         match self {
             HolidayRegion::De => for d in [fixed(1, 1), e - 2, e + 1, fixed(5, 1), e + 39, e + 50, fixed(10, 3), fixed(12, 25), fixed(12, 26)] { out(d) },
             HolidayRegion::Es => for d in [fixed(1, 1), fixed(1, 6), e - 2, fixed(5, 1), fixed(8, 15), fixed(10, 12), fixed(11, 1), fixed(12, 6), fixed(12, 8), fixed(12, 25)] { out(d) },
@@ -113,6 +274,7 @@ impl HolidayRegion {
                 for d in [fixed(1, 1), e - 3, e - 2, fixed(5, 1), fixed(7, 20), fixed(8, 7), fixed(12, 8), fixed(12, 25)] { out(d) }
                 for d in [fixed(1, 6), fixed(3, 19), e + 39, e + 60, e + 68, fixed(6, 29), fixed(8, 15), fixed(10, 12), fixed(11, 1), fixed(11, 11)] { out(next_monday(d)) }
             }
+            _ => {} // regional variants are handled above
         }
     }
 }
@@ -183,6 +345,34 @@ mod tests {
         for (m, d) in [(2, 3), (3, 17), (11, 17), (9, 16)] { assert!(mx.contains(&md(m, d)), "{m}-{d}"); }
         let es = days(HolidayRegion::Es);
         assert!(es.contains(&md(4, 18)) && es.contains(&md(1, 6)) && es.len() == 10);
+    }
+
+    #[test]
+    fn german_states_and_spanish_communities_add_their_rules_to_the_national_set() {
+        let de = days(HolidayRegion::De);
+        let by = days(HolidayRegion::DeBy);
+        // 2025: Epiphany Monday 6 Jan, Corpus Christi Thursday 19 Jun, All Saints Saturday 1 Nov.
+        for (m, d) in [(1, 6), (6, 19), (11, 1)] { assert!(by.contains(&md(m, d)), "{m}-{d}"); }
+        assert!(de.iter().all(|x| by.contains(x)) && by.len() == de.len() + 3);
+        // Berlin: 8 March; Saxony: Reformation 31 Oct and Repentance Wednesday 19 Nov; Thuringia: 20 Sep.
+        assert!(days(HolidayRegion::DeBe).contains(&md(3, 8)));
+        let sn = days(HolidayRegion::DeSn);
+        assert!(sn.contains(&md(10, 31)) && sn.contains(&md(11, 19)) && weekday(md(11, 19)) == 2 && sn.len() == de.len() + 2);
+        assert!(days(HolidayRegion::DeTh).contains(&md(9, 20)));
+        assert_eq!(days(HolidayRegion::DeNi).len(), de.len() + 1, "Lower Saxony adds only Reformation Day");
+        // Spain: Catalonia has Easter Monday, 24 Jun, 11 Sep, 26 Dec and no Holy Thursday; Madrid has 2 May and Holy Thursday.
+        let es = days(HolidayRegion::Es);
+        let ct = days(HolidayRegion::EsCt);
+        for (m, d) in [(4, 21), (6, 24), (9, 11), (12, 26)] { assert!(ct.contains(&md(m, d)), "{m}-{d}"); }
+        assert!(!ct.contains(&md(4, 17)) && ct.len() == es.len() + 4);
+        let md_ = days(HolidayRegion::EsMd);
+        assert!(md_.contains(&md(5, 2)) && md_.contains(&md(4, 17)) && md_.len() == es.len() + 2);
+        // Codes round-trip through the project file.
+        let c: HolidayCalendar = serde_json::from_str(r#"{"regions": ["de-by", "es-ct"]}"#).unwrap();
+        assert_eq!(c.regions, vec![HolidayRegion::DeBy, HolidayRegion::EsCt]);
+        assert_eq!(serde_json::to_value(&c).unwrap()["regions"][1], "es-ct");
+        // The national codes are unchanged.
+        assert_eq!(serde_json::to_value(HolidayRegion::De).unwrap(), "de");
     }
 
     #[test]

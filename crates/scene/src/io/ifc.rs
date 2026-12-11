@@ -12,7 +12,9 @@
 //!
 //! Import: products with IfcTriangulatedFaceSet, IfcPolygonalFaceSet,
 //! IfcFacetedBrep / shell-based surface models, IfcExtrudedAreaSolid
-//! (rectangle and polyline profiles, with voids) and IfcMappedItem, placed
+//! (rectangle and polyline profiles, with voids) and IfcMappedItem;
+//! IfcRelVoidsElement openings of convex extruded shape are subtracted from
+//! their host element (windows and doors do not cast shade). Items, placed
 //! through IfcLocalPlacement chains, in the file's length unit.
 use super::{items, role_name, Fidelity, Format, Imported};
 use crate::mesh::{self, cross, dot, norm, sub};
@@ -401,6 +403,51 @@ impl Reader<'_> {
             other => { *self.lost.entry(other.to_string()).or_default() += 1; }
         }
     }
+    /// Convex prisms (as half-spaces) of an opening element's extruded
+    /// solids in world coordinates; `None` when its geometry is not a convex extrusion.
+    fn prisms(&mut self, opening: u64) -> Option<Vec<Vec<Plane>>> {
+        let (_, a) = self.get(opening)?.clone();
+        let m = self.placement(a.get(5).and_then(P::r), 0);
+        let pds = self.get(a.get(6).and_then(P::r)?)?.clone();
+        let mut out = vec![];
+        for rp in pds.1.get(2)?.l().iter().filter_map(P::r) {
+            let (_, ra) = self.get(rp)?.clone();
+            if ra.get(1).and_then(P::s).is_some_and(|s| s != "Body") { continue; }
+            for it in ra.get(3)?.l().iter().filter_map(P::r) {
+                let (t, ia) = self.get(it)?.clone();
+                if t != "IFCEXTRUDEDAREASOLID" { return None; }
+                let pos = compose(&m, &self.axis3(ia.get(1).and_then(P::r)));
+                let d = self.dir(ia.get(2).and_then(P::r), [0.0, 0.0, 1.0]);
+                let depth = ia.get(3).and_then(P::f).unwrap_or(0.0) * self.unit;
+                let (rings, ok) = self.profile(ia.first().and_then(P::r)?);
+                if !ok || rings.len() != 1 || rings[0].len() < 3 || depth <= 0.0 { return None; }
+                let base: Vec<V3> = rings[0].iter().map(|p| tp(&pos, *p)).collect();
+                let ext = tv(&pos, crate::mesh::scale(d, depth));
+                if !is_convex(&base) { return None; }
+                let top: Vec<V3> = base.iter().map(|p| crate::mesh::add(*p, ext)).collect();
+                let c = {
+                    let all: Vec<V3> = base.iter().chain(&top).copied().collect();
+                    let n = all.len() as f64;
+                    [all.iter().map(|p| p[0]).sum::<f64>() / n, all.iter().map(|p| p[1]).sum::<f64>() / n, all.iter().map(|p| p[2]).sum::<f64>() / n]
+                };
+                let mut planes: Vec<Plane> = vec![];
+                let mut add = |n: V3, p: V3| {
+                    let n = norm(n);
+                    if dot(n, n) < 0.5 { return; }
+                    let n = if dot(n, sub(c, p)) > 0.0 { crate::mesh::scale(n, -1.0) } else { n };
+                    planes.push((n, dot(n, p)));
+                };
+                add(mesh::normal(&base), base[0]);
+                add(mesh::normal(&base), top[0]);
+                for k in 0..base.len() {
+                    let j = (k + 1) % base.len();
+                    add(cross(sub(base[j], base[k]), ext), base[k]);
+                }
+                out.push(planes);
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
     fn profile(&mut self, r: u64) -> (Vec<Vec<V3>>, bool) {
         let Some((t, a)) = self.get(r).cloned() else { return (vec![], false) };
         match t.as_str() {
@@ -418,6 +465,85 @@ impl Reader<'_> {
             other => { *self.lost.entry(format!("profile {other}")).or_default() += 1; (vec![], false) }
         }
     }
+}
+
+
+/// Half-space `dot(n, p) <= d`.
+type Plane = (V3, f64);
+
+/// Clips a planar polygon by `plane`: (part inside, part outside), each empty
+/// when the polygon does not reach that side by more than `eps`.
+fn split_polygon(poly: &[V3], plane: &Plane, eps: f64) -> (Vec<V3>, Vec<V3>) {
+    let s: Vec<f64> = poly.iter().map(|p| dot(plane.0, *p) - plane.1).collect();
+    let (mx, mn) = (s.iter().cloned().fold(f64::MIN, f64::max), s.iter().cloned().fold(f64::MAX, f64::min));
+    if mx <= eps { return (poly.to_vec(), vec![]); }
+    if mn >= -eps { return (vec![], poly.to_vec()); }
+    let (mut ins, mut out) = (vec![], vec![]);
+    for i in 0..poly.len() {
+        let j = (i + 1) % poly.len();
+        let (a, b, sa, sb) = (poly[i], poly[j], s[i], s[j]);
+        if sa <= 0.0 { ins.push(a); }
+        if sa >= 0.0 { out.push(a); }
+        if (sa < 0.0 && sb > 0.0) || (sa > 0.0 && sb < 0.0) {
+            let t = sa / (sa - sb);
+            let x = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+            ins.push(x); out.push(x);
+        }
+    }
+    (ins, out)
+}
+
+fn poly_area(p: &[V3]) -> f64 {
+    let mut n = [0.0; 3];
+    for i in 1..p.len().saturating_sub(1) { let c = cross(sub(p[i], p[0]), sub(p[i + 1], p[0])); for k in 0..3 { n[k] += c[k]; } }
+    dot(n, n).sqrt() / 2.0
+}
+
+/// A convex polygon minus a convex prism (given as half-spaces): the convex
+/// pieces that remain, or `None` when the prism does not touch the polygon.
+fn cut_convex(poly: &[V3], planes: &[Plane]) -> Option<Vec<Vec<V3>>> {
+    let eps = 1e-7;
+    let (mut rest, mut pieces) = (poly.to_vec(), vec![]);
+    for pl in planes {
+        let (ins, out) = split_polygon(&rest, pl, eps);
+        if out.len() >= 3 && poly_area(&out) > 1e-9 { pieces.push(out); }
+        rest = ins;
+        if rest.len() < 3 { return None; }
+    }
+    if poly_area(&rest) <= 1e-9 { return None; }
+    Some(pieces)
+}
+
+/// Removes the volume of convex openings from the faces (planar polygon
+/// minus prism, per triangle). Returns how many faces were cut.
+fn subtract_prisms(faces: &mut Vec<MeshFace>, prisms: &[Vec<Plane>]) -> usize {
+    let mut cut = 0;
+    for pr in prisms {
+        let mut next = Vec::with_capacity(faces.len());
+        for f in faces.drain(..) {
+            let tris = mesh::triangulate(&crate::mesh::Face { id: String::new(), object: String::new(), role: mesh::Role::Imported, outer: f.outer.clone(), holes: f.holes.clone(), opacity: 1.0 });
+            let res: Vec<Option<Vec<Vec<V3>>>> = tris.iter().map(|t| cut_convex(t, pr)).collect();
+            if res.iter().all(Option::is_none) { next.push(f); continue; }
+            cut += 1;
+            for (t, r) in tris.iter().zip(res) {
+                match r { None => next.push(MeshFace { outer: t.to_vec(), holes: vec![] }), Some(ps) => next.extend(ps.into_iter().map(|p| MeshFace { outer: p, holes: vec![] })) }
+            }
+        }
+        *faces = next;
+    }
+    cut
+}
+
+fn is_convex(ring: &[V3]) -> bool {
+    let n = mesh::normal(ring);
+    let mut sign = 0.0;
+    for i in 0..ring.len() {
+        let (a, b, c) = (ring[i], ring[(i + 1) % ring.len()], ring[(i + 2) % ring.len()]);
+        let d = dot(cross(sub(b, a), sub(c, b)), n);
+        if d.abs() < 1e-12 { continue; }
+        if sign == 0.0 { sign = d.signum(); } else if d.signum() != sign { return false; }
+    }
+    true
 }
 
 const SKIP: &[&str] = &["IFCOPENINGELEMENT", "IFCSPACE", "IFCVIRTUALELEMENT", "IFCANNOTATION", "IFCGRID"];
@@ -458,8 +584,10 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
     }
     let mut layer_of_rep: HashMap<u64, String> = HashMap::new();
     for (t, a) in e.values() { if t == "IFCPRESENTATIONLAYERASSIGNMENT" { let n = a.first().and_then(P::s).unwrap_or("").to_string(); for r in a.get(2).map(|x| x.l()).unwrap_or(&[]).iter().filter_map(P::r) { layer_of_rep.insert(r, n.clone()); } } }
-    let openings = e.values().filter(|(t, _)| t == "IFCRELVOIDSELEMENT").count();
-    if openings > 0 { fid.lost(format!("{openings} openings (IfcOpeningElement voids) are not cut out of their walls or slabs")); }
+    // IfcRelVoidsElement: (relating element, opening element).
+    let mut voids: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (t, a) in e.values() { if t == "IFCRELVOIDSELEMENT" { if let (Some(w), Some(o)) = (a.get(4).and_then(P::r), a.get(5).and_then(P::r)) { voids.entry(w).or_default().push(o); } } }
+    let (mut cut_faces, mut cut_openings, mut kept_openings) = (0usize, 0usize, 0usize);
     let mut imp = Imported::default();
     // Georeference.
     let tn_ctx = e.values().find(|(t, _)| t == "IFCGEOMETRICREPRESENTATIONCONTEXT").and_then(|(_, a)| a.get(5).and_then(P::r));
@@ -496,6 +624,13 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
             for it in e[&rp].1.get(3).map(|x| x.l().to_vec()).unwrap_or_default().iter().filter_map(P::r) { r.item(it, &m, &mut faces, 0); }
         }
         if faces.is_empty() { continue; }
+        if let Some(ops) = voids.get(&id) {
+            let mut ops = ops.clone();
+            ops.sort();
+            let mut prisms = vec![];
+            for o in ops { match r.prisms(o) { Some(p) => { cut_openings += 1; prisms.extend(p); } None => kept_openings += 1 } }
+            cut_faces += subtract_prisms(&mut faces, &prisms);
+        }
         fid.triangles += faces.iter().map(|f| f.outer.len() - 2).sum::<usize>();
         let gid = a.first().and_then(P::s).unwrap_or("").to_string();
         let nm = a.get(2).and_then(P::s).unwrap_or("").to_string();
@@ -507,6 +642,8 @@ pub fn import(bytes: &[u8], name: &str) -> Result<Imported, String> {
         for (k, v) in props { if !k.starts_with("SolarCraft") { o.properties.insert(k, v); } }
         imp.objects.push(o);
     }
+    if cut_openings > 0 { fid.note(format!("{cut_openings} openings (IfcRelVoidsElement, convex extrusions) subtracted from their walls and slabs ({cut_faces} faces cut; jamb and sill faces are not added)")); }
+    if kept_openings > 0 { fid.lost(format!("{kept_openings} openings (IfcOpeningElement voids) with non-extruded or non-convex geometry are not cut out of their walls or slabs")); }
     for (k, n) in r.lost { fid.lost(format!("{n} × {k}")); }
     imp.fidelity = fid;
     Ok(imp)

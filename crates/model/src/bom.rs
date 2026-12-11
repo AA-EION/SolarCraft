@@ -99,7 +99,11 @@ pub fn bill_of_materials(p: &Project) -> Bom {
         let metal = match c.metal { crate::cable::Metal::Copper => "Cu", crate::cable::Metal::Aluminium => "Al" };
         let kind = match c.kind { Kind::AcThree => "3-phase ", Kind::AcSingle => "1-phase ", _ => "" };
         let model = format!("{}{metal} cable {} mm²", if dc { "" } else { kind }, c.area_mm2);
-        g.add(if dc { "dc_cable" } else { "ac_cable" }, "", &model, per_circuit * f64::from(c.circuits), "m", &format!("cable plan: {}", c.label));
+        let category = if dc { "dc_cable" } else { "ac_cable" };
+        match crate::pinned::pinned_cable(p, c) {
+            Some(r) => g.add(category, r.manufacturer(), &format!("{} ({}{metal} {} mm²)", r.model(), if dc { "" } else { kind }, c.area_mm2), per_circuit * f64::from(c.circuits), "m", &format!("cable plan: {}; pinned cable {}", c.label, r.id)),
+            None => g.add(category, "", &model, per_circuit * f64::from(c.circuits), "m", &format!("cable plan: {}", c.label)),
+        }
     }
     let scene = p.scene.as_ref();
     if !dc_planned {
@@ -115,8 +119,11 @@ pub fn bill_of_materials(p: &Project) -> Bom {
         let mut placed = 0;
         for f in scene.fields.iter().filter(|f| f.array_id.is_some() && !f.modules.is_empty()) {
             placed += f.modules.len() as u32;
-            let model = match f.mount { solarcraft_scene::place::Mount::Roof { .. } => "Roof mounting set (per module)", solarcraft_scene::place::Mount::RoofRack { .. } => "Elevated flat-roof rack set (per module)", _ => "Ground rack mounting set (per module)" };
-            g.add("mounting", "", model, f.modules.len() as f64, "pcs", &format!("3D scene: {}", f.name));
+            let (kind, model) = match f.mount { solarcraft_scene::place::Mount::Roof { .. } => ("roof", "Roof mounting set (per module)"), solarcraft_scene::place::Mount::RoofRack { .. } => ("roof_rack", "Elevated flat-roof rack set (per module)"), _ => ("ground", "Ground rack mounting set (per module)") };
+            match crate::pinned::pinned_mounting(p, kind) {
+                Some(r) => g.add("mounting", r.manufacturer(), &format!("{} (per module)", r.model()), f.modules.len() as f64, "pcs", &format!("3D scene: {}; pinned mounting system {}", f.name, r.id)),
+                None => g.add("mounting", "", model, f.modules.len() as f64, "pcs", &format!("3D scene: {}", f.name)),
+            }
         }
         scene_modules = Some(placed);
     }
@@ -125,7 +132,10 @@ pub fn bill_of_materials(p: &Project) -> Bom {
             DeviceKind::StringFuse => "string_fuse", DeviceKind::DcIsolator => "dc_isolator", DeviceKind::SpdDc => "spd_dc",
             DeviceKind::AcBreaker => "ac_breaker", DeviceKind::Rcd => "rcd", DeviceKind::SpdAc => "spd_ac",
         };
-        g.add(category, "", &d.designation, f64::from(d.quantity), "pcs", &format!("protection devices: {}", d.unit_name));
+        match crate::pinned::pinned_protection(p, &d) {
+            Some(r) => g.add(category, r.manufacturer(), &format!("{} ({})", r.model(), d.designation), f64::from(d.quantity), "pcs", &format!("protection devices: {}; pinned {} {}", d.unit_name, r.kind, r.id)),
+            None => g.add(category, "", &d.designation, f64::from(d.quantity), "pcs", &format!("protection devices: {}", d.unit_name)),
+        }
     }
     let lines = g.0.into_iter().map(|((rank, manufacturer, model, unit), (quantity, sources))| BomLine {
         category: ORDER.get(rank).copied().unwrap_or("other"), manufacturer, model,
@@ -167,6 +177,24 @@ mod tests {
         let dc: Vec<_> = bom.lines.iter().filter(|l| l.category == "dc_cable").map(|l| (l.model.as_str(), l.quantity)).collect();
         assert_eq!(dc, vec![("Cu cable 10 mm²", 40.0), ("Cu cable 6 mm²", 120.0)]);
         assert_eq!(qty(&bom, "ac_cable"), 60.0);
+    }
+
+    #[test]
+    fn pinned_mounting_cable_and_protection_name_the_parts() {
+        use crate::pinned::{PinSource, PinnedRecord};
+        let mut p = Project::new("p", "p", 48.0, 11.0);
+        p.set_by_pointer("/arrays/0/target_kwp", serde_json::json!(8.0)).unwrap();
+        let row: crate::cable::Circuit = serde_json::from_value(serde_json::json!({"label": "a", "kind": "dc_string", "metal": "copper", "length_m": 20, "area_mm2": 6.0,
+            "temperature_c": 30, "voltage_v": 400, "current_a": 10, "circuits": 1, "target_drop_pct": 2})).unwrap();
+        p.cable_plan = vec![row];
+        let before = bill_of_materials(&p);
+        let pin = |kind: &str, id: &str, mut body: serde_json::Value| { body["id"] = id.into(); body["manufacturer"] = "Acme".into(); body["model"] = id.into(); PinnedRecord { kind: kind.into(), id: id.into(), record: body, source: PinSource::default(), used_by: vec![] } };
+        p.library.pinned_categories.push(pin("cable", "Solar6", serde_json::json!({"conductor": "copper", "cross_section_mm2": 6.0, "use": "dc_string"})));
+        p.library.pinned_categories.push(pin("circuit_breaker", "CB125", serde_json::json!({"rated_current_a": 125, "rated_voltage_v": 400, "poles": 4})));
+        let after = bill_of_materials(&p);
+        assert!(after.lines.iter().any(|l| l.category == "dc_cable" && l.manufacturer == "Acme" && l.model.starts_with("Solar6")));
+        assert!(after.lines.iter().any(|l| l.category == "ac_breaker" && l.model.starts_with("CB125")));
+        assert_eq!(qty(&before, "dc_cable"), qty(&after, "dc_cable"));
     }
 
     #[test]

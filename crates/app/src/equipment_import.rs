@@ -274,6 +274,27 @@ fn inverter_json<'a>(root: &'a Block, file: &str) -> Result<(Value, Reader<'a>)>
         curve.sort_by(|a, b| a[0].total_cmp(&b[0]));
         curve.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9);
         if curve.len() >= 2 { o.insert("efficiency_curve".into(), json!(curve)); if p_nom_dc.is_none() { o.insert("pdc_nominal_w".into(), json!(pdc)); } }
+        // Three-voltage curves (ELEC-007): one profile per DC voltage, mapped to `voltage_efficiency`.
+        if usable.len() >= 2 && usable.len() == profiles.len() {
+            let listed: Vec<f64> = r.s("VNomEff").map(|v| v.split([',', ';', ' ']).filter_map(num).collect()).unwrap_or_default();
+            let window = [vmin, vmax];
+            let (voltages, assumed) = if listed.len() == usable.len() { (Some(listed), false) }
+                else if usable.len() == 3 { (Some(vec![vmin, r.f("VMppNom").unwrap_or(0.5 * (vmin + vmax)), vmax]), true) }
+                else if usable.len() == 2 { (Some(window.to_vec()), true) } else { (None, false) };
+            if let Some(volts) = voltages.filter(|v| v.windows(2).all(|w| w[1] > w[0])) {
+                let curves: Vec<solarcraft_model::equipment::VoltageCurve> = usable.iter().zip(&volts).map(|(prof, &v_dc)| {
+                    let mut c: Vec<[f64; 2]> = prof.1.iter().filter(|p| p[0] > 0.0 && p[1] >= 0.0).map(|p| [p[0] * 1000.0 / pdc, (p[1] / p[0]).min(1.0)]).collect();
+                    c.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    c.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-9);
+                    solarcraft_model::equipment::VoltageCurve { v_dc, curve: c }
+                }).collect();
+                let ve = solarcraft_model::equipment::VoltageEfficiency { curves };
+                if ve.valid() {
+                    o.insert("voltage_efficiency".into(), json!(ve));
+                    if assumed { r.warn("no VNomEff voltages in the file: the profiles were assigned to the MPP window minimum, nominal and maximum voltage"); }
+                } else { r.warn("the per-voltage efficiency profiles are not valid curves; only the middle profile is used"); }
+            }
+        }
         un.insert("ond_efficiency_profiles_kw_in_out".into(), json!(usable.iter().map(|p| json!({"profile": p.0, "points": p.1})).collect::<Vec<_>>()));
         if usable.len() > 1 { r.warn(format!("{} efficiency profiles (one per DC voltage): profile {} is used, all are kept in unverified", usable.len(), main.0)); }
     } else { r.warn("no efficiency profile (ProfilPIO) in the file; the PVWatts curve with the European efficiency is used"); }
@@ -532,6 +553,38 @@ End of PVObject pvGInverter
         let i = parse_equipment(comma.as_bytes(), "e.pan", None).unwrap();
         assert!(i.decimal_comma);
         for k in ["v_oc", "i_sc", "v_mp", "i_mp", "length_m", "gamma_pmp", "alpha_sc", "beta_voc"] { assert!((i.record[k].as_f64().unwrap() - base[k].as_f64().unwrap()).abs() < 1e-12, "{k}"); }
+    }
+
+    #[test]
+    fn ond_three_profiles_become_voltage_dependent_efficiency_curves() {
+        use solarcraft_model::equipment::InverterSpec;
+        // Without voltages in the file the profiles map to the MPP window minimum, nominal and maximum.
+        let i = parse_equipment(OND.as_bytes(), "NL-INV-5K.OND", None).unwrap();
+        let inv: InverterSpec = serde_json::from_value(i.record.clone()).unwrap();
+        let ve = inv.voltage_efficiency.as_ref().expect("voltage curves");
+        assert_eq!(ve.curves.iter().map(|c| c.v_dc).collect::<Vec<_>>(), [125.0, 360.0, 500.0]);
+        assert!(ve.valid() && i.warnings.iter().any(|w| w.contains("MPP window")));
+        // Profile 1 at 5.15 kW input: 4.98 kW out; profile 3: 4.95 kW out.
+        assert!((ve.curves[0].curve.last().unwrap()[1] - 4.98 / 5.15).abs() < 1e-9 && (ve.curves[2].curve.last().unwrap()[1] - 4.95 / 5.15).abs() < 1e-9);
+        assert!((inv.efficiency_v(5150.0, Some(500.0)) - 4.95 / 5.15).abs() < 1e-9);
+        // Voltages listed in the file win and no assumption is reported.
+        let listed = OND.replace("VMppNom=360", "VMppNom=360\n  VNomEff=150,380,520");
+        let i = parse_equipment(listed.as_bytes(), "NL-INV-5K.OND", None).unwrap();
+        let inv: InverterSpec = serde_json::from_value(i.record).unwrap();
+        assert_eq!(inv.voltage_efficiency.unwrap().curves.iter().map(|c| c.v_dc).collect::<Vec<_>>(), [150.0, 380.0, 520.0]);
+        assert!(!i.warnings.iter().any(|w| w.contains("MPP window")));
+    }
+
+    #[test]
+    fn cec_test_efficiencies_become_voltage_curves() {
+        use solarcraft_model::equipment::VoltageEfficiency;
+        let eff = [[0.90, 0.94, 0.955, 0.965, 0.968, 0.966], [0.92, 0.95, 0.96, 0.97, 0.972, 0.97], [0.91, 0.94, 0.955, 0.965, 0.967, 0.964]];
+        let ve = VoltageEfficiency::from_cec_test([220.0, 400.0, 600.0], eff, 0.95).expect("valid curves");
+        assert_eq!(ve.curves.len(), 3);
+        // 100 % of the AC rating needs P_ac / eta of DC: 0.95 / 0.97 of the DC nominal power at the nominal voltage.
+        let last = ve.curves[1].curve.last().unwrap();
+        assert!((last[0] - 0.95 / 0.97).abs() < 1e-12 && (last[1] - 0.97).abs() < 1e-12);
+        assert!(VoltageEfficiency::from_cec_test([400.0, 400.0, 600.0], eff, 0.95).is_none());
     }
 
     #[test]

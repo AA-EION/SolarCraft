@@ -9,6 +9,7 @@
 pub mod derive;
 pub mod equipment;
 pub mod tracking;
+pub mod pinned;
 pub mod horizon;
 pub mod climate;
 pub mod horizon_import;
@@ -30,6 +31,7 @@ pub mod devices;
 pub mod bom;
 pub mod simmodels;
 pub mod sysext;
+pub mod single_line;
 pub mod cellmodel;
 pub use simmodels::{CellTemperatureModel, DiffuseModel, IamModel};
 
@@ -421,6 +423,9 @@ pub struct Project {
     /// transfer time and grid-forming check, heat-pump cooling. Off by default.
     #[serde(default, skip_serializing_if = "sysext::SystemExtras::is_default")]
     pub plant_extras: sysext::SystemExtras,
+    /// Editable single-line diagram (positions, labels, added elements); generated from the plant when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_line: Option<single_line::SingleLine>,
     /// Unknown top-level fields of a supported schema revision (written by a
     /// newer patch release or another tool). Kept verbatim and written back on
     /// save so a round trip never drops them; never read by the engine.
@@ -464,7 +469,7 @@ impl Project {
             library,
             electrical: Default::default(), grid: Default::default(), loads: Default::default(), storage: None, workflow: Default::default(), cable_plan: vec![], network_fault_studies: vec![], hourly_cables: Default::default(), ev: None, fleet: None, imported_ev_groups: vec![], heating: None, heat_store: None, island_plan: None, island_clusters: vec![],
             additional_storage: vec![], consumer_loads: vec![], tariff: Default::default(), economics: Default::default(), variants: vec![], scene: None,
-            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(), ac_phases: Default::default(), plant_extras: Default::default(), extra: Default::default(),
+            use_archived_scene_shading: false, roof_photos: vec![], report: Default::default(), ac_phases: Default::default(), plant_extras: Default::default(), single_line: None, extra: Default::default(),
         };
         derive::derive(&mut p);
         p
@@ -573,6 +578,23 @@ impl Project {
             ("/tariff", "dynamic", serde_json::Value::Null)] {
             if pointer.strip_prefix(parent).and_then(|rest| rest.strip_prefix('/')).is_some_and(|rest| rest.split('/').next() == Some(key)) {
                 if let Some(section) = doc.pointer_mut(parent).and_then(serde_json::Value::as_object_mut) { section.entry(key).or_insert(empty); }
+            }
+        }
+        // Optional plant-extras and storage-strategy blocks are omitted while unset; make them addressable.
+        if pointer == "/plant_extras" || pointer.starts_with("/plant_extras/") {
+            if let Some(root) = doc.as_object_mut() {
+                let extras = root.entry("plant_extras").or_insert_with(|| serde_json::json!({}));
+                if let (Some(key), Some(map)) = (pointer.strip_prefix("/plant_extras/").and_then(|r| r.split('/').next()), extras.as_object_mut()) {
+                    map.entry(key.to_string()).or_insert(serde_json::Value::Null);
+                }
+            }
+        }
+        if pointer == "/storage/strategy" || pointer.starts_with("/storage/strategy/") {
+            if let Some(storage) = doc.get_mut("storage").and_then(serde_json::Value::as_object_mut) {
+                let strategy = storage.entry("strategy").or_insert_with(|| serde_json::json!({}));
+                if let (Some(key), Some(map)) = (pointer.strip_prefix("/storage/strategy/").and_then(|r| r.split('/').next()), strategy.as_object_mut()) {
+                    map.entry(key.to_string()).or_insert(serde_json::Value::Null);
+                }
             }
         }
         let target = doc.pointer_mut(pointer).ok_or_else(|| format!("no such field: {pointer}"))?;

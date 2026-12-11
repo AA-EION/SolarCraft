@@ -22,6 +22,9 @@ struct Cli {
 enum Mode { Easy, Detailed }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum OptionsAction { Get, Set }
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Format { Pdf, Docx }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -77,6 +80,9 @@ enum Cmd {
     ReportTemplate { action: String, #[arg(long)] name: Option<String>, #[arg(long)] json: Option<PathBuf>, #[arg(long)] file: Option<PathBuf> },
     /// Render a configurable chart of the latest results from a JSON spec file (SVG or PNG by extension).
     Chart { file: PathBuf, #[arg(long)] spec: PathBuf, #[arg(short, long)] out: PathBuf, #[arg(long)] lang: Option<String> },
+    /// Per-user options (same document as the Options dialog): `options get [key]`, `options set key=value ...` (value is JSON, bare words are strings, `null` clears a key).
+    Options { action: OptionsAction, /// Key for `get`, or `key=value` assignments for `set`.
+        args: Vec<String> },
     /// Undo the last change.
     Undo { file: PathBuf },
     /// Redo the last undone change (any new edit clears what can be redone).
@@ -241,6 +247,29 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
             let edits = assignments.iter().map(|a| parse_assignment(a)).collect::<Result<Vec<_>, _>>().map_err(|m| app::AppError { code: "INVALID_ARGUMENT", message: m })?;
             let p = app::set_fields(&file, &edits)?;
             print(j, &p, || println!("Updated {} field(s). Array 1: {:.2} kWp, {} × {} modules", edits.len(), p.arrays[0].target_kwp.value, p.arrays[0].strings.value, p.arrays[0].modules_per_string.value));
+        }
+        Cmd::Options { action, args } => {
+            let invalid = |m: String| app::AppError { code: "INVALID_ARGUMENT", message: m };
+            let r = match action {
+                OptionsAction::Get => {
+                    let all = api("ui_settings", json!({}))?;
+                    match args.as_slice() {
+                        [] => all,
+                        [key] => all["settings"].get(key.as_str()).cloned().ok_or_else(|| invalid(format!("unknown option '{key}'")))?,
+                        _ => return Err(invalid("options get takes at most one key".into())),
+                    }
+                }
+                OptionsAction::Set => {
+                    if args.is_empty() { return Err(invalid("options set needs key=value assignments".into())); }
+                    let mut params = serde_json::Map::new();
+                    for a in &args {
+                        let (k, v) = a.split_once('=').ok_or_else(|| invalid(format!("'{a}' is not key=value")))?;
+                        params.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string())));
+                    }
+                    api("set_ui_settings", Value::Object(params))?
+                }
+            };
+            print(j, &r, || println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()));
         }
         Cmd::Mode { file, mode } => {
             let m = match mode { Mode::Easy => solarcraft_model::DesignMode::Easy, Mode::Detailed => solarcraft_model::DesignMode::Detailed };

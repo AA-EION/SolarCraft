@@ -51,7 +51,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "results_hours", "chart_list", "report_template_list", "results_channels", "results_heatmap", "results_environment", "iv_curves", "report_picture_list",
     "cash_flow", "sensitivity", "compare_variants", "library_list", "catalog_search", "catalog_details", "scene_get", "scene_library", "scene_rules",
     "scene_shade_frames", "scene_shade_frequency", "scene_heatmap", "scene_cables", "scene_shading", "scene_render", "equipment_updates", "list_templates",
-    "user_defaults", "history", "size_debt", "offgrid_sizing", "compare_pvsol", "consumption_list", "category_search", "library_search_merged", "recovery_list",
+    "user_defaults", "history", "size_debt", "offgrid_sizing", "compare_pvsol", "consumption_list", "category_search", "library_search_merged", "recovery_list", "catalog_compare", "help_search", "help_topic",
 ];
 
 /// The argument every mutating tool accepts (added to the advertised input schemas).
@@ -223,6 +223,40 @@ struct CategorySaveArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct CategoryPinArgs {
+    /// Project file.
+    file: String,
+    /// Category kind, for example tracker, mounting_system, fuse, circuit_breaker, spd, cable or ev_vehicle.
+    category: String,
+    /// Record id in the workspace library.
+    id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct CatalogCompareArgs {
+    /// Family: module, pvinverter or inverter, batterysystem or battery, batteryinverter, generator, or a library category kind.
+    family: String,
+    /// 2 to 6 record ids.
+    ids: Vec<String>,
+    /// catalog (default, imported catalog) or library (workspace library).
+    source: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HelpSearchArgs {
+    query: String,
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct HelpTopicArgs {
+    /// Topic id from help_search, for example user/options.
+    id: String,
+    /// Optional section heading or anchor.
+    section: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct CategorySearchArgs {
     /// tracker, mounting_system, fuse, circuit_breaker, spd, cable, heat_pump, boiler or hot_water_tank; all when omitted.
     category: Option<String>,
@@ -248,6 +282,22 @@ struct DefaultsArgs {
     defaults: Value,
     #[serde(default)]
     replace: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SingleLineArgs {
+    /// Project file within the MCP workspace.
+    file: String,
+    /// get (default), update or render.
+    action: Option<String>,
+    /// For update: mode (patch, set, regenerate, reset) with nodes, add_nodes, add_edges, remove_nodes, remove_edges or single_line.
+    update: Option<Value>,
+    /// For render: svg (inline unless output is given) or pdf (needs output).
+    format: Option<String>,
+    /// For render: output file within the workspace.
+    output: Option<String>,
+    /// For render: report language code.
+    lang: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1027,6 +1077,12 @@ impl SolarCraftMcp {
         self.api("protection_devices", json!({"file": f}))
     }
 
+    #[tool(description = "Transformer network study for plant_extras.transformer and plant_extras.network (impedance voltage uk, X/R, optional second transformer in series, grid short-circuit power): per-stage impedance and voltage regulation, voltage rise at the plant bus and the point of connection at the peak export (optional peak_ac_kw, default the inverters' AC rating) and IEC 60909-style short-circuit levels with the grid and inverter contributions at each bus. Screening values for protection studies.")]
+    async fn get_transformer_network(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("transformer_network", json!({"file": f}))
+    }
+
     #[tool(description = "Per-phase apparent power of the inverters assigned to L1/L2/L3 (set the ac_phases section: assignments by unit id, optional unbalance_limit_va, default 4600 VA) and the unbalance against the limit.")]
     async fn get_phase_balance(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, ErrorData> {
         let f = self.path(&a.file, true, true)?;
@@ -1343,6 +1399,26 @@ impl SolarCraftMcp {
         self.api("scene_import", json!({"file": f, "source": src, "options": a.options.unwrap_or(json!({})), "preview": a.preview}))
     }
 
+    #[tool(description = "Editable single-line diagram generated from the plant, protection devices and cable plan: get it, update positions, labels and added elements (saved in the project), or render it to SVG or PDF.")]
+    async fn single_line(&self, Parameters(a): Parameters<SingleLineArgs>) -> Result<CallToolResult, ErrorData> {
+        let file = self.path(&a.file, true, true)?;
+        match a.action.as_deref().unwrap_or("get") {
+            "get" => self.api("single_line_get", json!({"file": file})),
+            "update" => {
+                let mut request = a.update.unwrap_or_else(|| json!({}));
+                request["file"] = json!(file);
+                self.api("single_line_update", request)
+            }
+            "render" => {
+                let mut request = json!({"file": file, "format": a.format.unwrap_or_else(|| "svg".into())});
+                if let Some(lang) = a.lang { request["lang"] = json!(lang); }
+                if let Some(output) = a.output { request["output"] = json!(self.path(&output, false, false)?); }
+                self.api("single_line_render", request)
+            }
+            _ => Err(ErrorData::invalid_params("action must be get, update or render".to_string(), None)),
+        }
+    }
+
     #[tool(description = "Preview, load, or save radial AC/DC fault studies, device duty and upstream/downstream coordination using explicit source, conductor and device inputs.")]
     async fn network_faults(&self, Parameters(a): Parameters<NetworkFaultArgs>) -> Result<CallToolResult, ErrorData> {
         let file = self.path(&a.file, true, true)?;
@@ -1464,6 +1540,23 @@ impl SolarCraftMcp {
         if !app::categories::is_category(&a.category) { return Err(ErrorData::invalid_params(format!("'{}' is not a catalog category; use {}", a.category, app::categories::kinds().join(", ")), None)); }
         self.api("library_save", json!({"library": self.library(), "kind": a.category, "record": a.record}))
     }
+
+    #[tool(description = "Pin a category record (tracker, mounting system, fuse, circuit breaker, SPD, cable, thermal equipment, EV vehicle) from the workspace library into the project as an embedded copy with provenance. Pinned mounting systems, cables and protection devices name the parts in the bill of materials; pinned protection devices are checked against the computed duty by validate. One undoable change.")]
+    async fn category_pin(&self, Parameters(a): Parameters<CategoryPinArgs>) -> Result<CallToolResult, ErrorData> {
+        let f = self.path(&a.file, true, true)?;
+        self.api("category_pin", json!({"library": self.library(), "file": f, "kind": a.category, "id": a.id}))
+    }
+
+    #[tool(description = "Compare 2 to 6 records of one family side by side: aligned attributes with units, best values marked, and derived values (module efficiency, Pmax at 60 degC, price per Wp when the record has a price; inverter European and CEC efficiency; battery usable kWh).")]
+    async fn catalog_compare(&self, Parameters(a): Parameters<CatalogCompareArgs>) -> Result<CallToolResult, ErrorData> {
+        self.api("catalog_compare", json!({"catalog": self.catalog(), "library": self.library(), "family": a.family, "ids": a.ids, "source": a.source}))
+    }
+
+    #[tool(description = "Search the built-in offline help (user documentation) by words; returns ranked sections with snippets. Read one with help_topic.")]
+    async fn help_search(&self, Parameters(a): Parameters<HelpSearchArgs>) -> Result<CallToolResult, ErrorData> { self.api("help_search", json!({"query": a.query, "limit": a.limit})) }
+
+    #[tool(description = "Return a built-in help topic, or one section of it, as Markdown.")]
+    async fn help_topic(&self, Parameters(a): Parameters<HelpTopicArgs>) -> Result<CallToolResult, ErrorData> { self.api("help_topic", json!({"id": a.id, "section": a.section})) }
 
     #[tool(description = "Save the project's design as a template (no weather, results, customer data, photos or scene unless include_scene) in the workspace templates folder.")]
     async fn save_template(&self, Parameters(a): Parameters<TemplateSaveArgs>) -> Result<CallToolResult, ErrorData> {

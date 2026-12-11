@@ -94,7 +94,7 @@ fn options_recovery_libraries_categories_diagnostics_and_consumption() {
 
     // ---- CAT-013: categories through the library, search, and both exchange formats.
     let schemas = ok("category_schemas", json!({}));
-    assert_eq!(schemas["categories"].as_array().unwrap().len(), 9);
+    assert_eq!(schemas["categories"].as_array().unwrap().len(), 10);
     assert_eq!(code("library_save", json!({"kind": "heat_pump", "record": {"id": "bad", "model": "x", "hp_type": "air_water", "rated_heating_kw": -1, "cop_a7w35": 4}})), "EQUIPMENT_INVALID");
     ok("library_save", json!({"kind": "heat_pump", "record": heat_pump("hp-8", "AW 8", 8.0)}));
     ok("library_save", json!({"kind": "heat_pump", "record": heat_pump("hp-14", "AW 14", 14.0)}));

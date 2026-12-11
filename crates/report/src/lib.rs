@@ -16,6 +16,8 @@ pub mod pdf;
 mod profiles;
 mod detail;
 mod bom;
+mod sld;
+pub use sld::single_line_svg;
 pub use profiles::{ContentBlock, ContentSection, ReportType};
 
 use i18n::Lang;

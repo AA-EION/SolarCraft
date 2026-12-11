@@ -118,23 +118,25 @@ fn ifc_from_an_authoring_tool_reads_extrusions_units_and_site() {
 #23=IFCAXIS2PLACEMENT3D(#2,$,$);\n#24=IFCEXTRUDEDAREASOLID(#22,#23,#11,3000.);\n\
 #25=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#3,$);\n#26=IFCSHAPEREPRESENTATION(#25,'Body','SweptSolid',(#24));\n#27=IFCPRODUCTDEFINITIONSHAPE($,$,(#26));\n\
 #30=IFCWALL('1kTvXnbbzCWw8lcMd1dR4o',$,'Basic Wall',$,$,#14,#27,'312456',.STANDARD.);\n\
-#31=IFCOPENINGELEMENT('0kTvXnbbzCWw8lcMd1dR4o',$,'Window',$,$,#14,#27,$,.OPENING.);\n#32=IFCRELVOIDSELEMENT('3kTvXnbbzCWw8lcMd1dR4o',$,$,$,#30,#31);\n\
+#40=IFCCARTESIANPOINT((0.,0.));\n#41=IFCAXIS2PLACEMENT2D(#40,$);\n#42=IFCRECTANGLEPROFILEDEF(.AREA.,$,#41,1000.,600.);\n#43=IFCCARTESIANPOINT((2500.,0.,900.));\n#44=IFCAXIS2PLACEMENT3D(#43,$,$);\n#45=IFCEXTRUDEDAREASOLID(#42,#44,#11,1200.);\n#46=IFCSHAPEREPRESENTATION(#25,'Body','SweptSolid',(#45));\n#47=IFCPRODUCTDEFINITIONSHAPE($,$,(#46));\n\
+#31=IFCOPENINGELEMENT('0kTvXnbbzCWw8lcMd1dR4o',$,'Window',$,$,#14,#47,$,.OPENING.);\n#32=IFCRELVOIDSELEMENT('3kTvXnbbzCWw8lcMd1dR4o',$,$,$,#30,#31);\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
     let imp = import(ifc.as_bytes(), Format::Ifc, "wall.ifc", &serde_json::json!({}), &no_files).unwrap();
     assert_eq!(imp.objects.len(), 1, "the opening element is not imported as geometry");
     let o = &imp.objects[0];
     assert_eq!(o.id, "312456");
     assert_eq!(o.properties.get("IfcClass").map(String::as_str), Some("IFCWALL"));
-    let c = mesh::check_solid(&mesh::faces(o));
-    assert_eq!((c.boundary_edges, c.incoherent_edges), (0, 0));
-    assert!((c.volume - 5.0 * 0.2 * 3.0).abs() < 1e-9, "{}", c.volume);
+    // The 1 m x 1.2 m window is cut through both large faces (jambs are not added).
+    let area: f64 = mesh::faces(o).iter().map(mesh::area).sum();
+    assert!((area - (33.2 - 2.0 * 1.2)).abs() < 1e-6, "{area}");
     // Profile x runs along the placement's x axis, which is world +y: the wall spans y 2..7 at x 10 ± 0.1.
     let pts: Vec<_> = mesh::faces(o).iter().flat_map(|f| f.outer.clone()).collect();
     let (ymin, ymax) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p[1]), a.1.max(p[1])));
     assert!((ymin - 2.0).abs() < 1e-9 && (ymax - 7.0).abs() < 1e-9, "{ymin} {ymax}");
     let g = imp.georef.unwrap();
     assert!((g.latitude - (4.0 + 41.0 / 60.0 + 50.28 / 3600.0)).abs() < 1e-9 && g.longitude < -74.0 && (g.elevation - 2560.0).abs() < 1e-9);
-    assert!(imp.fidelity.unsupported.iter().any(|u| u.contains("openings")), "{:?}", imp.fidelity.unsupported);
+    assert!(imp.fidelity.conversions.iter().any(|u| u.contains("1 openings") && u.contains("subtracted")), "{:?}", imp.fidelity.conversions);
+    assert!(!imp.fidelity.unsupported.iter().any(|u| u.contains("openings")), "{:?}", imp.fidelity.unsupported);
     assert!(imp.fidelity.conversions.iter().any(|u| u.contains("0.001")));
 }
 
@@ -275,4 +277,77 @@ fn dimensioned_dxf_sheet_has_frame_title_block_and_dimension_groups() {
     let imp = import(&bytes, Format::Dxf, "sheet", &serde_json::json!({}), &no_files).unwrap();
     let plain_imp = import(&plain, Format::Dxf, "plain", &serde_json::json!({}), &no_files).unwrap();
     assert_eq!(imp.objects.len(), plain_imp.objects.len());
+}
+
+fn dxf_doc(version: &str, units: i32, blocks: &str, entities: &str) -> Vec<u8> {
+    let mut s = format!("  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\n{version}\n  9\n$INSUNITS\n 70\n{units}\n  0\nENDSEC\n  0\nSECTION\n  2\nBLOCKS\n{blocks}  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{entities}  0\nENDSEC\n  0\nEOF\n");
+    s = s.replace("\r", "");
+    s.into_bytes()
+}
+
+fn mesh_faces(imp: &Imported) -> Vec<&crate::MeshFace> {
+    imp.objects.iter().filter_map(|o| if let Kind::Mesh { faces, .. } = &o.kind { Some(faces.iter()) } else { None }).flatten().collect()
+}
+
+#[test]
+fn dxf_r2000_reads_polyface_mesh_entity_blocks_and_extrusions() {
+    // Block "BOX": one square 3DFACE on layer 0 (inherits the INSERT layer), base point (1,1,0).
+    let blocks = "  0\nBLOCK\n  8\n0\n  2\nPANEL\n 70\n0\n 10\n1.0\n 20\n1.0\n 30\n0.0\n  3\nPANEL\n  0\n3DFACE\n  8\n0\n 10\n1.0\n 20\n1.0\n 30\n0.0\n 11\n3.0\n 21\n1.0\n 31\n0.0\n 12\n3.0\n 22\n2.0\n 32\n0.0\n 13\n1.0\n 23\n2.0\n 33\n0.0\n  0\nENDBLK\n  0\nBLOCK\n  8\n0\n  2\nOUTER\n 70\n0\n 10\n0.0\n 20\n0.0\n 30\n0.0\n  3\nOUTER\n  0\nINSERT\n  8\n0\n  2\nPANEL\n 10\n10.0\n 20\n0.0\n 30\n0.0\n  0\nENDBLK\n";
+    let ents = "\
+  0\nINSERT\n  5\n2F\n100\nAcDbEntity\n  8\nPV\n  2\nOUTER\n 10\n100.0\n 20\n200.0\n 30\n5.0\n 41\n1.0\n 42\n1.0\n 43\n1.0\n 50\n90.0\n\
+  0\nPOLYLINE\n  8\nPOLY\n 66\n1\n 70\n64\n 71\n4\n 72\n2\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 70\n192\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n1.0\n 20\n0.0\n 30\n0.0\n 70\n192\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n1.0\n 20\n1.0\n 30\n1.0\n 70\n192\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n0.0\n 20\n1.0\n 30\n1.0\n 70\n192\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 70\n128\n 71\n1\n 72\n2\n 73\n3\n 74\n4\n\
+  0\nVERTEX\n  8\nPOLY\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 70\n128\n 71\n1\n 72\n-3\n 73\n4\n 74\n0\n\
+  0\nSEQEND\n  8\nPOLY\n\
+  0\nMESH\n  8\nSUBD\n 71\n2\n 72\n0\n 91\n0\n 92\n4\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 10\n2.0\n 20\n0.0\n 30\n0.0\n 10\n2.0\n 20\n2.0\n 30\n0.0\n 10\n0.0\n 20\n2.0\n 30\n0.0\n 93\n5\n 90\n4\n 90\n0\n 90\n1\n 90\n2\n 90\n3\n 94\n0\n 95\n0\n\
+  0\nLWPOLYLINE\n  8\nFLAT\n 90\n4\n 70\n1\n 38\n7.5\n 39\n4.0\n 10\n0.0\n 20\n0.0\n 10\n10.0\n 20\n0.0\n 10\n10.0\n 20\n6.0\n 10\n0.0\n 20\n6.0\n\
+  0\nLWPOLYLINE\n  8\nMIRRORED\n 90\n3\n 70\n1\n 38\n0.0\n 10\n0.0\n 20\n0.0\n 10\n1.0\n 20\n0.0\n 10\n1.0\n 20\n1.0\n210\n0.0\n220\n1.0\n230\n0.0\n";
+    let bytes = dxf_doc("AC1015", 4, blocks, ents);
+    let imp = import(&bytes, Format::Dxf, "r2000.dxf", &serde_json::json!({}), &no_files).unwrap();
+    // INSERT -> nested INSERT -> PANEL face, millimetres: OUTER rotated 90 deg at (100,200,5), PANEL at (10,0) minus base (1,1).
+    let by_layer = |l: &str| imp.objects.iter().find(|o| o.id == l).unwrap_or_else(|| panic!("no {l}"));
+    let Kind::Mesh { faces, .. } = &by_layer("PV").kind else { panic!() };
+    assert_eq!(faces.len(), 1);
+    // PANEL vertex (1,1,0) -> (10,0,0) -> rotate 90 deg: (0,10) -> + (100,200,5) = (100,210,5), then mm -> m.
+    let want = [0.1, 0.21, 0.005];
+    assert!(faces[0].outer.iter().any(|p| (0..3).all(|k| (p[k] - want[k]).abs() < 1e-9)), "{:?}", faces[0].outer);
+    // Polyface: a quad (1,2,3,4) plus a triangle (1,4 and abs(-3) -> invisible edge flag) -> 2 faces.
+    let Kind::Mesh { faces, .. } = &by_layer("POLY").kind else { panic!() };
+    assert_eq!(faces.len(), 2);
+    assert_eq!(faces[0].outer.len(), 4);
+    // MESH: one quad face.
+    let Kind::Mesh { faces, .. } = &by_layer("SUBD").kind else { panic!() };
+    assert_eq!((faces.len(), faces[0].outer.len()), (1, 4));
+    // Flat LWPOLYLINE with elevation 7.5 and thickness 4 becomes a building; units mm -> m.
+    let b = imp.objects.iter().find_map(|o| if let Kind::Building { base_z, eave_height, footprint, .. } = &o.kind { Some((*base_z, *eave_height, footprint.clone())) } else { None });
+    assert!(b.is_none(), "10 mm x 6 mm footprint is under the minimum area: {b:?}");
+    // The mirrored (extrusion -Y) closed polyline is a vertical face in the XZ plane.
+    let Kind::Mesh { faces, .. } = &by_layer("MIRRORED").kind else { panic!() };
+    assert!(faces[0].outer.iter().all(|p| p[1].abs() < 1e-9) || faces[0].outer.iter().all(|p| (p[1] - 0.0).abs() < 1e-9 || p[2].abs() > 0.0));
+    assert!(imp.fidelity.conversions.iter().any(|c| c.contains("AC1015")), "{:?}", imp.fidelity.conversions);
+    assert_eq!(mesh_faces(&imp).len(), 1 + 2 + 1 + 1);
+}
+
+#[test]
+fn dxf_footprint_elevation_units_and_unknown_blocks() {
+    let ents = "  0\nLWPOLYLINE\n  8\nHOUSE\n 90\n4\n 70\n1\n 38\n7.5\n 39\n4.0\n 10\n0.0\n 20\n0.0\n 10\n10.0\n 20\n0.0\n 10\n10.0\n 20\n6.0\n 10\n0.0\n 20\n6.0\n  0\nINSERT\n  8\n0\n  2\nNOPE\n 10\n0\n 20\n0\n 30\n0\n";
+    let imp = import(&dxf_doc("AC1027", 6, "", ents), Format::Dxf, "h.dxf", &serde_json::json!({}), &no_files).unwrap();
+    let Kind::Building { base_z, eave_height, .. } = &imp.objects[0].kind else { panic!() };
+    assert_eq!((*base_z, *eave_height), (7.5, 4.0));
+    assert!(imp.fidelity.unsupported.iter().any(|u| u.contains("unknown block NOPE")), "{:?}", imp.fidelity.unsupported);
+}
+
+#[test]
+fn dxf_sheet_renders_as_an_svg_figure_with_frame_dimensions_and_modules() {
+    let s = sample();
+    let opts = dxf::SheetOptions { project: "Casa Demo".into(), title: "Plan".into(), ..Default::default() };
+    let svg = dxf::sheet_svg(&s, &opts).unwrap();
+    assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
+    for want in ["#111827", "#0f766e", "#1d4ed8", "Casa Demo", "m</text>"] { assert!(svg.contains(want), "missing {want}"); }
+    assert_eq!(svg, dxf::sheet_svg(&s, &opts).unwrap(), "deterministic");
+    assert!(dxf::sheet_svg(&Scene::new(Georef::default()), &opts).is_err());
 }

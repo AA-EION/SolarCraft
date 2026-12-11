@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Opt-in storage, inverter, transformer and lifetime models (SIM-011, SIM-013, STO-001, STO-003,
+//! ELEC-007, ELEC-008). All are off by default; `default_freeze.rs` and `parity_freeze.rs` prove
+//! that the defaults did not move.
+use solarcraft_engine::energy::{dispatch, dispatch_with_ambient, UnitInput};
+use solarcraft_engine::{simulate, SimResult};
+use solarcraft_model::cellmodel::{BatteryEffects, CalendarAgeing, CellModel, Ecm, ThermalNode};
+use solarcraft_model::demand::IslandPlan;
+use solarcraft_model::equipment::{BatteryInverterSpec, BatterySpec, GeneratorSpec, InverterSpec, Provenance};
+use solarcraft_model::plant::{BatteryModel, Coupling, DelayedCharge, EnergyUse, GridService, LoadProfile, OptimizedDispatch, Storage, SyntheticProfile};
+use solarcraft_model::sysext::{ChargeController, DcBusConverter, SeriesTransformer, Transformer, TransformerNetwork};
+use solarcraft_model::workflow::SystemType;
+use solarcraft_model::Project;
+use solarcraft_pv::{irradiance as irr, spa};
+use solarcraft_weather::{Hour, Provenance as WeatherProvenance, Weather};
+
+fn flat_inverter(kw: f64) -> InverterSpec {
+    let mut i = InverterSpec::generic(kw);
+    i.night_w = 0.0;
+    i.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+    i
+}
+
+fn grid_project() -> Project { Project::new("p", "P", 47.0, 8.0) }
+
+fn storage_project() -> Project {
+    let mut p = grid_project();
+    let mut battery = BatterySpec::generic_lfp(10.0);
+    battery.roundtrip_efficiency = 1.0;
+    battery.self_discharge_pct_per_month = 0.0;
+    let id = battery.id.clone();
+    p.library.batteries.push(battery);
+    let mut bi = BatteryInverterSpec::generic(5.0);
+    bi.id = "ac".into();
+    bi.standby_w = 0.0;
+    bi.efficiency_curve = vec![[0.0, 1.0], [1.0, 1.0]];
+    p.library.battery_inverters.push(bi);
+    p.storage = Some(Storage {
+        battery_id: id, units: 1, coupling: Coupling::AcCoupled { battery_inverter_id: "ac".into() }, model: BatteryModel::Simple,
+        soc_min_pct: 0.0, soc_max_pct: 100.0, initial_soc_pct: 100.0, backup_reserve_pct: 0.0, grid_services_pct: 0.0,
+        charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
+        grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None,
+        timed_charge: None, timed_discharge: None, strategy: Default::default(),
+    });
+    p
+}
+
+fn unit<'a>(id: &'static str, spec: &'a InverterSpec, dc: Vec<f64>) -> UnitInput<'a> {
+    let v = dc.iter().map(|w| if *w > 0.0 { 350.0 } else { 0.0 }).collect();
+    UnitInput { id, spec, dc_w: dc, v_dc: v }
+}
+
+fn w(x: f32) -> f64 { f64::from(x) }
+
+#[test]
+fn start_threshold_power_is_booked_as_its_own_loss_only_when_asked() {
+    let mut inv = flat_inverter(5.0);
+    inv.start_power_w = Some(100.0);
+    let mut p = grid_project();
+    let run = |p: &Project| dispatch(p, &[unit("pv", &inv, vec![50.0, 3000.0])], &[0.0, 0.0], &[12, 13], 1.0).unwrap();
+    let plain = run(&p);
+    assert!((plain.balance.clipped_kwh - 0.050).abs() < 1e-12 && plain.balance.inverter_threshold_kwh == 0.0);
+    p.plant_extras.inverter_threshold_loss = true;
+    let booked = run(&p);
+    assert!((booked.balance.inverter_threshold_kwh - 0.050).abs() < 1e-12 && booked.balance.clipped_kwh.abs() < 1e-12);
+    // Booking is a classification only: every energy flow is identical and the hourly balance still closes.
+    assert_eq!(booked.flows.export, plain.flows.export);
+    assert_eq!(booked.balance.import_kwh.to_bits(), plain.balance.import_kwh.to_bits());
+    assert!(booked.balance.max_abs_residual_wh < 1e-9);
+    // The field is not saved while the option is off.
+    assert!(!serde_json::to_string(&grid_project()).unwrap().contains("inverter_threshold_loss"));
+    assert!(serde_json::to_string(&p).unwrap().contains("inverter_threshold_loss"));
+}
+
+#[test]
+fn several_charge_controllers_share_the_battery_and_a_dc_bus_converter_limits_them() {
+    let inv = flat_inverter(5.0);
+    let controller = |unit: &str| ChargeController { unit_id: unit.into(), efficiency: 0.95, max_current_a: 10.0, battery_voltage_v: Some(100.0) };
+    let mut p = storage_project();
+    {
+        let st = p.storage.as_mut().unwrap();
+        st.initial_soc_pct = 20.0;
+        st.strategy.charge_controller = Some(controller("pv1"));
+        st.strategy.extra_charge_controllers = vec![controller("pv2")];
+    }
+    let units = || [unit("pv1", &inv, vec![3000.0, 300.0]), unit("pv2", &inv, vec![3000.0, 200.0])];
+    let r = dispatch(&p, &units(), &[0.0, 0.0], &[12, 13], 1.0).unwrap();
+    // Each controller is limited to 10 A at 100 V (1000 W into the battery, 1052.6 W of PV); both charge.
+    let per_unit: f64 = 1000.0 / 0.95;
+    assert!((w(r.flows.batt_charge[0]) - 2.0 * per_unit).abs() < 1e-2, "{}", r.flows.batt_charge[0]);
+    assert!((w(r.flows.clipped[0]) - (6000.0 - 2.0 * per_unit)).abs() < 1e-2);
+    assert!((w(r.flows.batt_charge[1]) - 500.0).abs() < 1e-2 && w(r.flows.clipped[1]).abs() < 1e-3);
+    assert!(r.balance.max_abs_residual_wh < 1e-6);
+    // A shared bus converter of 1.5 kW at 98 % caps what reaches the battery.
+    p.storage.as_mut().unwrap().strategy.dc_bus = Some(DcBusConverter { efficiency: 0.98, max_power_kw: 1.5 });
+    let bus = dispatch(&p, &units(), &[0.0, 0.0], &[12, 13], 1.0).unwrap();
+    // Hour 1: 2 x 1000 W leave the controllers; the converter takes 1500 W and delivers 98 % of it.
+    let used = 1500.0 / 0.95 * (2.0 * 1000.0 / 2000.0) * (2.0 * 0.95 / 1.9);
+    assert!((w(bus.flows.batt_charge[0]) - used).abs() < 0.5, "{} vs {used}", bus.flows.batt_charge[0]);
+    let stored_wh = w(bus.flows.soc_pct[0]) / 100.0 * 10_000.0 - 2000.0;
+    assert!((stored_wh - 1500.0 * 0.98).abs() < 0.5, "{stored_wh}");
+    // Hour 2 is below the limit: only the bus efficiency is lost.
+    let stored_2 = (w(bus.flows.soc_pct[1]) - w(bus.flows.soc_pct[0])) / 100.0 * 10_000.0;
+    assert!((stored_2 - 500.0 * 0.95 * 0.98).abs() < 0.5, "{stored_2}");
+    assert!(bus.balance.max_abs_residual_wh < 1e-6);
+    // Not saved when unused.
+    assert!(!serde_json::to_string(&storage_project()).unwrap().contains("dc_bus"));
+}
+
+fn effects(thermal: Option<ThermalNode>, calendar: Option<CalendarAgeing>) -> BatteryEffects { BatteryEffects { thermal, calendar, rc: None } }
+
+fn thermal(slope: f64) -> ThermalNode {
+    ThermalNode { r_th_k_per_kw: 0.0, tau_h: 1.0, ambient_offset_k: 0.0, reference_c: 25.0, capacity_pct_per_k_below_ref: slope, resistance_factor_per_10k: 1.6 }
+}
+
+#[test]
+fn cold_cells_deliver_less_energy_and_the_temperature_is_reported() {
+    let load = vec![1000.0; 12];
+    let hours: Vec<u32> = (0..12).collect();
+    let run = |ambient: f32, with_effects: bool| {
+        let mut p = storage_project();
+        if with_effects { p.storage.as_mut().unwrap().strategy.effects = Some(effects(Some(thermal(1.0)), None)); }
+        dispatch_with_ambient(&p, &[], &load, &hours, 1.0, &vec![ambient; 12]).unwrap()
+    };
+    let warm = run(25.0, true);
+    let cold = run(-5.0, true);
+    let off = run(-5.0, false);
+    // 30 K below the reference at 1 %/K: 70 % of the 10 kWh window is usable; the rest is imported.
+    let served: f64 = cold.flows.battery_to_load.iter().map(|x| f64::from(*x)).sum();
+    assert!((served - 7000.0).abs() < 1e-3, "{served}");
+    assert!((cold.balance.import_kwh - 5.0).abs() < 1e-6 && warm.balance.import_kwh < 2.01);
+    // Off by default: no temperature series, no change.
+    assert!(off.flows.battery_temp_c.is_empty() && off.balance.battery_temp_mean_c.is_none());
+    assert!((cold.balance.battery_temp_mean_c.unwrap() + 5.0).abs() < 1e-9 && cold.flows.battery_temp_c.len() == 12);
+    assert!(cold.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
+fn the_thermal_node_self_heats_and_lags_the_ambient() {
+    let mut p = storage_project();
+    let mut node = thermal(0.0);
+    node.r_th_k_per_kw = 4.0;
+    node.tau_h = 2.0;
+    p.storage.as_mut().unwrap().strategy.effects = Some(effects(Some(node), None));
+    // The detailed model has an I2R loss, so discharging heats the pack; ambient 10 C.
+    p.storage.as_mut().unwrap().model = BatteryModel::Detailed;
+    p.library.batteries[0].roundtrip_efficiency = 0.9;
+    let r = dispatch_with_ambient(&p, &[], &vec![3000.0; 6], &(0..6).collect::<Vec<u32>>(), 1.0, &vec![10.0; 6]).unwrap();
+    let t = &r.flows.battery_temp_c;
+    // Discharge heats the pack above the 10 C ambient and the temperature lags; once the battery is empty it cools back.
+    assert!(t[0] > 10.0 && t[2] > t[0] && t[5] < t[2], "{t:?}");
+    // An idle battery stays at ambient exactly.
+    let idle = dispatch_with_ambient(&p, &[], &vec![0.0; 6], &(0..6).collect::<Vec<u32>>(), 1.0, &vec![10.0; 6]).unwrap();
+    assert!(idle.flows.battery_temp_c.iter().all(|t| (f64::from(*t) - 10.0).abs() < 1e-5));
+}
+
+#[test]
+fn calendar_fade_follows_arrhenius_and_the_soc_stress() {
+    let node = CalendarAgeing { fade_pct_per_year_ref: 2.0, activation_kj_per_mol: 40.0, reference_c: 25.0, soc_stress_full: 2.0, soc_stress_empty: 0.5 };
+    let ratio = node.fade_pct_per_hour(35.0, 0.5) / node.fade_pct_per_hour(25.0, 0.5);
+    let independent = (40_000.0f64 / 8.314_462 * (1.0 / 298.15 - 1.0 / 308.15)).exp();
+    assert!((ratio - independent).abs() < 1e-12 && (ratio - 1.688).abs() < 1e-3, "{ratio}");
+    assert_eq!((node.soc_stress(0.5), node.soc_stress(1.0), node.soc_stress(0.0)), (1.0, 2.0, 0.5));
+    // One year held at full charge and 25 C: 2 %/year times the stress factor 2.
+    let mut p = storage_project();
+    p.storage.as_mut().unwrap().strategy.effects = Some(effects(None, Some(node.clone())));
+    let r = dispatch_with_ambient(&p, &[], &vec![0.0; 8760], &(0..8760).collect::<Vec<u32>>(), 1.0, &vec![25.0; 8760]).unwrap();
+    assert!((r.balance.battery_calendar_fade_pct - 4.0).abs() < 1e-9, "{}", r.balance.battery_calendar_fade_pct);
+    assert!((r.balance.battery_capacity_after_pct - 96.0).abs() < 1e-9);
+    // Hot climate: 35 C ages faster by the Arrhenius ratio.
+    let hot = dispatch_with_ambient(&p, &[], &vec![0.0; 8760], &(0..8760).collect::<Vec<u32>>(), 1.0, &vec![35.0; 8760]).unwrap();
+    assert!((hot.balance.battery_calendar_fade_pct / r.balance.battery_calendar_fade_pct - independent).abs() < 1e-9);
+}
+
+#[test]
+fn cold_cells_raise_the_equivalent_circuit_loss() {
+    let ecm = Ecm { ocv_soc: vec![[0.0, 3.0], [0.5, 3.6], [1.0, 4.2]], cell_capacity_ah: 20.0, r_cell_mohm: 2.0, max_charge_c: 0.5, max_discharge_c: 1.0, coulombic_efficiency: 0.995, series_cells: None };
+    let loss = |ambient: f32| {
+        let mut p = storage_project();
+        p.library.batteries[0].cell_model = Some(CellModel::Ecm(ecm.clone()));
+        p.storage.as_mut().unwrap().strategy.effects = Some(effects(Some(thermal(0.0)), None));
+        dispatch_with_ambient(&p, &[], &[4000.0], &[0], 1.0, &[ambient]).unwrap().balance.batt_conversion_loss_kwh
+    };
+    let (warm, cold) = (loss(25.0), loss(5.0));
+    assert!(cold > warm * 1.1, "{cold} vs {warm}");
+}
+
+#[test]
+fn a_second_transformer_in_series_adds_its_own_no_load_and_copper_losses() {
+    let inv = flat_inverter(5.0);
+    let mut p = grid_project();
+    let first = Transformer { rated_kva: 10.0, no_load_loss_w: 20.0, load_loss_w: 100.0, night_disconnect: false };
+    let second = Transformer { rated_kva: 20.0, no_load_loss_w: 30.0, load_loss_w: 200.0, night_disconnect: false };
+    p.plant_extras.transformer = Some(first);
+    let single = dispatch(&p, &[unit("pv", &inv, vec![4000.0])], &[0.0], &[12], 1.0).unwrap();
+    p.plant_extras.network = Some(TransformerNetwork { uk_pct: 4.0, x_over_r: 4.0, lv_kv: 0.4, pcc_kv: 20.0, mid_kv: Some(10.0), grid_short_circuit_mva: None, grid_x_over_r: 10.0,
+        inverter_fault_current_pu: 1.1, c_max: 1.05, apply_kt: true, reactive_pct_of_p: 0.0,
+        second: Some(SeriesTransformer { transformer: second, uk_pct: 6.0, x_over_r: 8.0 }) });
+    let chain = dispatch(&p, &[unit("pv", &inv, vec![4000.0])], &[0.0], &[12], 1.0).unwrap();
+    let cu1 = 100.0 * 0.4f64.powi(2);
+    let passed = 4000.0 - 20.0 - cu1;
+    let cu2 = 200.0 * (passed / 20_000.0).powi(2);
+    assert!((single.balance.transformer_loss_kwh - cu1 / 1000.0).abs() < 1e-12);
+    assert!((chain.balance.transformer_loss_kwh - (cu1 + cu2) / 1000.0).abs() < 1e-9, "{}", chain.balance.transformer_loss_kwh);
+    assert!((chain.balance.transformer_no_load_kwh - 0.050).abs() < 1e-12);
+    assert!(chain.balance.max_abs_residual_wh < 1e-9);
+}
+
+// ----------------------------------------------------------------- simulations over a year
+
+const LAT: f64 = 47.0;
+const LON: f64 = 8.0;
+
+fn weather() -> Weather {
+    let obs = spa::Observer::new(LAT, LON, 0.0);
+    let start = solarcraft_pv::days_from_civil(2025, 1, 1) * 86400;
+    let hours = (0..8760).map(|h| {
+        let t = start + h * 3600 + 1800;
+        let sp = spa::solar_position(t as f64, &obs, 69.0);
+        let share = match (h / 24) % 3 { 0 => 1.0, 1 => 0.55, _ => 0.25 };
+        let ghi = irr::clearsky_haurwitz(sp.apparent_zenith) * share;
+        let (dni, dhi) = irr::erbs(ghi, sp.apparent_zenith, irr::dni_extra(solarcraft_pv::day_of_year_utc(t as f64) as f64, 1366.1));
+        let season = ((h as f64 / 24.0 - 100.0) * std::f64::consts::TAU / 365.0).sin();
+        Hour { unix_mid: t, unix_start: None, ghi, dni, dhi, temp_air: 4.0 + 14.0 * season, wind: 2.0, pressure: 101325.0 }
+    }).collect();
+    Weather { latitude: LAT, longitude: LON, elevation: 0.0, horizon_applied: false, provenance: WeatherProvenance { provider: "synthetic".into(), dataset: "Haurwitz".into(), url: String::new(), retrieved_unix: 0, licence: "test".into(), notes: vec![] }, hours }
+}
+
+fn grid_battery(kwp: f64) -> Project {
+    let mut p = Project::new("prem", "Premium", LAT, LON);
+    p.set_by_pointer("/arrays/0/target_kwp", serde_json::json!(kwp)).unwrap();
+    p.weather = Some(solarcraft_model::WeatherRef { hash: "h".into(), provider: "synthetic".into(), summary: String::new() });
+    let b = BatterySpec::generic_lfp(8.0);
+    let id = b.id.clone();
+    p.library.batteries.push(b);
+    let mut inverter = BatteryInverterSpec::generic(4.0);
+    inverter.id = "ac".into();
+    p.library.battery_inverters.push(inverter);
+    p.storage = Some(Storage {
+        battery_id: id, units: 1, coupling: Coupling::AcCoupled { battery_inverter_id: "ac".into() }, model: BatteryModel::Simple,
+        soc_min_pct: 5.0, soc_max_pct: 100.0, initial_soc_pct: 50.0, backup_reserve_pct: 0.0, grid_services_pct: 0.0,
+        charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
+        grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None,
+        timed_charge: None, timed_discharge: None, strategy: Default::default(),
+    });
+    p.loads.profile = LoadProfile::Synthetic { profile: SyntheticProfile::Residential };
+    p.loads.annual_kwh = 4200.0;
+    p
+}
+
+fn run(p: &Project) -> SimResult { simulate(p, &weather(), "h", None, |_| true).unwrap() }
+fn set(p: &mut Project, pointer: &str, value: serde_json::Value) { p.set_by_pointer(pointer, value).unwrap(); }
+
+#[test]
+fn the_full_ledger_runs_the_storage_strategies_at_the_sub_hourly_step_and_aggregates_to_hours() {
+    let plain = run(&grid_battery(6.0));
+    let mut p = grid_battery(6.0);
+    set(&mut p, "/simulation/sub_hourly", serde_json::json!({"step_min": 15, "seed": 3, "full_ledger": true}));
+    let r = run(&p);
+    // The hourly results do not move.
+    assert_eq!(r.annual.ac_kwh.to_bits(), plain.annual.ac_kwh.to_bits());
+    assert_eq!(r.balance.import_kwh.to_bits(), plain.balance.import_kwh.to_bits());
+    let l = r.sub_hourly.as_ref().and_then(|s| s.ledger.as_ref()).expect("ledger");
+    assert_eq!(l.step_min, 15);
+    // The hourly column is the engine's own balance.
+    assert_eq!(l.hourly.import_kwh.to_bits(), r.balance.import_kwh.to_bits());
+    // Load energy is preserved; PV only changes by minute-level clipping; the balance closes at every step.
+    assert!((l.hourly.load_kwh - l.sub_hourly.load_kwh).abs() < 1e-6 * l.hourly.load_kwh);
+    assert!(l.sub_hourly.pv_kwh <= l.hourly.pv_kwh * (1.0 + 1e-9) && l.sub_hourly.pv_kwh > 0.95 * l.hourly.pv_kwh);
+    assert!(l.sub_hourly.max_residual_wh < 1e-3, "{}", l.sub_hourly.max_residual_wh);
+    // Aggregated hours add up to the annual sub-hourly totals.
+    let sum = |v: &[f32]| v.iter().map(|x| f64::from(*x)).sum::<f64>() / 1000.0;
+    assert!((sum(&l.aggregated.import_wh) - l.sub_hourly.import_kwh).abs() < 1e-3 * l.sub_hourly.import_kwh.max(1.0));
+    assert!((sum(&l.aggregated.export_wh) - l.sub_hourly.export_kwh).abs() < 1e-3 * l.sub_hourly.export_kwh.max(1.0));
+    assert_eq!(l.aggregated.soc_pct.len(), 8760);
+    // The balance of energy: imports and exports differ from the hourly run by well under a few percent.
+    assert!((l.delta_import_kwh / l.hourly.import_kwh).abs() < 0.1 && (l.delta_export_kwh / l.hourly.export_kwh.max(1.0)).abs() < 0.1);
+    // The storage strategy is honoured at the fine step: delayed charging changes the result.
+    let mut delayed = p.clone();
+    delayed.storage.as_mut().unwrap().strategy.delayed_charge = Some(DelayedCharge { threshold_kw: 1.0, threshold_pct_of_export_limit: None, fallback_hour: 14 });
+    let d = run(&delayed).sub_hourly.unwrap().ledger.unwrap();
+    assert_ne!(d.sub_hourly.export_kwh.to_bits(), l.sub_hourly.export_kwh.to_bits());
+    assert!(d.sub_hourly.max_residual_wh < 1e-3);
+    // Peak shaving at the fine step lowers the highest step import.
+    let mut peak = p.clone();
+    peak.storage.as_mut().unwrap().grid_services_pct = 40.0;
+    peak.storage.as_mut().unwrap().grid_service = GridService::PeakShaving { import_limit_kw: 0.5 };
+    let shaved = run(&peak).sub_hourly.unwrap().ledger.unwrap();
+    assert!(shaved.sub_hourly.peak_import_kw <= l.sub_hourly.peak_import_kw + 1e-9);
+}
+
+#[test]
+fn the_full_ledger_is_off_by_default_and_refused_where_it_cannot_run() {
+    let mut p = grid_battery(6.0);
+    set(&mut p, "/simulation/sub_hourly", serde_json::json!({"step_min": 30}));
+    assert!(run(&p).sub_hourly.unwrap().ledger.is_none());
+    assert!(!serde_json::to_string(&p).unwrap().contains("full_ledger"));
+    set(&mut p, "/simulation/sub_hourly", serde_json::json!({"step_min": 30, "full_ledger": true}));
+    let mut optimised = p.clone();
+    optimised.storage.as_mut().unwrap().strategy.optimized = Some(OptimizedDispatch::default());
+    optimised.tariff.dynamic = None;
+    // Optimised dispatch needs hourly prices; whether or not the run is possible, the ledger must not appear.
+    if let Ok(r) = simulate(&optimised, &weather(), "h", None, |_| true) { assert!(r.sub_hourly.as_ref().is_none_or(|s| s.ledger.is_none())); }
+}
+
+#[test]
+fn per_array_degradation_and_the_ac_rerun_show_up_in_the_lifetime_table() {
+    let mut p = grid_battery(6.0);
+    p.storage = None;
+    p.economics.horizon_years = 12;
+    set(&mut p, "/simulation/lifetime", serde_json::json!({"degradation_pct_per_year": 0.5}));
+    let global = run(&p).lifetime.unwrap();
+    let id = p.arrays[0].id.clone();
+    // The array's own 2 %/year replaces the project rate.
+    set(&mut p, "/simulation/lifetime", serde_json::json!({"degradation_pct_per_year": 0.5, "array_degradation_pct_per_year": {id.clone(): 2.0}}));
+    let own = run(&p).lifetime.unwrap();
+    let mut reference = p.clone();
+    set(&mut reference, "/simulation/lifetime", serde_json::json!({"degradation_pct_per_year": 2.0}));
+    let reference = run(&reference).lifetime.unwrap();
+    for y in 0..12 {
+        assert!((own.years[y].pv_factor - 0.98f64.powi(y as i32)).abs() < 1e-12);
+        assert!((own.years[y].pv_kwh - reference.years[y].pv_kwh).abs() < 1e-6 * reference.years[y].pv_kwh, "year {y}");
+    }
+    assert!(own.years[11].pv_kwh < global.years[11].pv_kwh);
+    // The conversion is re-run each year: DC input falls with the factor, and the AC-side factor is not the analytic one where the inverter is not linear.
+    assert!(own.years[11].dc_kwh < own.years[0].dc_kwh && own.years[0].ac_factor == 1.0);
+    assert!((own.years[11].ac_factor - own.years[11].pv_factor).abs() < 0.02);
+    assert!(own.years[0].unserved_kwh == 0.0 && own.years[0].generator_fuel == 0.0);
+}
+
+#[test]
+fn an_off_grid_system_gets_a_lifetime_table_with_unserved_load_fuel_and_battery_fade() {
+    let mut p = grid_battery(4.0);
+    p.workflow.system = SystemType::OffGridGenerator;
+    p.loads.profile = LoadProfile::Synthetic { profile: SyntheticProfile::Flat };
+    p.loads.annual_kwh = 3000.0;
+    p.library.generators.push(GeneratorSpec { id: "gen".into(), manufacturer: "Fixture".into(), model: "gen".into(), provenance: Provenance::User, catalog_ref: None,
+        rated_va: 3000.0, max_va: 3000.0, phases: 1, voltage_v: 230.0, fuel_curve: vec![[0.0, 0.3], [1.0, 1.2]], fuel_unit: "L".into(), datasheet_ref: String::new() });
+    p.island_plan = Some(IslandPlan { minimum_generator_pct: 30.0, minimum_run_hours: 2, charge_battery: true, start_soc_pct: 20.0, stop_soc_pct: 80.0,
+        fuel_price: 1.2, fuel_escalation_pct: 2.0, generator_investment: 3000.0, generator_replacement_year: 8, generator_replacement_cost: 0.0,
+        estimate_replacements: true, reference_fuel_per_kwh: None, extras: None });
+    p.storage.as_mut().unwrap().generator_id = Some("gen".into());
+    p.economics.horizon_years = 8;
+    p.economics.inverter_replacement_year = 10;
+    p.economics.inverter_replacement_cost = 0.0;
+    let base = run(&p);
+    assert!(base.lifetime.is_none());
+    set(&mut p, "/simulation/lifetime", serde_json::json!({"degradation_pct_per_year": 2.0, "battery_calendar_fade_pct_per_year": 2.0}));
+    let r = run(&p);
+    // Year 1 of the table is the simulated year.
+    assert_eq!(r.balance.generator_fuel.to_bits(), base.balance.generator_fuel.to_bits());
+    let t = r.lifetime.expect("off-grid table");
+    assert_eq!(t.years.len(), 8);
+    assert!((t.years[0].generator_fuel - r.balance.generator_fuel).abs() < 1e-9 && t.years[0].generator_fuel > 0.0);
+    // Less PV and a smaller battery need more generator fuel (or leave more load unserved) in the last year.
+    assert!(t.years[7].generator_fuel >= t.years[0].generator_fuel && t.years[7].pv_kwh < t.years[0].pv_kwh);
+    assert!(t.years[7].battery_capacity_pct.unwrap() < t.years[0].battery_capacity_pct.unwrap());
+    assert!(t.years[7].unserved_kwh >= t.years[0].unserved_kwh);
+}

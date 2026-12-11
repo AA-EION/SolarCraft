@@ -24,6 +24,14 @@ pub(crate) struct CellState {
     damage: f64,
     /// Total stored energy after the previous hour, Wh.
     last_total: f64,
+    /// Resistance multiplier from the temperature model (1 without it) and the dynamic polarisation
+    /// voltage of the optional RC element: `v_rc` in volts (positive in the discharge direction),
+    /// `r1_pack` ohms and `tau_s` seconds; parallel strings of cells.
+    r_scale: f64,
+    parallel: f64,
+    r1_pack: f64,
+    tau_s: f64,
+    v_rc: f64,
 }
 
 impl CellState {
@@ -39,9 +47,36 @@ impl CellState {
             pack_ah = parallel * ecm.cell_capacity_ah;
         }
         let c = match model { CellModel::LeadAcid(LeadAcid { rate: RateModel::Kibam { c, .. }, .. }) => *c, _ => 1.0 };
+        let parallel = (pack_ah / match model { CellModel::Ecm(ecm) => ecm.cell_capacity_ah, _ => 1.0 }).max(1.0);
         Self { model: model.clone(), e_cap, v_nom, y1: c * stored_wh, y2: (1.0 - c) * stored_wh, series, r_pack, pack_ah,
-            last_soc: soc, anchor_soc: soc, direction: 0, damage: 0.0, last_total: stored_wh }
+            last_soc: soc, anchor_soc: soc, direction: 0, damage: 0.0, last_total: stored_wh,
+            r_scale: 1.0, parallel, r1_pack: 0.0, tau_s: 0.0, v_rc: 0.0 }
     }
+
+    /// Add a first-order RC polarisation element (equivalent-circuit model only).
+    pub(crate) fn with_rc(mut self, rc: &solarcraft_model::cellmodel::RcElement) -> Self {
+        if self.ecm().is_some() {
+            self.r1_pack = rc.r1_mohm / 1000.0 * self.series / self.parallel;
+            self.tau_s = rc.tau_s();
+        }
+        self
+    }
+
+    pub(crate) fn set_resistance_scale(&mut self, scale: f64) { self.r_scale = scale; }
+
+    /// Advance the polarisation voltage over a step of `step_h` hours at the mean net discharge power
+    /// `net_discharge_w` of the step (negative while charging).
+    pub(crate) fn step_rc(&mut self, net_discharge_w: f64, soc: f64, step_h: f64) {
+        let Some(e) = self.ecm() else { return };
+        if self.r1_pack <= 0.0 || self.tau_s <= 0.0 { return; }
+        let current = net_discharge_w / (self.series * e.ocv(soc)).max(1.0);
+        let a = (-step_h * 3600.0 / self.tau_s).exp();
+        self.v_rc = self.v_rc * a + current * self.r1_pack * (1.0 - a);
+    }
+
+    /// Present polarisation voltage, V.
+    #[cfg(test)]
+    pub(crate) fn polarisation_v(&self) -> f64 { self.v_rc }
 
     fn lead(&self) -> Option<&LeadAcid> { if let CellModel::LeadAcid(l) = &self.model { Some(l) } else { None } }
     fn ecm(&self) -> Option<&Ecm> { if let CellModel::Ecm(e) = &self.model { Some(e) } else { None } }
@@ -52,7 +87,7 @@ impl CellState {
     pub(crate) fn charge_efficiency(&self, soc: f64, p_w: f64) -> f64 {
         if let Some(l) = self.lead() { return l.charge_efficiency(soc); }
         let Some(e) = self.ecm() else { return 1.0 };
-        let (v, r, p) = (self.series * e.ocv(soc), self.r_pack, p_w.abs());
+        let (v, r, p) = (self.series * e.ocv(soc) - self.v_rc, self.r_pack * self.r_scale, p_w.abs());
         if p <= 0.0 || r <= 0.0 { return e.coulombic_efficiency; }
         let i = (-v + (v * v + 4.0 * r * p).sqrt()) / (2.0 * r);
         (e.coulombic_efficiency * v * i / p).clamp(0.5, 1.0)
@@ -72,7 +107,7 @@ impl CellState {
             return l.discharge_efficiency / factor;
         }
         let Some(e) = self.ecm() else { return 1.0 };
-        let (v, r, p) = (self.series * e.ocv(soc), self.r_pack, p_w.abs());
+        let (v, r, p) = (self.series * e.ocv(soc) - self.v_rc, self.r_pack * self.r_scale, p_w.abs());
         if p <= 0.0 || r <= 0.0 { return e.coulombic_efficiency; }
         let disc = v * v - 4.0 * r * p;
         if disc < 0.0 { return 0.5; }
@@ -90,7 +125,7 @@ impl CellState {
             }
             CellModel::Ecm(e) => {
                 let i = e.max_charge_c * self.pack_ah;
-                limit_w.min(self.series * e.ocv(soc) * i + self.r_pack * i * i)
+                limit_w.min((self.series * e.ocv(soc) - self.v_rc) * i + self.r_pack * self.r_scale * i * i)
             }
         }
     }
@@ -103,7 +138,7 @@ impl CellState {
             },
             CellModel::Ecm(e) => {
                 let i = e.max_discharge_c * self.pack_ah;
-                limit_w.min((self.series * e.ocv(soc) * i - self.r_pack * i * i).max(0.0))
+                limit_w.min(((self.series * e.ocv(soc) - self.v_rc) * i - self.r_pack * self.r_scale * i * i).max(0.0))
             }
         }
     }
@@ -228,6 +263,30 @@ mod tests {
         assert!(shallow < deep * 0.85, "shallow {shallow} deep {deep}");
         let aged = state(CellModel::LeadAcid(lead(RateModel::Peukert { exponent: 1.2, rated_hours: 20.0 })), 1.0);
         assert_eq!(aged.remaining_capacity_pct(), 100.0);
+    }
+
+    #[test]
+    fn rc_polarisation_settles_to_the_ohmic_drop_at_hourly_steps_and_lags_at_short_steps() {
+        let ecm = Ecm { ocv_soc: vec![[0.0, 3.0], [0.5, 3.6], [1.0, 4.2]], cell_capacity_ah: 20.0, r_cell_mohm: 2.0, max_charge_c: 0.5, max_discharge_c: 1.0,
+            coulombic_efficiency: 0.995, series_cells: None };
+        let rc = solarcraft_model::cellmodel::RcElement { r1_mohm: 1.0, c1_kf: 20.0 }; // tau = 20 s
+        let build = || state(CellModel::Ecm(ecm.clone()), 0.5).with_rc(&rc);
+        let (mut hourly, mut short) = (build(), build());
+        let r1_pack = hourly.r1_pack;
+        let i = 5000.0 / (hourly.series * 3.6);
+        hourly.step_rc(5000.0, 0.5, 1.0);
+        short.step_rc(5000.0, 0.5, 10.0 / 3600.0);
+        assert!((hourly.polarisation_v() - i * r1_pack).abs() < 1e-9 * i * r1_pack);
+        assert!((short.polarisation_v() - i * r1_pack * (1.0 - (-0.5f64).exp())).abs() < 1e-9);
+        // The polarisation voltage lowers the discharge efficiency and raises the charge-side voltage drop.
+        let fresh = build();
+        assert!(hourly.discharge_efficiency(0.5, 5000.0) < fresh.discharge_efficiency(0.5, 5000.0));
+        hourly.step_rc(-5000.0, 0.5, 1.0);
+        assert!(hourly.polarisation_v() < 0.0);
+        // Cold cells: a larger resistance scale costs efficiency.
+        let mut cold = build();
+        cold.set_resistance_scale(2.0);
+        assert!(cold.discharge_efficiency(0.5, 5000.0) < fresh.discharge_efficiency(0.5, 5000.0));
     }
 
     #[test]

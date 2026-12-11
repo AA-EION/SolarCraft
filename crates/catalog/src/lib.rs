@@ -169,6 +169,12 @@ fn migrate_archive(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 
 /// Accumulate backups by source hash. Preserve every raw row and retain the first
 /// canonical record when two archives contain the same family, ID and revision.
+/// Create an empty catalog database with the current schema (tests and tools that fill it directly).
+pub fn create_empty(catalog: &Path) -> Result<()> {
+    let db = Connection::open(catalog).map_err(err)?;
+    db.execute_batch(SCHEMA).map_err(err)
+}
+
 pub fn import(backup: &Path, catalog: &Path) -> Result<ImportReport> {
     let src = open_ro(backup)?;
     let bytes = std::fs::read(backup).map_err(err)?;
@@ -365,12 +371,17 @@ pub struct Hit { pub family: String, pub id: String, pub version: i64, pub versi
 /// country (all locales); `company` and `country` filter by name or ISO code.
 pub fn search(catalog: &Path, family: Option<&str>, query: &str, available_only: bool, limit: usize) -> Result<Vec<Hit>> {
     let c = open_ro(catalog)?;
-    let mut sql = String::from("SELECT e.family, e.id, e.version, e.name, e.is_available, e.normalized_json, e.search, (SELECT COUNT(*) FROM entity x WHERE x.family=e.family AND x.id=e.id) FROM entity e WHERE e.version = (SELECT MAX(version) FROM entity y WHERE y.family=e.family AND y.id=e.id)");
+    // The text filters run first; the latest-revision test and the revision count only see the
+    // rows that survive them (and the count only the rows within the limit).
+    let mut conditions: Vec<String> = vec![];
     let mut args: Vec<String> = vec![];
-    if let Some(f) = family { sql.push_str(" AND e.family = ?"); args.push(f.to_string()); }
-    for w in query.split_whitespace() { sql.push_str(" AND e.search LIKE ?"); args.push(format!("%{}%", w.to_lowercase())); }
-    if available_only { sql.push_str(" AND e.is_available = 1"); }
-    sql.push_str(&format!(" ORDER BY e.name LIMIT {}", limit.max(1)));
+    if let Some(f) = family { conditions.push("e.family = ?".into()); args.push(f.to_string()); }
+    for w in query.split_whitespace() { conditions.push("e.search LIKE ?".into()); args.push(format!("%{}%", w.to_lowercase())); }
+    if available_only { conditions.push("e.is_available = 1".into()); }
+    conditions.push("e.version = (SELECT MAX(version) FROM entity y WHERE y.family=e.family AND y.id=e.id)".into());
+    let sql = format!("SELECT m.family, m.id, m.version, m.name, m.is_available, m.normalized_json, m.search, (SELECT COUNT(*) FROM entity x WHERE x.family=m.family AND x.id=m.id)
+        FROM (SELECT e.family, e.id, e.version, e.name, e.is_available, e.normalized_json, e.search FROM entity e WHERE {} ORDER BY e.name LIMIT {}) m ORDER BY m.name",
+        conditions.join(" AND "), limit.max(1));
     let mut st = c.prepare(&sql).map_err(err)?;
     let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
         let n: Option<String> = r.get(5)?;

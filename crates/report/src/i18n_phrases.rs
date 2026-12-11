@@ -4,6 +4,23 @@
 //! already formatted (see `i18n::phrase`). Order of the translations: fr, it, pl, cs, tr.
 
 pub(crate) static PHRASES: &[(&str, [&str; 5])] = &[
+    // Single-line diagram and schematics
+    ("PV array", ["Champ PV", "Campo FV", "Generator PV", "FV pole", "FV dizisi"]),
+    ("String combiner", ["Boîte de jonction de chaînes", "Quadro di parallelo stringhe", "Rozdzielnica ciągów", "Sdružovací rozvaděč stringů", "Dizi birleştirici"]),
+    ("Meter", ["Compteur", "Contatore", "Licznik", "Elektroměr", "Sayaç"]),
+    ("Transformer", ["Transformateur", "Trasformatore", "Transformator", "Transformátor", "Trafo"]),
+    ("Grid connection point", ["Point de raccordement au réseau", "Punto di connessione alla rete", "Punkt przyłączenia do sieci", "Bod připojení k síti", "Şebeke bağlantı noktası"]),
+    ("PV source", ["Source PV", "Sorgente FV", "Źródło PV", "FV zdroj", "FV kaynağı"]),
+    ("AC distribution", ["Distribution CA", "Distribuzione CA", "Rozdzielnica AC", "Rozvod AC", "AC dağıtım"]),
+    ("Ampacity", ["Courant admissible", "Portata", "Obciążalność prądowa", "Proudová zatížitelnost", "Akım taşıma kapasitesi"]),
+    ("Single-line diagram", ["Schéma unifilaire", "Schema unifilare", "Schemat jednokreskowy", "Jednopólové schéma", "Tek hatlı şema"]),
+    ("Protection and conductor schematic", ["Schéma des protections et conducteurs", "Schema di protezioni e conduttori", "Schemat zabezpieczeń i przewodów", "Schéma ochran a vodičů", "Koruma ve iletken şeması"]),
+    ("Device (A)", ["Dispositif (A)", "Dispositivo (A)", "Zabezpieczenie (A)", "Přístroj (A)", "Cihaz (A)"]),
+    ("Length", ["Longueur", "Lunghezza", "Długość", "Délka", "Uzunluk"]),
+    ("Design current (A)", ["Courant d'emploi (A)", "Corrente di progetto (A)", "Prąd obliczeniowy (A)", "Návrhový proud (A)", "Tasarım akımı (A)"]),
+    ("Ampacity (A)", ["Courant admissible (A)", "Portata (A)", "Obciążalność prądowa (A)", "Proudová zatížitelnost (A)", "Akım taşıma kapasitesi (A)"]),
+    ("Voltage drop (%)", ["Chute de tension (%)", "Caduta di tensione (%)", "Spadek napięcia (%)", "Úbytek napětí (%)", "Gerilim düşümü (%)"]),
+    ("Dimensioned plan sheet", ["Plan coté", "Planimetria quotata", "Plan z wymiarami", "Kótovaný plán", "Ölçülendirilmiş plan"]),
     // Bill of materials
     ("PV module", ["Module PV", "Modulo FV", "Moduł PV", "FV modul", "FV modül"]),
     ("Inverter", ["Onduleur", "Inverter", "Falownik", "Střídač", "Evirici"]),

@@ -65,6 +65,9 @@ pub fn diagnostics_level() -> String {
     saved_settings()["diagnostics_level"].as_str().filter(|l| DIAGNOSTICS_LEVELS.contains(l)).unwrap_or("errors").to_string()
 }
 
+/// The user-configured update manifest address; there is no default.
+pub fn update_manifest_url() -> Option<String> { saved_settings()["update_manifest_url"].as_str().filter(|u| !u.is_empty()).map(str::to_string) }
+
 pub fn autosave_interval_s() -> u64 { saved_settings()["autosave_interval_s"].as_u64().unwrap_or(AUTOSAVE_DEFAULT_S) }
 
 /// Options that only seed new projects (currency, default simulation models). Never touches an existing
@@ -93,6 +96,7 @@ pub fn ui_settings() -> Value {
             "shared_library_path": saved["shared_library_path"],
             "shared_library_writable": saved["shared_library_writable"].as_bool().unwrap_or(false),
             "diagnostics_level": diagnostics_level(),
+            "update_manifest_url": saved["update_manifest_url"],
         },
         "languages": crate::ui_strings::LANGUAGES.iter().map(|(tag, name)| json!({"tag": tag, "name": name})).collect::<Vec<_>>(),
         "unit_systems": ["metric", "imperial"],
@@ -120,7 +124,7 @@ fn path_string(v: &Value, what: &str) -> Result<String> {
 
 /// Save options; every key is optional, `null` clears a key. Unknown keys are refused so a typo cannot be lost silently.
 pub fn set_ui_settings(params: &Value) -> Result<Value> {
-    const KEYS: [&str; 10] = ["language", "unit_system", "default_template", "currency", "autosave_interval_s", "default_models", "library_folders", "shared_library_path", "shared_library_writable", "diagnostics_level"];
+    const KEYS: [&str; 11] = ["language", "unit_system", "default_template", "currency", "autosave_interval_s", "default_models", "library_folders", "shared_library_path", "shared_library_writable", "diagnostics_level", "update_manifest_url"];
     if let Some(obj) = params.as_object() {
         if let Some(k) = obj.keys().find(|k| !KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "idempotency_key")) { return Err(bad(format!("unknown option '{k}'; use {}", KEYS.join(", ")))); }
     }
@@ -189,6 +193,13 @@ pub fn set_ui_settings(params: &Value) -> Result<Value> {
         if d.is_null() { remove(&mut saved, "diagnostics_level"); } else {
             let level = d.as_str().filter(|l| DIAGNOSTICS_LEVELS.contains(l)).ok_or_else(|| bad("diagnostics_level must be off, errors or verbose"))?;
             saved["diagnostics_level"] = json!(level);
+        }
+    }
+    if let Some(u) = params.get("update_manifest_url") {
+        if u.is_null() { remove(&mut saved, "update_manifest_url"); } else {
+            let url = u.as_str().map(str::trim).filter(|x| ["https://", "http://", "file://"].iter().any(|p| x.starts_with(p)) && x.len() > 8 && !x.contains('\0'))
+                .ok_or_else(|| bad("update_manifest_url must be an https://, http:// or file:// address (there is no default; the update check stays off until you set one)"))?;
+            saved["update_manifest_url"] = json!(url);
         }
     }
     write(&settings_file(), &saved)?;
