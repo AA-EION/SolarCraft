@@ -28,6 +28,7 @@ pub mod chart_ops;
 pub mod catalog_ops;
 pub mod climate_ops;
 pub mod curves;
+pub mod cec_import;
 pub mod equipment_import;
 pub mod finance_ops;
 pub mod library_exchange;

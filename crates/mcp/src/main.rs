@@ -95,6 +95,9 @@ struct ImportEquipmentArgs {
     to_library: bool,
     /// `module` or `inverter`; detected from the file when omitted.
     kind: Option<String>,
+    /// For a CEC/Sandia inverter table (.csv): import only rows whose name contains this text.
+    #[serde(rename = "match")]
+    name_match: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1471,10 +1474,10 @@ impl SolarCraftMcp {
         self.api("restore_backup", json!({"source": src, "file": f, "overwrite": a.overwrite}))
     }
 
-    #[tool(description = "Import PVsyst .PAN (module) and .OND (inverter) files, or a folder of them, as imported equipment records. Adds them to a project (file) and/or the workspace library (to_library). Reports encoding, warnings and the keys that were not imported.")]
+    #[tool(description = "Import PVsyst .PAN (module) and .OND (inverter) files, or a folder of them, or a CEC/Sandia inverter table (.csv, optionally filtered with match), as imported equipment records. Adds them to a project (file) and/or the workspace library (to_library). Reports encoding, warnings and the keys that were not imported.")]
     async fn import_equipment_file(&self, Parameters(a): Parameters<ImportEquipmentArgs>) -> Result<CallToolResult, ErrorData> {
         let src = self.path(&a.source, false, true)?;
-        let mut p = json!({"source": src, "kind": a.kind});
+        let mut p = json!({"source": src, "kind": a.kind, "match": a.name_match});
         if let Some(f) = &a.file { p["file"] = json!(self.path(f, true, true)?); }
         if a.to_library { p["library"] = json!(self.library()); }
         self.api("import_equipment_file", p)

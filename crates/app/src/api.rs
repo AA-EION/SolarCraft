@@ -408,9 +408,9 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "redo" => { let file = path(params, "file")?; let redone = app::redo(&file)?.is_some(); Ok(json!({"redone": redone, "redo_available": app::redo_depth(&file)?})) }
         "history" => { let file = path(params, "file")?; Ok(json!({"changes": app::history(&file, 50)?.into_iter().map(|(seq, op, at)| json!({"seq": seq, "op": op, "at_unix": at})).collect::<Vec<_>>(), "redo_available": app::redo_depth(&file)?})) }
         "import_pan" | "import_ond" | "import_equipment_file" => {
-            // {source: file or folder, file?: project to add the records to, library?: user library to save them in, kind?: module|inverter}
+            // {source: file or folder, file?: project to add the records to, library?: user library to save them in, kind?: module|inverter, match?: CEC table rows whose name contains it}
             let kind = match method { "import_pan" => Some("module".to_string()), "import_ond" => Some("inverter".to_string()), _ => params.get("kind").and_then(Value::as_str).map(str::to_string) };
-            app::equipment_import::import_files(&path(params, "source")?, kind.as_deref(), opt_path(params, "file").as_deref(), opt_path(params, "library").as_deref())
+            app::equipment_import::import_files(&path(params, "source")?, kind.as_deref(), opt_path(params, "file").as_deref(), opt_path(params, "library").as_deref(), params.get("match").and_then(Value::as_str))
         }
         "library_export" => {
             let selection: Option<Vec<(String, String)>> = params.get("selection").map(|x| serde_json::from_value::<Vec<Value>>(x.clone()).map_err(|e| bad(format!("selection: {e}")))

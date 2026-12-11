@@ -89,8 +89,8 @@ enum Cmd {
     Redo { file: PathBuf },
     /// Restore a project from a backup made with `export` (refuses newer schemas; keeps an existing destination unless --overwrite).
     Restore { backup: PathBuf, dest: PathBuf, #[arg(long)] overwrite: bool },
-    /// Import PVsyst .PAN (module) and .OND (inverter) files, or a folder of them, into a project (--file) and/or the user library (--library).
-    ImportEquipment { source: PathBuf, #[arg(long)] kind: Option<String>, #[arg(long)] file: Option<PathBuf>, #[arg(long)] library: Option<PathBuf> },
+    /// Import PVsyst .PAN (module) and .OND (inverter) files, a folder of them, or a CEC/Sandia inverter table (.csv, rows filtered with --match), into a project (--file) and/or the user library (--library).
+    ImportEquipment { source: PathBuf, #[arg(long)] kind: Option<String>, #[arg(long)] file: Option<PathBuf>, #[arg(long)] library: Option<PathBuf>, #[arg(long = "match")] name_match: Option<String> },
     /// User equipment library: export, import (CSV/JSON with header mapping and duplicate detection).
     #[command(subcommand)]
     Library(LibraryCmd),
@@ -366,8 +366,8 @@ fn run(cli: Cli) -> Result<ExitCode, app::AppError> {
             let r = api("restore_backup", json!({"source": backup, "file": dest, "overwrite": overwrite}))?;
             print(j, &r, || println!("Restored {} ({} blobs, {} changes)", dest.display(), r["blobs"], r["changes"]));
         }
-        Cmd::ImportEquipment { source, kind, file, library } => {
-            let mut p = json!({"source": source, "kind": kind});
+        Cmd::ImportEquipment { source, kind, file, library, name_match } => {
+            let mut p = json!({"source": source, "kind": kind, "match": name_match});
             if let Some(f) = file { p["file"] = json!(f); }
             if let Some(l) = library { p["library"] = json!(l); }
             let r = api("import_equipment_file", p)?;

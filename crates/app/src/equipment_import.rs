@@ -366,22 +366,31 @@ pub fn parse_equipment(bytes: &[u8], file: &str, kind: Option<&str>) -> Result<I
     Ok(Imported { kind: kind_name, record, file: file.into(), encoding, decimal_comma, warnings, ignored_keys })
 }
 
-/// Import a file or a folder of `.pan`/`.ond` files. Optionally add the records to a project
-/// (`project`) and/or the user library (`library`). Errors per file are collected, not fatal.
-pub fn import_files(source: &Path, kind: Option<&str>, project: Option<&Path>, library: Option<&Path>) -> Result<Value> {
+/// Import a file or a folder of `.pan`/`.ond` files, or a CEC/Sandia inverter table (`.csv`,
+/// see [`crate::cec_import`]; `name_filter` keeps matching rows). Optionally add the records to
+/// a project (`project`) and/or the user library (`library`). Errors per file are collected, not fatal.
+pub fn import_files(source: &Path, kind: Option<&str>, project: Option<&Path>, library: Option<&Path>, name_filter: Option<&str>) -> Result<Value> {
     let files: Vec<std::path::PathBuf> = if source.is_dir() {
         let mut v: Vec<_> = std::fs::read_dir(source).map_err(|x| e("FILE_READ", format!("{}: {x}", source.display())))?
             .filter_map(|x| x.ok()).map(|x| x.path())
-            .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| { let x = x.to_ascii_lowercase(); x == "pan" || x == "ond" })).collect();
+            .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| { let x = x.to_ascii_lowercase(); x == "pan" || x == "ond" || x == "csv" })).collect();
         v.sort();
         v
     } else { vec![source.to_path_buf()] };
-    if files.is_empty() { return Err(e("NOT_FOUND", format!("no .pan or .ond files in {}", source.display()))); }
+    if files.is_empty() { return Err(e("NOT_FOUND", format!("no .pan, .ond or CEC .csv files in {}", source.display()))); }
     let (mut items, mut errors) = (vec![], vec![]);
     for f in &files {
         let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("file").to_string();
         let bytes = match std::fs::read(f) { Ok(b) => b, Err(x) => { errors.push(json!({"file": name, "code": "FILE_READ", "message": x.to_string()})); continue; } };
         let ext = f.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "csv" || crate::cec_import::looks_like_cec(&decode_text(&bytes[..bytes.len().min(4096)]).0) {
+            if kind.is_some_and(|k| k != "inverter") { errors.push(json!({"file": name, "code": "EQUIPMENT_IMPORT", "message": "a CEC table holds inverters"})); continue; }
+            match crate::cec_import::parse(&bytes, &name, name_filter) {
+                Ok((found, row_errors)) => { items.extend(found); errors.extend(row_errors); }
+                Err(x) => errors.push(json!({"file": name, "code": x.code, "message": x.message})),
+            }
+            continue;
+        }
         let hint = kind.or(match ext.as_str() { "pan" => Some("module"), "ond" => Some("inverter"), _ => None });
         match parse_equipment(&bytes, &name, hint) {
             Ok(i) => items.push(i),
@@ -391,7 +400,7 @@ pub fn import_files(source: &Path, kind: Option<&str>, project: Option<&Path>, l
     if let Some(proj) = project {
         let (mut s, mut p) = open(proj)?;
         for i in &items { crate::plant_ops::insert(&mut p, i.kind, i.record.clone())?; }
-        if !items.is_empty() { solarcraft_model::derive::derive(&mut p); save(&mut s, &p, &format!("import {} PVsyst file(s)", items.len()))?; }
+        if !items.is_empty() { solarcraft_model::derive::derive(&mut p); save(&mut s, &p, &format!("import {} equipment record(s)", items.len()))?; }
     }
     if let Some(lib) = library {
         for i in &items { crate::userlib::put(lib, i.kind, &i.record, "imported")?; }
@@ -660,7 +669,7 @@ End of PVObject pvGInverter
         let proj = dir.join("p.solarcraft");
         crate::create_project(&proj, "Imp", 4.7, -74.0, None).unwrap();
         let lib = dir.join("lib.sqlite");
-        let r = import_files(&dir.join("in"), None, Some(&proj), Some(&lib)).unwrap();
+        let r = import_files(&dir.join("in"), None, Some(&proj), Some(&lib), None).unwrap();
         assert_eq!(r["items"].as_array().unwrap().len(), 2);
         assert_eq!(r["errors"].as_array().unwrap().len(), 1);
         let p = crate::get_project(&proj).unwrap();
