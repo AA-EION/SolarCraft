@@ -4,7 +4,9 @@ use solarcraft_pv::{irradiance as irr, spa};
 use solarcraft_report::{build_view, build_view_for, docx, i18n::Lang, pdf, ReportInput, ReportType, WeatherInfo};
 use solarcraft_weather::{Hour, Provenance, Weather};
 
-fn fixture() -> (Project, solarcraft_engine::SimResult) {
+fn fixture() -> (Project, solarcraft_engine::SimResult) { fixture_with(|_| {}) }
+
+fn fixture_with(setup: impl FnOnce(&mut Project)) -> (Project, solarcraft_engine::SimResult) {
     let (lat, lon) = (4.711, -74.072);
     let obs = spa::Observer::new(lat, lon, 2600.0);
     let start = solarcraft_pv::days_from_civil(2025, 1, 1) * 86400;
@@ -21,6 +23,7 @@ fn fixture() -> (Project, solarcraft_engine::SimResult) {
         "params": {"module_length": 0.0, "module_width": 0.0, "orientation": "best", "gap_x": 0.02, "gap_y": 0.02, "setback": 0.4, "obstacle_clearance": 0.3, "search_step": 0.05}, "modules": [], "orientation": "best", "inputs_key": ""})).unwrap();
     p.customer.name = "Cliente Ñandú & Hijos <S.A.>".into(); // markup-like characters must print literally
     p.weather = Some(solarcraft_model::WeatherRef { hash: "abc".into(), provider: "test".into(), summary: String::new() });
+    setup(&mut p);
     let r = solarcraft_engine::simulate(&p, &w, "abc", None, |_| true).unwrap();
     (p, r)
 }
@@ -318,4 +321,90 @@ fn planner_gets_single_line_and_protection_schematic_only_with_the_data() {
     let mut only_sl = p.clone();
     only_sl.single_line = q.single_line.clone();
     assert!(sections(&only_sl, Lang::En).contains(&"single_line"));
+}
+
+fn full_plant(p: &mut Project) {
+    use solarcraft_model::equipment::{BatteryInverterSpec, BatterySpec};
+    use solarcraft_model::plant::{BatteryModel, Coupling, EnergyUse, GridService, LoadProfile, Storage, SyntheticProfile};
+    let battery = BatterySpec::generic_lfp(8.0);
+    let id = battery.id.clone();
+    p.library.batteries.push(battery);
+    let mut inverter = BatteryInverterSpec::generic(4.0);
+    inverter.id = "ac".into();
+    p.library.battery_inverters.push(inverter);
+    p.storage = Some(Storage {
+        battery_id: id, units: 1, coupling: Coupling::AcCoupled { battery_inverter_id: "ac".into() }, model: BatteryModel::Simple,
+        soc_min_pct: 5.0, soc_max_pct: 100.0, initial_soc_pct: 50.0, backup_reserve_pct: 0.0, grid_services_pct: 0.0,
+        charge_priority: vec![EnergyUse::Backup, EnergyUse::SelfConsumption, EnergyUse::GridServices],
+        grid_charge_backup: false, grid_service: GridService::None, outages: vec![], generator_id: None,
+        timed_charge: None, timed_discharge: None, strategy: Default::default(),
+    });
+    p.loads.profile = LoadProfile::Synthetic { profile: SyntheticProfile::Residential };
+    p.loads.annual_kwh = 4200.0;
+    p.ev = Some(solarcraft_model::demand::Ev { daily_kwh: 8.0, charger_kw: 7.4, efficiency: 0.9, arrival_hour: 18, departure_hour: 7, strategy: Default::default() });
+    p.heating = Some(solarcraft_model::demand::Heating { setpoint_c: 20.0, heat_loss_kw_per_k: 0.25, thermal_kw: 5.0, cutoff_c: -10.0, cop_at_0c: 3.0, cop_at_10c: 4.0, resistance_backup_kw: 2.0 });
+}
+
+fn short_text(p: &Project, r: &solarcraft_engine::SimResult, lang: Lang) -> (solarcraft_report::View, String) {
+    let v = build_view_for(&input(p, r, lang), ReportType::CustomerShort);
+    let json = serde_json::to_string(&v.contents).unwrap();
+    (v, json)
+}
+
+#[test]
+fn short_report_closes_the_ten_node_gaps_in_both_formats() {
+    let (p, r) = fixture_with(full_plant);
+    assert!(r.ev.is_some() && r.heating.is_some() && r.balance.batt_charge_kwh > 0.0);
+    let (v, json) = short_text(&p, &r, Lang::En);
+    let ids: Vec<_> = v.contents.iter().map(|s| s.id).collect();
+    for id in ["production", "pv_use", "equipment", "energy_balance", "battery", "energy_flow", "environment"] { assert!(ids.contains(&id), "{id} missing: {ids:?}"); }
+    let labels: Vec<_> = v.kpis.iter().map(|k| k.label.as_str()).collect();
+    for kpi in ["System size", "Specific yield", "Annual energy", "Self-consumption", "Autarky", "Avoided CO2"] { assert!(labels.contains(&kpi), "{kpi} missing: {labels:?}"); }
+    let equipment = serde_json::to_string(v.contents.iter().find(|s| s.id == "equipment").unwrap()).unwrap();
+    for row in ["EV charger", "Heat pump", "Heating element"] { assert!(equipment.contains(row), "{row} missing: {equipment}"); }
+    let battery = v.contents.iter().find(|s| s.id == "battery").unwrap();
+    assert!(serde_json::to_string(battery).unwrap().contains("Monthly battery charge and discharge"));
+    let pv_use = serde_json::to_string(v.contents.iter().find(|s| s.id == "pv_use").unwrap()).unwrap();
+    assert!(pv_use.contains("Self-consumption") && pv_use.contains("Grid feed-in") && pv_use.contains("Monthly PV energy use"));
+    let flow = serde_json::to_string(v.contents.iter().find(|s| s.id == "energy_flow").unwrap()).unwrap();
+    for node in ["PV generation", "Battery discharge", "Grid import", "Electric vehicles", "Heat pump", "Battery charge"] { assert!(flow.contains(node), "{node} missing: {flow}"); }
+    assert!(json.contains("figure-"));
+    // The flow figure carries the sources and uses as SVG text.
+    let svg = solarcraft_report::charts::plant_flow(&[("PV <a>".into(), 1500.0), ("Grid".into(), 400.0)], &[("Load".into(), 1200.0), ("Export".into(), 700.0)],
+        &[(0, 0, 800.0), (0, 1, 700.0), (1, 0, 400.0), (1, 1, 0.1)], Lang::En);
+    assert!(svg.contains("PV &lt;a&gt;") && svg.contains("1,500 kWh") && svg.contains(">800<") && svg.contains(">400<") && !svg.contains(">0<"));
+    assert_eq!(svg.matches("<path").count(), 3);
+    assert!(pdf::render(&v, (2026, 1, 2)).unwrap().starts_with(b"%PDF-"));
+    assert!(docx::render(&v).unwrap().starts_with(b"PK"));
+    // Extended and planner reports do not get the Short-only sections.
+    for kind in [ReportType::CustomerExtended, ReportType::SystemPlanner] {
+        let other = build_view_for(&input(&p, &r, Lang::En), kind);
+        assert!(!other.contents.iter().any(|s| matches!(s.id, "pv_use" | "energy_flow")));
+    }
+}
+
+#[test]
+fn short_report_extras_are_omitted_for_a_plain_pv_project() {
+    let (p, r) = fixture();
+    let (v, json) = short_text(&p, &r, Lang::En);
+    let ids: Vec<_> = v.contents.iter().map(|s| s.id).collect();
+    assert!(ids.contains(&"pv_use") && !ids.contains(&"energy_flow") && !ids.contains(&"battery"), "{ids:?}");
+    for text in ["EV charger", "Heat pump", "Heating element", "Heat storage tank", "Power optimizer", "Mounting system", "Monthly battery"] { assert!(!json.contains(text), "{text} appears in a plain PV project"); }
+    let labels: Vec<_> = v.kpis.iter().map(|k| k.label.as_str()).collect();
+    assert!(!labels.contains(&"Self-consumption") && !labels.contains(&"Autarky") && labels.contains(&"Avoided CO2"), "{labels:?}");
+    assert!(pdf::render(&v, (2026, 1, 2)).unwrap().starts_with(b"%PDF-") && docx::render(&v).unwrap().starts_with(b"PK"));
+}
+
+#[test]
+fn short_report_extras_are_translated_in_every_language() {
+    let (p, r) = fixture_with(full_plant);
+    let english = short_text(&p, &r, Lang::En).1;
+    for lang in Lang::ALL.into_iter().filter(|l| *l != Lang::En) {
+        let (v, json) = short_text(&p, &r, lang);
+        for phrase in ["PV energy use", "Plant energy flow", "Grid feed-in", "Heat storage tank", "Monthly PV energy use", "EV charger", "Heat pump"] {
+            if english.contains(phrase) { assert!(!json.contains(phrase), "{lang:?} still prints {phrase}"); }
+        }
+        assert!(!v.kpis.iter().any(|k| k.label == "Autarky" || k.label == "Avoided CO2"), "{lang:?} KPI labels are English");
+        assert!(pdf::render(&v, (2026, 1, 2)).unwrap().starts_with(b"%PDF-") && docx::render(&v).unwrap().starts_with(b"PK"));
+    }
 }

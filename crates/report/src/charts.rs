@@ -166,6 +166,94 @@ pub fn monthly_bars(values: &[f64; 12], labels: [&str; 12], unit: &str, lang: La
     s
 }
 
+/// Stacked monthly bars. Each series is (label, kWh per month); series without energy are not drawn.
+pub fn stacked_months(series: &[(String, [f64; 12])], labels: [&str; 12], unit: &str, lang: Lang) -> String {
+    const COLORS: [&str; 6] = ["#0f766e", "#6d28d9", "#2563eb", "#c2410c", "#a16207", "#be185d"];
+    let shown: Vec<_> = series.iter().zip(COLORS).filter(|((_, v), _)| v.iter().sum::<f64>() > 1e-9).collect();
+    let (w, l, r, t, b) = (640.0, 56.0, 12.0, 16.0, 30.0);
+    let h = 260.0 + 20.0 * shown.len().div_ceil(2) as f64;
+    let plot_h = 260.0;
+    let totals: Vec<f64> = (0..12).map(|m| shown.iter().map(|((_, v), _)| v[m].max(0.0)).sum()).collect();
+    let max = totals.iter().cloned().fold(0.0, f64::max).max(1.0);
+    let step = nice_step(max);
+    let top = (max / step).ceil() * step;
+    let y = |v: f64| t + (plot_h - t - b) * (1.0 - v / top);
+    let mut s = String::new();
+    let _ = write!(s, r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}">"#);
+    let mut v = 0.0;
+    while v <= top + 1e-9 {
+        let yy = y(v);
+        let _ = write!(s, r#"<line x1="{l}" y1="{yy:.1}" x2="{}" y2="{yy:.1}" stroke="{GRID}" stroke-width="1"/>"#, w - r);
+        let _ = write!(s, r#"<text x="{}" y="{:.1}" font-size="11" fill="{MUTED}" text-anchor="end">{}</text>"#, l - 6.0, yy + 4.0, esc(&lang.num(v, 0)));
+        v += step;
+    }
+    let mid = (t + plot_h - b) / 2.0;
+    let _ = write!(s, r#"<text x="12" y="{mid}" font-size="11" fill="{MUTED}" transform="rotate(-90 12 {mid})" text-anchor="middle">{}</text>"#, esc(unit));
+    let slot = (w - l - r) / 12.0;
+    for (i, label) in labels.iter().enumerate() {
+        let x = l + slot * i as f64 + slot * 0.18;
+        let bw = slot * 0.64;
+        let mut base = 0.0;
+        for ((_, values), color) in &shown {
+            let value = values[i].max(0.0);
+            if value <= 0.0 { continue; }
+            let (top_y, bottom_y) = (y(base + value), y(base));
+            let _ = write!(s, r#"<rect x="{x:.1}" y="{top_y:.1}" width="{bw:.1}" height="{:.1}" fill="{color}"/>"#, (bottom_y - top_y).max(0.0));
+            base += value;
+        }
+        let _ = write!(s, r#"<text x="{:.1}" y="{}" font-size="11" fill="{INK}" text-anchor="middle">{}</text>"#, x + bw / 2.0, plot_h - b + 16.0, esc(label));
+    }
+    for (k, ((label, _), color)) in shown.iter().enumerate() {
+        let (x, yy) = (l + (k % 2) as f64 * 280.0, plot_h + 6.0 + (k / 2) as f64 * 20.0);
+        let _ = write!(s, r#"<rect x="{x}" y="{yy}" width="11" height="11" rx="2" fill="{color}"/><text x="{}" y="{}" font-size="12" fill="{INK}">{}</text>"#, x + 17.0, yy + 10.0, esc(label));
+    }
+    s.push_str("</svg>");
+    s
+}
+
+/// Source-resolved energy flow: sources on the left, uses on the right, one curved band per
+/// (source, use) pair whose width follows the annual energy. Nodes are (label, kWh); `flows` are
+/// (source index, use index, kWh). Flows under 0.5 kWh are left out.
+pub fn plant_flow(sources: &[(String, f64)], uses: &[(String, f64)], flows: &[(usize, usize, f64)], lang: Lang) -> String {
+    const COLORS: [&str; 6] = ["#0f766e", "#2563eb", "#a16207", "#6d28d9", "#be185d", "#475569"];
+    let rows = sources.len().max(uses.len()).max(1);
+    let h = rows as f64 * 62.0 + 24.0;
+    let w = 700.0;
+    let (lx, rx, nw, nh) = (10.0, 550.0, 140.0, 44.0);
+    let pos = |count: usize, i: usize| (h - count as f64 * 62.0) / 2.0 + 12.0 + i as f64 * 62.0 + 9.0;
+    let peak = flows.iter().map(|f| f.2).fold(0.0, f64::max).max(1.0);
+    let mut svg = String::new();
+    let _ = write!(svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="{FONT_CSS}">"#);
+    let mut labels = String::new();
+    for &(from, to, kwh) in flows {
+        if kwh < 0.5 || from >= sources.len() || to >= uses.len() { continue; }
+        let (y0, y1) = (pos(sources.len(), from) + nh / 2.0, pos(uses.len(), to) + nh / 2.0);
+        let (x0, x1) = (lx + nw, rx);
+        let width = (kwh / peak * 14.0).clamp(1.5, 14.0);
+        let color = COLORS[from % COLORS.len()];
+        let c = (x0 + x1) / 2.0;
+        let _ = write!(svg, r#"<path d="M{x0},{y0:.1} C{c},{y0:.1} {c},{y1:.1} {x1},{y1:.1}" fill="none" stroke="{color}" stroke-opacity="0.55" stroke-width="{width:.1}"/>"#);
+        // Point on the curve at t = 0.7; the label sits there so bands from different sources separate.
+        let t = 0.7f64;
+        let u = 1.0 - t;
+        let px = u.powi(3) * x0 + 3.0 * u * u * t * c + 3.0 * u * t * t * c + t.powi(3) * x1;
+        let py = u.powi(3) * y0 + 3.0 * u * u * t * y0 + 3.0 * u * t * t * y1 + t.powi(3) * y1;
+        let _ = write!(labels, r##"<text x="{px:.1}" y="{:.1}" font-size="10" text-anchor="middle" fill="{INK}" stroke="#ffffff" stroke-width="3" paint-order="stroke">{}</text>"##, py + 3.5, esc(&lang.num(kwh, 0)));
+    }
+    svg.push_str(&labels);
+    for (nodes, x, left) in [(sources, lx, true), (uses, rx, false)] {
+        for (i, (label, value)) in nodes.iter().enumerate() {
+            let y = pos(nodes.len(), i);
+            let fill = if left { COLORS[i % COLORS.len()] } else { "#e5e7eb" };
+            let (text, sub) = if left { ("#ffffff", "#ffffff") } else { (INK, MUTED) };
+            let _ = write!(svg, r##"<rect x="{x}" y="{y:.1}" width="{nw}" height="{nh}" rx="6" fill="{fill}"/><text x="{}" y="{:.1}" font-size="12" font-weight="600" text-anchor="middle" fill="{text}">{}</text><text x="{}" y="{:.1}" font-size="11" text-anchor="middle" fill="{sub}">{} kWh</text>"##,
+                x + nw / 2.0, y + 18.0, esc(&label.chars().take(24).collect::<String>()), x + nw / 2.0, y + 34.0, esc(&lang.num(*value, 0)));
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
 /// Horizontal waterfall: `steps` = (label, value_after_step, is_total).
 pub fn waterfall(steps: &[(String, f64, bool)], unit: &str, lang: Lang) -> String {
     let row = 22.0;

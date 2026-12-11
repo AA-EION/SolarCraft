@@ -1,13 +1,13 @@
 order	reference_section	short	extended_default	planner_default	status	solarcraft_section	data_or_gap
 1	Title	yes			available	cover	Project and customer data
-2	Overview	yes			partial	production; finance	Plant KPIs, yield and finance. Avoided CO2 and the complete KPI arrangement are absent.
-3	Components	yes			partial	equipment	PV, inverter and storage quantities. Optimizer, EV, thermal and detailed mounting are absent.
-4	PV system	yes			partial	production; energy_balance	Production and annual use. Dedicated PV-use chart is absent.
+2	Overview	yes			available	production; finance; environment	Installed kWp, specific and annual yield, self-consumption and autarky (when there is consumption), avoided CO2 from the project's grid emission factor, performance ratio, plus finance.
+3	Components	yes			available	equipment	PV, inverter and storage quantities plus power optimizers, mounting system lines, EV charger and vehicles, heat pump, heating element and heat storage tank. Rows that do not apply are omitted.
+4	PV system	yes			available	production; pv_use; energy_balance	Monthly production, annual use table and a stacked monthly PV-use chart (self-consumption, battery charge, grid feed-in, curtailment).
 5	Consumption	yes			available	energy_balance	Annual load information and supply-source graphic when there is consumption
 6	Electric vehicle	yes			partial	ev; ev_fleet; vehicle_export	Daily quota or fleet tables with energy, SOC range, vehicle-to-site and vehicle-to-grid energy, and departures below target. Travel cost is pending.
-7	Battery system	yes			partial	battery	Annual battery operation and reserve data. Dedicated battery chart is absent in Short.
+7	Battery system	yes			available	battery	Annual battery operation and reserve data with a monthly charge and discharge chart in Short.
 8	Thermal system	yes			partial	heating; heat_store	Heat pump and backup electricity, unserved heat, stratified thermal store and scheduled domestic hot water. Cooling is pending.
-9	Energy flow	yes			partial	energy_balance	Customer supply chart. Source-resolved full plant diagram is absent in Short.
+9	Energy flow	yes			available	energy_balance; energy_flow	Customer supply chart and a source-resolved plant energy flow (PV, battery, grid, generator, vehicle batteries to consumption, EV, heat pump, battery charge and grid export) with annual kWh on every band and a flow table.
 10	Economy	yes			available	finance; island_cost	Grid financial summary and cumulative cash flow, or discounted standalone costs when configured.
 1	Cover		yes	yes	available	cover	Project and customer metadata, designer, date, report title
 2	Overview		yes	yes	group		The report uses SolarCraft section groups

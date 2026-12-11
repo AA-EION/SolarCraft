@@ -153,11 +153,16 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
     let chart = if input.project.workflow.system.islanded() {
         tr(l, "Monthly PV energy at the AC bus", "Energía FV mensual en el bus CA", "Monatliche PV-Energie am AC-Inselnetz", "Energia FV mensal no barramento CA")
     } else { s["monthly_chart"].into() };
+    if short { crate::short::kpis(view, input); }
     let mut overview = ContentSection::new("production", chart);
     overview.figure(view.monthly_svg.clone(), "", view);
     view.contents.push(overview);
+    if short {
+        if let Some(section) = crate::short::pv_use(view, input) { view.contents.push(section); }
+    }
 
     let mut equipment = equipment_summary(input);
+    if short { crate::short::components(&mut equipment, input); }
     if !short {
         for array in &view.arrays {
             equipment.text(array.name.clone());
@@ -201,7 +206,11 @@ pub(crate) fn compose(view: &mut View, input: &ReportInput) {
                 if !series.is_empty() { content.figure(charts::cash_flow(&series, &finance.currency, l), caption, view); }
             }
         }
+        if short && section.id == "battery" { crate::short::battery_chart(&mut content, view, input); }
         view.contents.push(content);
+        if short && section.id == "energy_balance" {
+            if let Some(flow) = crate::short::energy_flow(view, input) { view.contents.push(flow); }
+        }
         if section.id == "finance" && !short { economics_extras(view, input); }
     }
 

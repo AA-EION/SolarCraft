@@ -265,7 +265,7 @@ mod tests {
     /// Every English phrase handed to `tr` (or the channel label helper) has a catalog entry.
     #[test]
     fn inline_phrases_are_in_the_catalog() {
-        let sources = [include_str!("lib.rs"), include_str!("profiles.rs"), include_str!("detail.rs"), include_str!("bom.rs"), include_str!("channels.rs"), include_str!("sld.rs")];
+        let sources = [include_str!("lib.rs"), include_str!("profiles.rs"), include_str!("detail.rs"), include_str!("bom.rs"), include_str!("channels.rs"), include_str!("sld.rs"), include_str!("short.rs")];
         let catalog: std::collections::HashSet<&str> = crate::i18n_phrases::PHRASES.iter().map(|(k, _)| *k).collect();
         let mut missing = vec![];
         for src in sources {
