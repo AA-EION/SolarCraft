@@ -287,11 +287,58 @@ pub struct Snow {
     /// Cell strings (bypass substrings) per module that snow blocks one after the other from the lower edge.
     #[serde(default = "d_strings")]
     pub strings_per_module: u32,
+    /// Hourly snow depth on the ground in cm at the start of each hour, in weather-row order (8760
+    /// values). Below `threshold_depth_cm` the plane is clear and snowfall does not cover it
+    /// (Ryberg and Freeman 2017, as in pvlib-python's `coverage_nrel`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snow_depth_cm: Vec<f32>,
+    #[serde(default = "d_threshold")]
+    pub threshold_depth_cm: f64,
+    /// Use the monthly model of Townsend and Powers (2011) instead of the hourly coverage model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub townsend: Option<TownsendSnow>,
 }
 
 impl Default for Snow {
     fn default() -> Self {
-        Self { snowfall_cm: vec![], monthly_snowfall_cm: [0.0; 12], event_cm: 2.0, threshold_cm_per_h: 1.0, can_slide_coefficient: -80.0, slide_amount_coefficient: 0.197, strings_per_module: 3 }
+        Self { snowfall_cm: vec![], monthly_snowfall_cm: [0.0; 12], event_cm: 2.0, threshold_cm_per_h: 1.0, can_slide_coefficient: -80.0, slide_amount_coefficient: 0.197, strings_per_module: 3,
+            snow_depth_cm: vec![], threshold_depth_cm: 1.0, townsend: None }
+    }
+}
+
+fn d_one() -> f64 { 1.0 }
+fn d_repose() -> f64 { 40.0 }
+
+/// Townsend monthly snow loss (SIM-014): monthly loss from the month's and the previous month's
+/// snowfall, the number of snowfall events, humidity, temperature and insolation, with a ground
+/// interference term for low lower edges. Snowfall totals come from the hourly series or the monthly
+/// totals of [`Snow`]; air temperature and plane-of-array insolation come from the run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TownsendSnow {
+    /// Days per month with more than 2.54 cm (1 inch) of snowfall.
+    pub events: [f64; 12],
+    /// Monthly mean relative humidity, %.
+    pub relative_humidity_pct: [f64; 12],
+    /// Row length along the slope, m (for trackers, half the table width).
+    pub slant_height_m: f64,
+    /// Height of the lower edge above ground, m.
+    pub lower_edge_height_m: f64,
+    /// 1.0 with one string along the slope, 0.75 with more.
+    #[serde(default = "d_one")]
+    pub string_factor: f64,
+    #[serde(default = "d_repose")]
+    pub angle_of_repose_deg: f64,
+}
+
+impl TownsendSnow {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.events.iter().any(|v| !v.is_finite() || !(0.0..=31.0).contains(v)) { return Err("Snowfall events must be between 0 and 31 per month.".into()); }
+        if self.relative_humidity_pct.iter().any(|v| !v.is_finite() || !(0.0..=100.0).contains(v)) { return Err("Relative humidity must be between 0 and 100 %.".into()); }
+        if !self.slant_height_m.is_finite() || !(0.1..=50.0).contains(&self.slant_height_m) { return Err("The slant height must be between 0.1 and 50 m.".into()); }
+        if !self.lower_edge_height_m.is_finite() || !(0.0..=20.0).contains(&self.lower_edge_height_m) { return Err("The lower edge height must be between 0 and 20 m.".into()); }
+        if !self.string_factor.is_finite() || !(0.0..=1.0).contains(&self.string_factor) { return Err("The string factor must be between 0 and 1.".into()); }
+        if !self.angle_of_repose_deg.is_finite() || !(1.0..=89.0).contains(&self.angle_of_repose_deg) { return Err("The angle of repose must be between 1 and 89 degrees.".into()); }
+        Ok(())
     }
 }
 
@@ -306,6 +353,10 @@ impl Snow {
         if !self.can_slide_coefficient.is_finite() || self.can_slide_coefficient >= 0.0 { return Err("The sliding coefficient must be negative.".into()); }
         if !self.slide_amount_coefficient.is_finite() || !(0.0..=2.0).contains(&self.slide_amount_coefficient) { return Err("The slide amount coefficient must be between 0 and 2 per hour.".into()); }
         if self.strings_per_module == 0 || self.strings_per_module > 20 { return Err("Strings per module must be between 1 and 20.".into()); }
+        if !self.snow_depth_cm.is_empty() && self.snow_depth_cm.len() != 8760 { return Err("The hourly snow depth series needs 8760 values.".into()); }
+        if self.snow_depth_cm.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 2000.0) { return Err("Snow depth values must be between 0 and 2000 cm.".into()); }
+        if !self.threshold_depth_cm.is_finite() || !(0.0..=100.0).contains(&self.threshold_depth_cm) { return Err("The snow depth threshold must be between 0 and 100 cm.".into()); }
+        if let Some(t) = &self.townsend { t.validate()?; }
         Ok(())
     }
 }

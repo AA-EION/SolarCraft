@@ -98,3 +98,29 @@ percentages and warns `SOILING_RAIN_LENGTH`.
 
 Both models reproduce pvlib-python's `soiling.kimber` and `soiling.hsu` on hourly data. The soiling
 step in the irradiance loss diagram shows the result.
+
+## Snow (`/simulation/snow`)
+
+Weather files carry no snow, so snowfall is an input: an hourly series `snowfall_cm` (8760
+values) or monthly totals `monthly_snowfall_cm`, which are placed on cold, overcast hours.
+
+- **Hourly coverage model** (default). An hour with at least `threshold_cm_per_h` of snowfall
+  covers the plane; the snow slides off once the air is warm enough for the irradiance, faster
+  on steeper planes (Marion et al. 2013, hourly form of Ryberg and Freeman 2017). Covered cell
+  strings stop producing from the lower edge up (`strings_per_module`).
+- **Ground snow depth** (`snow_depth_cm`, 8760 values, cm at the start of each hour). Below
+  `threshold_depth_cm` (default 1 cm) the plane is clear and snowfall does not cover it. This is
+  the low-tilt correction of Ryberg and Freeman (2017) and matches pvlib-python's `coverage_nrel`.
+- **Townsend monthly model** (`townsend`). Monthly loss from the month's and the previous month's
+  snowfall, the number of snowfall days (`events`, more than 2.54 cm), monthly relative humidity
+  (`relative_humidity_pct`), the row length along the slope (`slant_height_m`) and the height of
+  the lower edge (`lower_edge_height_m`), with `string_factor` (1.0 with one string along the
+  slope, 0.75 with more) and `angle_of_repose_deg` (40°). Temperature and plane-of-array insolation
+  come from the run. It replaces the hourly model; the result reports `source: townsend_monthly`.
+
+```json
+{"monthly_snowfall_cm": [40, 30, 10, 0, 0, 0, 0, 0, 0, 0, 15, 35],
+ "townsend": {"events": [5, 4, 2, 0, 0, 0, 0, 0, 0, 0, 2, 4],
+              "relative_humidity_pct": [82, 80, 76, 72, 70, 70, 70, 72, 76, 80, 82, 84],
+              "slant_height_m": 2.0, "lower_edge_height_m": 0.5}}
+```

@@ -195,6 +195,50 @@ fn a_storm_covers_a_flat_array_longer_than_a_steep_one() {
 }
 
 #[test]
+fn ground_snow_depth_and_the_townsend_model() {
+    let storm = |depth: Option<f32>| {
+        let mut p = project(false);
+        set(&mut p, "/arrays/0/tilt", serde_json::json!(20.0));
+        let mut series = vec![0.0f32; 8760];
+        series[24 * 10 + 2] = 4.0;
+        let mut snow = serde_json::json!({"snowfall_cm": series});
+        if let Some(d) = depth { snow["snow_depth_cm"] = serde_json::json!(vec![d; 8760]); }
+        set(&mut p, "/simulation/snow", snow);
+        run(&p).snow.unwrap()
+    };
+    // Deep ground snow keeps the hourly model unchanged; bare ground clears the plane.
+    let (plain, deep, bare) = (storm(None), storm(Some(20.0)), storm(Some(0.5)));
+    assert_eq!(plain.annual_loss_kwh_m2.to_bits(), deep.annual_loss_kwh_m2.to_bits());
+    assert!(plain.annual_loss_kwh_m2 > 0.0 && bare.annual_loss_kwh_m2 == 0.0 && bare.covered_hours == 0);
+
+    // Townsend: the reported monthly loss is the model's loss for the array's insolation and temperature.
+    let months = [40.0, 30.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 15.0, 35.0];
+    let events = [5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0];
+    let humidity = [82.0; 12];
+    let mut p = project(false);
+    set(&mut p, "/simulation/snow", serde_json::json!({"monthly_snowfall_cm": months,
+        "townsend": {"events": events, "relative_humidity_pct": humidity, "slant_height_m": 2.0, "lower_edge_height_m": 0.5}}));
+    let r = run(&p);
+    let s = r.snow.as_ref().unwrap();
+    assert_eq!(s.source, "townsend_monthly");
+    let w = weather();
+    let mut temp = [0.0; 12];
+    let mut count = [0.0; 12];
+    for (k, h) in w.hours.iter().enumerate() {
+        let m = solarcraft_pv::civil_from_days((w.hours[k].unix_mid / 86400) as i64).1 as usize - 1;
+        temp[m] += h.temp_air; count[m] += 1.0;
+    }
+    let temp: [f64; 12] = std::array::from_fn(|m| temp[m] / count[m]);
+    let poa: [f64; 12] = std::array::from_fn(|m| r.array_irradiation[0].poa_kwh_m2[m] * 1000.0);
+    let model = solarcraft_pv::snow::Townsend { tilt_deg: p.arrays[0].tilt.value, ..Default::default() };
+    let want = solarcraft_pv::snow::townsend(&model, &months, &events, &humidity, &temp, &poa);
+    // The model takes the insolation before the spectral factor that the reported irradiation includes,
+    // and the engine groups hours by local month (this test by UTC month).
+    for m in 0..12 { assert!((s.monthly_loss_pct[m] - want[m] * 100.0).abs() <= 1e-3 * want[m] * 100.0, "month {m}: {} {}", s.monthly_loss_pct[m], want[m] * 100.0); }
+    assert!(want[0] > 0.01 && want[6] == 0.0);
+}
+
+#[test]
 fn monthly_soiling_replaces_the_flat_value_by_month() {
     let plain = run(&project(false));
     let mut flat = project(false);

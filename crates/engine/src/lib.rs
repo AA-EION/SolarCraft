@@ -488,6 +488,32 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             && (!w.horizon_applied || matches!(shade, solarcraft_model::horizon::SiteShade::Uniform { .. })));
         let fixed_site_diffuse = site_shade.filter(|_| a.tracking.is_none())
             .map(|shade| shade.isotropic_transmission(a.tilt.value, a.azimuth.value));
+        // Townsend monthly snow loss: needs the month's plane-of-array insolation before the hourly pass.
+        let townsend_loss = snow_run.as_ref().filter(|run| run.townsend.is_some()).and_then(|run| {
+            let (mut poa_wh, mut temp_sum, mut count) = ([0.0f64; 12], [0.0f64; 12], [0u32; 12]);
+            for (k, h) in w.hours.iter().enumerate() {
+                let sp = &sun[k];
+                let (hour_dni, hour_dhi) = split.as_ref().map_or((h.dni, h.dhi), |series| series[k]);
+                let (tilt, surface_azimuth) = match a.tracking {
+                    Some(tracker) => tracking::plane(tracker, sp, a.tilt.value, a.azimuth.value),
+                    None => (a.tilt.value, a.azimuth.value),
+                };
+                let geo = irr::Geometry { tilt, surface_azimuth, zenith: sp.apparent_zenith, sun_azimuth: sp.azimuth };
+                let doy = solarcraft_pv::day_of_year_utc(h.unix_mid as f64) as f64;
+                let comp = irr::Components { ghi: h.ghi.max(0.0), dni: hour_dni.max(0.0), dhi: hour_dhi.max(0.0), dni_extra: irr::dni_extra(doy, 1366.1) };
+                poa_wh[month_of[k]] += irr::poa(model, &geo, &comp, albedo_by_month[month_of[k]]).global;
+                temp_sum[month_of[k]] += h.temp_air;
+                count[month_of[k]] += 1;
+            }
+            let temp = std::array::from_fn(|m| if count[m] > 0 { temp_sum[m] / f64::from(count[m]) } else { 0.0 });
+            // For trackers the largest rotation stands for the tilt (Townsend and Powers 2011).
+            let tilt = match a.tracking {
+                Some(solarcraft_model::tracking::Tracker::SingleAxis { max_rotation_deg, .. }) => max_rotation_deg,
+                Some(solarcraft_model::tracking::Tracker::DualAxis { max_tilt_deg, .. }) => max_tilt_deg,
+                _ => a.tilt.value,
+            };
+            run.townsend_loss(tilt, &poa_wh, &temp)
+        });
         for (k, h) in w.hours.iter().enumerate() {
             if ai == 0 && k % 876 == 0 && !progress(0.6 * k as f64 / n as f64) { return Err(SimError("cancelled".into())); }
             let sp = &sun[k];
@@ -537,12 +563,16 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 Some(RainSoilingRun::Hsu(model, rain)) => model.step(&mut hsu_state, rain[k], geo.tilt, 1.0),
                 None => f(l.soiling_monthly_pct.map_or(l.soiling_pct.value, |months| months[month_of[k]])),
             };
-            let snow_f = match &snow_run {
-                Some(run) => {
-                    snow_covered = run.coverage.step(snow_covered, run.snowfall_cm[k], poa.global, h.temp_air, geo.tilt);
+            let snow_f = match (&snow_run, &townsend_loss) {
+                (_, Some(loss)) => {
+                    snow_covered = loss[month_of[k]];
+                    1.0 - snow_covered
+                }
+                (Some(run), None) => {
+                    snow_covered = run.step(snow_covered, k, poa.global, h.temp_air, geo.tilt);
                     1.0 - run.coverage.dc_loss(snow_covered)
                 }
-                None => 1.0,
+                (None, None) => 1.0,
             };
             let soiling = soil_only * snow_f;
             let (rear_poa, rear_effective, rear_thermal) = if let Some(profile) = rear_profile {
