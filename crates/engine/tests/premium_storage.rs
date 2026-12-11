@@ -560,3 +560,32 @@ fn several_battery_groups_use_the_cell_model_efficiencies() {
     assert!(cell.soc_pct[3] + 0.1 < simple.soc_pct[3], "{} vs {}", cell.soc_pct[3], simple.soc_pct[3]);
     assert!(shared.balance.max_abs_residual_wh < 1e-6 && mixed.balance.max_abs_residual_wh < 1e-6);
 }
+
+#[test]
+fn single_axis_tracker_rows_get_rear_irradiance_at_each_rotation() {
+    let bifacial = |tracking: Option<serde_json::Value>, azimuth: f64| {
+        let mut p = grid_project();
+        p.weather = Some(solarcraft_model::WeatherRef { hash: "h".into(), provider: "synthetic".into(), summary: String::new() });
+        set(&mut p, "/arrays/0/tilt", serde_json::json!(0.0));
+        set(&mut p, "/arrays/0/azimuth", serde_json::json!(azimuth));
+        set(&mut p, "/arrays/0/bifacial_rows", serde_json::json!({"slant_width_m": 2.0, "row_pitch_m": 5.0, "lower_edge_m": 1.5, "mounting_shade": 0.0, "uniform_ground": true}));
+        if let Some(t) = tracking { set(&mut p, "/arrays/0/tracking", t); }
+        for module in &mut p.library.modules { module.bifaciality = Some(0.7); }
+        let codes: Vec<_> = solarcraft_model::validate::validate(&p).into_iter().map(|i| i.code).collect();
+        assert!(!codes.iter().any(|&c| c.starts_with("BIFACIAL")), "{codes:?}");
+        let r = run(&p);
+        let rear = r.array_irradiation[0].rear.clone().expect("rear irradiance");
+        assert!(matches!(rear.source, solarcraft_engine::RearSource::RowGeometry));
+        (rear.monthly_kwh_m2.iter().sum::<f64>(), r)
+    };
+    let tracker = |max: f64| serde_json::json!({"kind": "single_axis", "axis_azimuth_deg": 180.0, "axis_tilt_deg": 0.0, "max_rotation_deg": max, "backtracking_gcr": null});
+    // Held flat, the N-S tracker rows are the same flat rows as a fixed array facing east. The tracker
+    // faces east or west with the sun; the ray sampling of the row model is not exactly mirror-symmetric.
+    let (flat_fixed, _) = bifacial(None, 90.0);
+    let (flat_tracked, _) = bifacial(Some(tracker(0.0)), 90.0);
+    assert!(flat_fixed > 1.0 && (flat_tracked - flat_fixed).abs() < 1e-3 * flat_fixed, "{flat_tracked} vs {flat_fixed}");
+    // Turning rows show their rear more to the sky and change the rear irradiation.
+    let (turning, r) = bifacial(Some(tracker(60.0)), 90.0);
+    assert!((turning - flat_fixed).abs() > 0.01 * flat_fixed, "{turning} vs {flat_fixed}");
+    assert!(r.warnings.iter().any(|n| n.code == "BIFACIAL_REAR_ROWS"));
+}

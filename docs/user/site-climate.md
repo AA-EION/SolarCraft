@@ -129,3 +129,11 @@ values) or monthly totals `monthly_snowfall_cm`, which are placed on cold, overc
               "relative_humidity_pct": [82, 80, 76, 72, 70, 70, 70, 72, 76, 80, 82, 84],
               "slant_height_m": 2.0, "lower_edge_height_m": 0.5}}
 ```
+
+## Bifacial rows on single-axis trackers (SIM-009)
+
+`bifacial_rows` now also applies to arrays on a single-axis tracker. The rows turn about an axis at a fixed
+height: half the slant width above `lower_edge_m` at the array's nominal tilt (for the usual nominal tilt of 0°,
+`lower_edge_m` is the axis height). Each hour uses the periodic-row model at that hour's rotation, so the lower
+edge moves up and down with it. The pitch must hold the full slant width, because the rows lie flat at noon.
+Dual-axis trackers still get no modelled rear irradiance (warning `BIFACIAL_ROWS_TRACKING`).

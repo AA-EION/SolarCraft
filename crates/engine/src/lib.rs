@@ -378,14 +378,25 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 && rear.albedo.is_none_or(|albedo| albedo == p.site.albedo.value) && p.site.albedo_monthly.is_none()
                 && !a.bifacial_rows.is_some_and(|rows| rows.force_geometry)
         });
-        let estimate_rear = bifaciality.is_some() && a.tracking.is_none() && rear_profile.is_none();
-        let finite_rows = p.scene.as_ref().filter(|_| estimate_rear).and_then(|scene| {
+        // Rows of horizontal single-axis trackers use the periodic-row model at each hour's rotation.
+        let tracked_rows = matches!(a.tracking, Some(solarcraft_model::tracking::Tracker::SingleAxis { .. })) && a.bifacial_rows.is_some();
+        let estimate_rear = bifaciality.is_some() && (a.tracking.is_none() || tracked_rows) && rear_profile.is_none();
+        let finite_rows = p.scene.as_ref().filter(|_| estimate_rear && a.tracking.is_none()).and_then(|scene| {
             let suns: Vec<_> = sun.iter().map(|sp| (sp.apparent_elevation, sp.azimuth)).collect();
             solarcraft_scene::rear::ground_racks(scene, &a.id, &suns)
         });
-        let row_model = a.bifacial_rows.filter(|_| estimate_rear && finite_rows.is_none())
-            .and_then(|rows| solarcraft_pv::bifacial::Rows::new(a.tilt.value, rows.slant_width_m, rows.row_pitch_m, rows.lower_edge_m)
-                .map(|model| (if rows.uniform_ground { model.uniform_ground() } else { model }, 1.0 - rows.mounting_shade)));
+        let mut row_model = a.bifacial_rows.filter(|_| estimate_rear && finite_rows.is_none()).and_then(|rows| {
+            let model = if tracked_rows {
+                // The axis sits half a slant width above the lower edge at the nominal tilt.
+                let axis = rows.lower_edge_m + rows.slant_width_m / 2.0 * a.tilt.value.to_radians().sin();
+                solarcraft_pv::bifacial::TrackerRows::new(rows.slant_width_m, rows.row_pitch_m, axis)
+                    .map(|m| RowModel::Tracked(if rows.uniform_ground { m.uniform_ground() } else { m }))
+            } else {
+                solarcraft_pv::bifacial::Rows::new(a.tilt.value, rows.slant_width_m, rows.row_pitch_m, rows.lower_edge_m)
+                    .map(|m| RowModel::Fixed(Box::new(if rows.uniform_ground { m.uniform_ground() } else { m })))
+            };
+            model.map(|model| (model, 1.0 - rows.mounting_shade))
+        });
         let rear_source = rear_profile.map(|profile| if profile.estimated_hourly { RearSource::SavedMonthly } else { RearSource::SavedHourly })
             .or_else(|| finite_rows.as_ref().map(|_| RearSource::SceneGeometry))
             .or_else(|| row_model.as_ref().map(|_| RearSource::RowGeometry));
@@ -395,6 +406,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
             (iam::diffuse_average(iam_beam, 180.0 - a.tilt.value, true),
                 iam::diffuse_average(iam_beam, 180.0 - a.tilt.value, false))
         });
+        // Trackers: the rear (tilt 180 - t) sees as sky what the front at tilt t sees as ground.
+        let rear_iam_at = |tilt: f64| match (tracked_rows, tracking_iam.as_ref(), rear_diffuse_iam) {
+            (true, Some(optics), Some(_)) => { let (sky, ground) = optics.at(tilt); Some((ground, sky)) }
+            (_, _, fixed) => fixed,
+        };
         if finite_rows.is_some() {
             warnings.push(Note { code: "BIFACIAL_REAR_SCENE".into(), subject: a.name.value.clone(), value: 0.0,
                 text: "Rear irradiance uses the placed finite rows and nearby scene shadows. Single-bounce reflection uses horizontal ground.".into() });
@@ -579,13 +595,13 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 let irradiance = f64::from(profile.w_m2[local_hour[k] as usize]);
                 let effective = irradiance * bifaciality.unwrap_or_default();
                 (irradiance, effective, effective)
-            } else if let Some((sky_iam, ground_iam)) = rear_diffuse_iam {
+            } else if let Some((sky_iam, ground_iam)) = rear_iam_at(geo.tilt) {
                 let (rear, transmission) = if let Some(rows) = &finite_rows {
                     let beam_horizontal = dni * geo.zenith.to_radians().cos().max(0.0);
                     (solarcraft_pv::bifacial::RearPoa { direct: dni * rows.beam[k], sky: dhi * rows.sky,
                         reflected: albedo * (dhi * rows.ground_diffuse + beam_horizontal * rows.ground_beam[k]) },
                         a.bifacial_rows.map_or(1.0, |rows| 1.0 - rows.mounting_shade))
-                } else if let Some((model, transmission)) = &row_model {
+                } else if let Some((model, transmission)) = &mut row_model {
                     (model.irradiance(&geo, &comp, albedo), *transmission)
                 } else { unreachable!("modeled rear source must exist") };
                 let incident = transmission * (rear.direct + rear.sky + rear.reflected);
@@ -1593,4 +1609,19 @@ fn shade_summary(fs: solarcraft_scene::shade::FieldShading, array: &solarcraft_m
 fn derating_caps(spec: &solarcraft_model::equipment::InverterSpec, hours: &[solarcraft_weather::Hour]) -> Vec<f64> {
     if spec.temperature_derating.is_empty() { return vec![]; }
     hours.iter().map(|h| spec.ac_limit_at(h.temp_air)).collect()
+}
+
+/// Periodic-row rear irradiance model of one array: fixed rows or single-axis tracker rows.
+enum RowModel {
+    Fixed(Box<solarcraft_pv::bifacial::Rows>),
+    Tracked(solarcraft_pv::bifacial::TrackerRows),
+}
+
+impl RowModel {
+    fn irradiance(&mut self, sun: &irr::Geometry, light: &irr::Components, albedo: f64) -> solarcraft_pv::bifacial::RearPoa {
+        match self {
+            Self::Fixed(rows) => rows.irradiance(sun, light, albedo),
+            Self::Tracked(rows) => rows.irradiance(sun, light, albedo),
+        }
+    }
 }

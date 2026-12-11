@@ -145,6 +145,55 @@ fn hemisphere(index: usize) -> (f64, f64) {
     (tangent, (1.0 - tangent * tangent).sqrt())
 }
 
+/// Rows of horizontal single-axis trackers: the rows turn about an axis at a fixed height, so the
+/// lower edge rises and falls with the rotation. Row models are built lazily on a 0.5° tilt grid and
+/// the rear irradiance is interpolated linearly between the two neighbouring tilts.
+#[derive(Debug)]
+pub struct TrackerRows {
+    slant_width: f64,
+    pitch: f64,
+    axis_height: f64,
+    uniform: bool,
+    grid: Vec<Option<Option<Rows>>>,
+}
+
+const TRACKER_STEP: f64 = 0.5;
+
+impl TrackerRows {
+    pub fn new(slant_width: f64, pitch: f64, axis_height: f64) -> Option<Self> {
+        let valid = slant_width.is_finite() && pitch.is_finite() && axis_height.is_finite()
+            && slant_width > 0.0 && slant_width <= pitch && axis_height >= 0.0;
+        valid.then(|| Self { slant_width, pitch, axis_height, uniform: false, grid: (0..=180).map(|_| None).collect() })
+    }
+
+    /// Average the ground irradiance over the row pitch (pvlib `infinite_sheds`).
+    pub fn uniform_ground(mut self) -> Self { self.uniform = true; self }
+
+    fn at_step(&mut self, step: usize) -> Option<&Rows> {
+        let (width, pitch, axis, uniform) = (self.slant_width, self.pitch, self.axis_height, self.uniform);
+        self.grid[step].get_or_insert_with(|| {
+            let tilt = step as f64 * TRACKER_STEP;
+            // A row whose lower edge would reach the ground at this rotation gets no rear light.
+            Rows::new(tilt, width, pitch, axis - width / 2.0 * crate::sind(tilt))
+                .map(|rows| if uniform { rows.uniform_ground() } else { rows })
+        }).as_ref()
+    }
+
+    /// Rear irradiance at the hour's surface tilt (`sun.tilt`, 0-90°) and facing (`sun.surface_azimuth`).
+    pub fn irradiance(&mut self, sun: &Geometry, light: &Components, albedo: f64) -> RearPoa {
+        let position = sun.tilt.clamp(0.0, 90.0) / TRACKER_STEP;
+        let low = (position.floor() as usize).min(179);
+        let x = position - low as f64;
+        let mut at = |step: usize| {
+            let geometry = Geometry { tilt: step as f64 * TRACKER_STEP, ..*sun };
+            self.at_step(step).map(|rows| rows.irradiance(&geometry, light, albedo)).unwrap_or_default()
+        };
+        let (a, b) = (at(low), at(low + 1));
+        RearPoa { direct: a.direct + x * (b.direct - a.direct), sky: a.sky + x * (b.sky - a.sky),
+            reflected: a.reflected + x * (b.reflected - a.reflected) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +274,36 @@ mod tests {
         let rear = rows.irradiance(&sun, &light, 0.2);
         assert_eq!(rear.direct + rear.sky + rear.reflected, 0.0);
         assert!(Rows::new(0.0, 2.1, 2.0, 0.3).is_none());
+    }
+
+    #[test]
+    fn tracker_rows_match_pvlib_singleaxis_and_infinite_sheds() {
+        // pvlib-python 0.16.1: `tracking.singleaxis` (N-S axis, max 60°, no backtracking, gcr 0.35) and
+        // `infinite_sheds.get_irradiance` (isotropic, albedo 0.25, 2 m slant width, axis 1.5 m high,
+        // DNI 800, DHI 150): (zenith, sun azimuth, surface tilt, surface azimuth, direct, sky, ground).
+        const TRACKED: [(f64, f64, f64, f64, f64, f64, f64); 6] = [
+            (70.000000, 95.000000, 60.000000, 90.000000, 0.000000, 29.257262, 17.567098),
+            (45.000000, 120.000000, 40.893395, 90.000000, 0.000000, 13.893115, 83.927848),
+            (20.000000, 170.000000, 3.616442, 90.000000, 0.000000, 0.110651, 146.132745),
+            (30.000000, 215.000000, 18.322522, 270.000000, 0.000000, 2.830403, 128.833232),
+            (55.000000, 250.000000, 53.308536, 270.000000, 0.000000, 23.299047, 53.556367),
+            (80.000000, 275.000000, 60.000000, 270.000000, 0.000000, 29.257262, 17.567098),
+        ];
+        let mut rows = TrackerRows::new(2.0, 2.0 / 0.35, 1.5).unwrap().uniform_ground();
+        for (z, az, tilt, surface_azimuth, direct, sky, ground) in TRACKED {
+            let sun = Geometry { tilt, surface_azimuth, zenith: z, sun_azimuth: az };
+            let light = Components { ghi: 800.0 * crate::cosd(z) + 150.0, dni: 800.0, dhi: 150.0, dni_extra: 1366.1 };
+            let rear = rows.irradiance(&sun, &light, 0.25);
+            let total = direct + sky + ground;
+            assert!(rear.direct.abs() < 1e-9, "{z} {az}");
+            assert!((rear.sky - sky).abs() < (0.03 * sky).max(0.5), "sky {z} {az}: {} vs {sky}", rear.sky);
+            assert!((rear.direct + rear.sky + rear.reflected - total).abs() < 0.015 * total, "{z} {az}: {:?} vs {total}", rear);
+        }
+        // On a grid tilt the tracker model is the fixed-row model with the lower edge below the axis.
+        let sun = Geometry { tilt: 30.0, surface_azimuth: 90.0, zenith: 40.0, sun_azimuth: 110.0 };
+        let light = Components { ghi: 763.0, dni: 800.0, dhi: 150.0, dni_extra: 1366.1 };
+        let fixed = Rows::new(30.0, 2.0, 2.0 / 0.35, 1.5 - 1.0 * crate::sind(30.0)).unwrap().irradiance(&sun, &light, 0.25);
+        let tracked = TrackerRows::new(2.0, 2.0 / 0.35, 1.5).unwrap().irradiance(&sun, &light, 0.25);
+        assert!((fixed.sky - tracked.sky).abs() < 1e-12 && (fixed.reflected - tracked.reflected).abs() < 1e-12);
     }
 }

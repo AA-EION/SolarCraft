@@ -82,12 +82,14 @@ pub fn validate_active(p: &Project) -> Vec<Issue> {
                 "The saved diode voltage loss must be at least zero and below one.".into());
         }
         if let Some(rows) = a.bifacial_rows {
-            if !rows.valid(a.tilt.value) {
+            // Single-axis tracker rows turn flat, so the pitch must hold the full slant width.
+            let single_axis = matches!(a.tracking, Some(crate::tracking::Tracker::SingleAxis { .. }));
+            if !rows.valid(if single_axis { 0.0 } else { a.tilt.value }) || (single_axis && !rows.valid(a.tilt.value)) {
                 push("BIFACIAL_ROWS_INVALID", Severity::Error, format!("{base}/bifacial_rows"),
-                    "Bifacial rows require valid geometry and pitch at least as large as the projected row width.".into());
-            } else if a.tracking.is_some() {
+                    "Bifacial rows require valid geometry and pitch at least as large as the projected row width (the full width for single-axis trackers).".into());
+            } else if a.tracking.is_some() && !single_axis {
                 push("BIFACIAL_ROWS_TRACKING", Severity::Warning, format!("{base}/bifacial_rows"),
-                    "The independent rear irradiance model uses fixed rows. Rear irradiance for this tracker is omitted.".into());
+                    "The independent rear irradiance model covers fixed rows and single-axis trackers. Rear irradiance for this dual-axis tracker is omitted.".into());
             }
         }
         if let Some(rows) = a.row_shading {

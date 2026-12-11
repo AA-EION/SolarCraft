@@ -154,4 +154,16 @@ mod tests {
         let vertical = Tracker::VerticalAxis { center_azimuth_deg: 0.0, azimuth_travel_deg: 180.0 };
         assert_eq!(plane(vertical, &sun(40.0, 250.0), 47.0, 0.0), (47.0, 270.0));
     }
+
+    #[test]
+    fn the_rear_diffuse_iam_is_the_front_table_with_sky_and_ground_swapped() {
+        let beam = |aoi: f64| solarcraft_pv::iam::ashrae(aoi, 0.05);
+        let table = DiffuseIam::new(beam);
+        for tilt in [0.0, 10.0, 25.0, 40.0, 60.0, 90.0] {
+            let (sky, ground) = table.at(tilt);
+            let rear_sky = solarcraft_pv::iam::diffuse_average(beam, 180.0 - tilt, true);
+            let rear_ground = solarcraft_pv::iam::diffuse_average(beam, 180.0 - tilt, false);
+            assert!((rear_sky - ground).abs() < 2e-3 && (rear_ground - sky).abs() < 2e-3, "{tilt}: {rear_sky} {ground} {rear_ground} {sky}");
+        }
+    }
 }
