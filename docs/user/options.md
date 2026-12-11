@@ -79,6 +79,8 @@ into an `ev_vehicle` record: charge power up to 22 kW counts as AC charging, a h
 fast charging with an assumed 11 kW AC charger (reported as a warning). The discharge power of a
 vehicle that can discharge becomes its V2G power. `fleet_apply_vehicle` also takes `catalog_id`
 instead of `vehicle_id`.
+The fleet result reports `pv_kwh` and `pv_share_pct`: the charging covered by PV that the ledger
+delivers straight to the loads after the other loads of the hour (PV first serves the base load).
 `catalog_compare {family, ids, source?}` compares 2 to 6 records side by side with derived values.
 
 ## Help and updates (CAT-012)

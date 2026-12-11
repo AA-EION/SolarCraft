@@ -1143,6 +1143,10 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
     if let Some(result) = &mut fleet {
         result.v2h_kwh = en.balance.ev_to_load_kwh;
         result.v2g_kwh = en.balance.ev_to_grid_kwh;
+        let flows = &en.flows;
+        result.pv_kwh = hourly.ev_wh.iter().zip(&flows.load).zip(&flows.pv_to_load)
+            .map(|((&ev, &load), &pv)| f64::from(ev).min((f64::from(pv) - f64::from(load - ev)).max(0.0))).sum::<f64>() / 1000.0;
+        result.pv_share_pct = if result.charge_kwh > 0.0 { 100.0 * result.pv_kwh / result.charge_kwh } else { 0.0 };
         hourly.ev_discharge_wh = en.flows.ev_to_load.iter().zip(&en.flows.ev_to_grid).map(|(site, grid)| site + grid).collect();
     }
     for (&idx, series) in &en.flows.routed_ac_wh { hourly.routed_cable_wh[idx].clone_from(series); }

@@ -285,3 +285,29 @@ fn rainfall_soiling_models_replace_the_percentages() {
     set(&mut hsu, "/simulation/soiling_rain", serde_json::json!({"type": "hsu", "rainfall_mm": [1.0], "pm2_5_ug_m3": 30.0, "pm10_ug_m3": 60.0}));
     assert!(simulate(&hsu, &weather(), "h", None, |_| true).is_err());
 }
+
+#[test]
+fn time_of_use_classes_of_all_8760_hours_match_an_independent_calendar() {
+    use solarcraft_model::holidays::{HolidayCalendar, HolidayDate, HolidayRegion};
+    use solarcraft_model::plant::{Tariff, TouPeriod};
+    // Fixture: tests/fixtures/tou_classes_2025_de_by.txt, one line of 24 classes per day of 2025, written
+    // with Python datetime and python-holidays (Bavaria) plus 24 December, holidays billed as weekend days.
+    let period = |name: &str, price: f64, months: Vec<u32>, weekdays: bool, weekends: bool, start_hour: u32, end_hour: u32|
+        TouPeriod { name: name.into(), price, start_hour, end_hour, weekdays, weekends, months };
+    let mut t = Tariff::default();
+    t.import_price = 0.25;
+    t.tou = vec![
+        period("A", 0.41, vec![6, 7, 8, 9], true, false, 12, 18),
+        period("B", 0.32, vec![], true, false, 7, 22),
+        period("C", 0.27, vec![], false, true, 18, 21),
+        period("D", 0.18, vec![], true, false, 22, 6),
+    ];
+    t.holidays = Some(HolidayCalendar { regions: vec![HolidayRegion::DeBy], dates: vec![HolidayDate { month: 12, day: 24 }], ..Default::default() });
+    let price = |class: char| match class { 'A' => 0.41, 'B' => 0.32, 'C' => 0.27, 'D' => 0.18, 'E' => 0.25, _ => panic!("{class}") };
+    let classes: Vec<char> = include_str!("fixtures/tou_classes_2025_de_by.txt").lines().flat_map(str::chars).collect();
+    assert_eq!(classes.len(), 8760);
+    for (hour, &class) in classes.iter().enumerate() {
+        let billed = solarcraft_engine::finance::import_price(&t, hour as u32);
+        assert_eq!(billed, price(class), "hour {hour} (day {}, {}:00): class {class}", hour / 24, hour % 24);
+    }
+}

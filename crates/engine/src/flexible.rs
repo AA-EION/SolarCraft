@@ -30,6 +30,13 @@ pub struct FleetResult {
     pub v2h_kwh: f64,
     #[serde(default)]
     pub v2g_kwh: f64,
+    /// Charging covered by PV delivered straight to the loads after the base load (the ledger's
+    /// PV-to-load energy above the other loads of the hour), kWh.
+    #[serde(default)]
+    pub pv_kwh: f64,
+    /// `pv_kwh` as a share of `charge_kwh`, %.
+    #[serde(default)]
+    pub pv_share_pct: f64,
 }
 
 pub struct FleetRun {

@@ -631,6 +631,58 @@ mod tests {
     }
 
     #[test]
+    fn costs_and_dscr_match_an_independent_spreadsheet() {
+        // ECO-006 and ECO-011: investment, subsidy, escalating and component O&M, inverter and battery
+        // replacements with residual value, dated follow-up investments, an annuity loan with a grace
+        // year, income tax with straight-line depreciation; every year, NPV, LCOE, DSCR, LLCR and PLCR
+        // against a spreadsheet written independently from the documented definitions.
+        use solarcraft_model::economics::{ComponentOm, Depreciation, FollowUpInvestment, Repayment};
+        let fixture = include_str!("../tests/fixtures/cash_flow_costs_dscr.txt");
+        let values = |key: &str| -> Vec<Vec<f64>> { fixture.lines().filter(|l| l.split(' ').next() == Some(key))
+            .map(|l| l.split(' ').skip(1).map(|v| v.parse().unwrap()).collect()).collect() };
+        let one = |key: &str| values(key)[0][0];
+        let tariff = Tariff { import_escalation_pct: 3.0, export_escalation_pct: 0.0, ..Default::default() };
+        let without = Bill { energy: 3000.0, fixed: 120.0, total: 3120.0, import_kwh: 10_000.0, ..Default::default() };
+        let with = Bill { energy: 900.0, fixed: 120.0, export_credit: 600.0, total: 420.0, import_kwh: 3000.0, export_kwh: 7500.0, ..Default::default() };
+        let ec = Economics { horizon_years: 12, discount_rate_pct: 5.0, cost_fixed: 2000.0, cost_per_kwp: 1000.0, cost_per_battery_kwh: 500.0,
+            om_pct_of_investment: 1.5, om_escalation_pct: 2.0, inverter_replacement_year: 5, inverter_replacement_cost: 1500.0,
+            battery_replacement_year: 7, battery_replacement_cost: 0.0, degradation_pct_per_year: 0.5, subsidy: 1000.0, loan: None,
+            loans: vec![LoanTerms { name: "Bank".into(), repayment: Repayment::Annuity, amount: 10_000.0, investment_share_pct: None, rate_pct: 4.0,
+                years: 8, grace_years: 1, payout_pct: 100.0, payments_per_year: 1 }],
+            tax: Taxes { enabled: true, income_tax_pct: 25.0, depreciation: Depreciation::StraightLine { years: 10 }, ..Default::default() },
+            follow_ups: vec![
+                FollowUpInvestment { name: "Monitoring".into(), year: 4, amount: 800.0, escalation_pct: 2.5, life_years: Some(10) },
+                FollowUpInvestment { name: "Fence".into(), year: 9, amount: 500.0, escalation_pct: 0.0, life_years: None }],
+            component_om: ComponentOm { per_kwp: 10.0, per_battery_kwh: 5.0, fixed: 50.0, escalation_pct: 3.0 },
+            ..Default::default() };
+        let r = cash_flow(&tariff, &ec, &Plant { dc_kwp: 10.0, ac_kw: 8.0, battery_kwh: 8.0, pv_ac_kwh: 11_000.0 }, without, with);
+        let close = |a: f64, b: f64, what: &str| assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{what}: {a} vs {b}");
+        close(r.investment, one("investment"), "investment");
+        close(r.years[0].cash_flow, one("year0"), "year 0");
+        let rows = values("year");
+        assert_eq!(rows.len(), 12);
+        for row in rows {
+            let y = &r.years[row[0] as usize];
+            for (got, want, what) in [(y.savings, row[1], "savings"), (y.export_revenue, row[2], "export"), (y.om, row[3], "om"),
+                (y.replacements, row[4], "replacements"), (y.follow_up, row[5], "follow-up"), (y.loan, row[6], "debt service"),
+                (y.interest, row[7], "interest"), (y.principal, row[8], "principal"), (y.tax, row[9], "tax"), (y.cash_flow, row[10], "cash flow")] {
+                close(got, want, &format!("year {} {what}", row[0]));
+            }
+        }
+        close(r.npv, one("npv"), "npv");
+        close(r.lcoe_per_kwh, one("lcoe"), "lcoe");
+        let b = r.bankability.expect("bankability with a loan");
+        let dscr = values("dscr");
+        assert_eq!(b.dscr.len(), dscr.len());
+        for (got, want) in b.dscr.iter().zip(&dscr) {
+            assert_eq!(f64::from(got.year), want[0]);
+            close(got.dscr, want[1], &format!("dscr {}", want[0]));
+        }
+        close(b.llcr, one("llcr"), "llcr");
+        close(b.plcr, one("plcr"), "plcr");
+    }
+
+    #[test]
     fn a_tariff_phase_replaces_the_prices_from_its_start_year() {
         let without = Bill { energy: 250.0, total: 250.0, ..Default::default() };
         let phase_tariff = Tariff { import_escalation_pct: 10.0, ..flat() };

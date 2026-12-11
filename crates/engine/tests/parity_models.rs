@@ -288,3 +288,87 @@ fn each_battery_group_can_have_its_own_charge_controller() {
     assert!((w(r.flows.battery_to_load[1]) - 800.0).abs() < 1e-6 && w(r.flows.import[1]) == 0.0);
     assert!(r.balance.max_abs_residual_wh < 1e-6, "{}", r.balance.max_abs_residual_wh);
 }
+
+#[test]
+fn three_off_grid_days_match_the_hand_calculation() {
+    // Hand fixture (SIM-016, STO-012). Each day: 00-06 h load 500 W, no PV; 06-18 h PV 1500 W, load 300 W;
+    // 18-24 h load 2000 W, no PV. Lossless 10 kWh battery starting at 5 kWh; 750 VA generator whose
+    // fuel rate is 0.2 L/h + 0.3 L/h x load fraction, no minimum loading or run time.
+    // Day 1: night 3 kWh from the battery (2 kWh left); day surplus 1.2 kW x 12 h fills it (8 kWh in,
+    // 6.4 kWh curtailed); evening 18-23 h from the battery (10 kWh), 23 h: generator 750 W, unmet 1250 Wh.
+    // Days 2 and 3: night 00-06 h from the generator at 500 W (empty battery); the day refills all
+    // 10 kWh (4.4 kWh curtailed), then the evening as on day 1. Curtailed: 6.4 + 2 x 4.4 = 15.2 kWh.
+    // Generator: 3 x 750 + 2 x 6 x 500 = 8250 Wh in 3 runs (23-06 h joins across midnight);
+    // fuel 3 x 0.5 + 12 x (0.2 + 0.3 x 2/3) = 6.3 L; unmet 3 x 1250 = 3750 Wh.
+    let inv = flat_inverter(5.0);
+    let mut p = storage_project();
+    p.workflow.system = solarcraft_model::workflow::SystemType::OffGridGenerator;
+    p.library.generators.push(GeneratorSpec { id: "generator".into(), manufacturer: "Fixture".into(), model: "750 VA".into(), provenance: Provenance::User,
+        rated_va: 750.0, max_va: 750.0, phases: 1, voltage_v: 230.0, fuel_curve: vec![[0.0, 0.2], [1.0, 0.5]], fuel_unit: "L".into(), catalog_ref: None, datasheet_ref: String::new() });
+    {
+        let st = p.storage.as_mut().unwrap();
+        st.initial_soc_pct = 50.0;
+        st.generator_id = Some("generator".into());
+    }
+    let day = |h: usize| match h % 24 { 0..=5 => (0.0, 500.0), 6..=17 => (1500.0, 300.0), _ => (0.0, 2000.0) };
+    let pv: Vec<f64> = (0..72).map(|h| day(h).0).collect();
+    let load: Vec<f64> = (0..72).map(|h| day(h).1).collect();
+    let r = dispatch(&p, &[unit(&inv, pv)], &load, &hours(72), 1.0).unwrap();
+    let b = &r.balance;
+    assert!((b.unserved_kwh - 3.75).abs() < 1e-9, "unmet {}", b.unserved_kwh);
+    assert!((b.generator_kwh - 8.25).abs() < 1e-9, "generator {}", b.generator_kwh);
+    assert_eq!(b.generator_starts, 3);
+    assert!((b.generator_fuel - 6.3).abs() < 1e-9, "fuel {}", b.generator_fuel);
+    assert!((b.curtailed_kwh - (6.4 + 2.0 * 4.4)).abs() < 1e-9, "curtailed {}", b.curtailed_kwh);
+    assert!(b.import_kwh == 0.0 && b.export_kwh == 0.0 && b.max_abs_residual_wh < 1e-6);
+    // Hour by hour: the battery runs empty at 23 h each evening and the generator takes over until sunrise.
+    for d in 0..3 {
+        let h = 24 * d + 23;
+        assert!((w(r.flows.unserved[h]) - 1250.0).abs() < 1e-3 && (w(r.flows.generator[h]) - 750.0).abs() < 1e-3, "day {d}");
+        if d > 0 { assert!((0..6).all(|k| (w(r.flows.generator[24 * d + k]) - 500.0).abs() < 1e-3), "night of day {d}"); }
+    }
+}
+
+#[test]
+fn a_weekly_ev_schedule_delivers_every_trip_and_its_pv_share_follows_the_ledger() {
+    // STO-009 fixture: two vehicles plugged in on weekday evenings and nights and all weekend
+    // (weekly schedule from the start of the year), solar-preferred charging with a departure target.
+    use solarcraft_model::demand::{ChargeStrategy, Fleet, FleetGroup, WeeklyFleetSchedule, WeeklyScheduleOrigin};
+    use solarcraft_model::plant::{LoadProfile, SyntheticProfile};
+    let mut p = grid_project();
+    p.set_by_pointer("/arrays/0/target_kwp", serde_json::json!(8.0)).unwrap();
+    p.weather = Some(solarcraft_model::WeatherRef { hash: "h".into(), provider: "synthetic".into(), summary: String::new() });
+    p.loads.profile = LoadProfile::Synthetic { profile: SyntheticProfile::Residential };
+    p.loads.annual_kwh = 4000.0;
+    let slots: Vec<bool> = (0..168).map(|h| { let (day, hour) = (h / 24, h % 24); day >= 5 || !(7..17).contains(&hour) }).collect();
+    let departures_per_week = (0..168).filter(|&h| slots[(h + 167) % 168] && !slots[h]).count();
+    assert_eq!(departures_per_week, 5);
+    let group = FleetGroup { name: "Commuters".into(), vehicles: 2, battery_kwh: 60.0, initial_soc_pct: 50.0, departure_soc_pct: 60.0,
+        trip_kwh: 8.0, weekdays: vec![], arrival_hour: 0, departure_hour: 0, charge_kw: 11.0, charge_efficiency: 0.9,
+        discharge_kw: 0.0, discharge_efficiency: 1.0, strategy: ChargeStrategy::SolarPreferred,
+        weekly_schedule: Some(WeeklyFleetSchedule { slots: slots.clone(), origin: WeeklyScheduleOrigin::YearStart }), surplus_start: None };
+    p.fleet = Some(Fleet { groups: vec![group], site_charge_kw: 22.0, site_discharge_kw: 0.0, v2g: None });
+    let r = solarcraft_engine::simulate(&p, &weather(), "h", None, |_| true).unwrap();
+    let fleet = r.fleet.as_ref().expect("fleet result");
+    let g = &fleet.groups[0];
+    // Every departure of the year, as counted from the schedule, leaves at the target and drives its trip.
+    let departures = (0..8760).filter(|&h| slots[(h + 167) % 168] && !slots[h % 168]).count() as u32 * 2;
+    assert_eq!(g.departures, departures);
+    assert_eq!(g.departures_below_target, 0);
+    assert_eq!(g.unmet_travel_kwh, 0.0);
+    assert!((g.travelled_kwh - f64::from(departures) * 8.0).abs() < 1e-6, "travelled {}", g.travelled_kwh);
+    // Delivered energy equals the driving demand plus the change in stored energy; the conversion loss is the rest.
+    assert!((g.charged_kwh * 0.9 - (g.travelled_kwh + g.final_kwh - g.initial_kwh)).abs() < 1e-3, "{g:?}");
+    assert!((g.conversion_loss_kwh - 0.1 * g.charged_kwh).abs() < 1e-3);
+    let ev: f64 = r.hourly.ev_wh.iter().map(|&x| w(x)).sum::<f64>() / 1000.0;
+    assert!((ev - fleet.charge_kwh).abs() < 1e-3 && (fleet.charge_kwh - g.charged_kwh).abs() < 1e-3);
+    // PV share: PV first serves the other loads, the rest of the PV in the ledger goes to the vehicles.
+    let f = &r.flows;
+    let direct: f64 = (0..8760).map(|h| w(r.hourly.ev_wh[h]).min((w(f.pv_ac[h]) - (w(f.load[h]) - w(r.hourly.ev_wh[h]))).max(0.0))).sum::<f64>() / 1000.0;
+    assert!((fleet.pv_kwh - direct).abs() < 1e-3, "pv {} vs {direct}", fleet.pv_kwh);
+    assert!(fleet.pv_kwh > 0.05 * fleet.charge_kwh && fleet.pv_kwh < fleet.charge_kwh, "{fleet:?}");
+    assert!((fleet.pv_share_pct - 100.0 * fleet.pv_kwh / fleet.charge_kwh).abs() < 1e-9);
+    // The vehicles' PV is part of the PV used on site; no battery, so the rest of the load comes from the grid.
+    for h in 0..8760 { assert!((w(f.pv_to_load[h]) - w(f.pv_ac[h]).min(w(f.load[h]))).abs() < 1e-2, "hour {h}"); }
+    assert!(r.balance.max_abs_residual_wh < 1e-3);
+}
