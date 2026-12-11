@@ -17,7 +17,7 @@ public sealed partial class MainWindow
     private string? _autosaveSession;
     private DispatcherTimer? _autosaveTimer;
 
-    private static readonly string[] DiffuseModels = { "weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc" };
+    private static readonly string[] DiffuseModels = { "weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc", "dirint", "louche", "erbs_driesse" };
     private static readonly string[] IamModels = { "physical", "ashrae", "martin_ruiz" };
     private static readonly string[] CellModels = { "faiman", "noct", "pvsyst", "sandia" };
 

@@ -27,6 +27,12 @@ pub enum DiffuseModel {
     Brl,
     /// Maxwell (1987) DISC.
     Disc,
+    /// Perez et al. (1992) DIRINT: DISC with the neighbour-variability correction table.
+    Dirint,
+    /// Louche et al. (1991) beam transmittance polynomial.
+    Louche,
+    /// Driesse, Jensen & Perez (2024) continuous Erbs.
+    ErbsDriesse,
 }
 
 impl DiffuseModel {
@@ -35,6 +41,7 @@ impl DiffuseModel {
         Some(match self {
             Self::Weather => return None, Self::Erbs => Method::Erbs, Self::OrgillHollands => Method::OrgillHollands, Self::Reindl => Method::Reindl,
             Self::ReindlFull => Method::ReindlFull, Self::Boland => Method::Boland, Self::Brl => Method::Brl, Self::Disc => Method::Disc,
+            Self::Dirint => Method::Dirint, Self::Louche => Method::Louche, Self::ErbsDriesse => Method::ErbsDriesse,
         })
     }
 }

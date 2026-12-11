@@ -362,6 +362,7 @@ struct DesignPage: View {
                     Text(m.t("diffuse_orgill_hollands")).tag("orgill_hollands"); Text(m.t("diffuse_reindl")).tag("reindl")
                     Text(m.t("diffuse_reindl_full")).tag("reindl_full"); Text(m.t("diffuse_boland")).tag("boland")
                     Text(m.t("diffuse_brl")).tag("brl"); Text(m.t("diffuse_disc")).tag("disc")
+                    Text(m.t("diffuse_dirint")).tag("dirint"); Text(m.t("diffuse_louche")).tag("louche"); Text(m.t("diffuse_erbs_driesse")).tag("erbs_driesse")
                 }
                 Picker(m.t("iam_model"), selection: Binding(get: { p.simulation.iam?.type ?? "physical" }, set: { if $0 != "table" { m.set("/simulation/iam", ["type": $0]) } })) {
                     Text(m.t("iam_physical")).tag("physical"); Text(m.t("iam_ashrae")).tag("ashrae")

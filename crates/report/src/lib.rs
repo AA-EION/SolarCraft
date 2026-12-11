@@ -153,6 +153,7 @@ fn simulation_models_text(l: Lang, template: &str, p: &Project, r: &solarcraft_e
     let split = match sim.diffuse_model {
         D::Weather => None, D::Erbs => Some("Erbs"), D::OrgillHollands => Some("Orgill–Hollands"), D::Reindl => Some("Reindl"), D::ReindlFull => Some("Reindl (T, RH)"),
         D::Boland => Some("Boland"), D::Brl => Some("BRL (Boland–Ridley–Lauret)"), D::Disc => Some("DISC (Maxwell)"),
+        D::Dirint => Some("DIRINT (Perez)"), D::Louche => Some("Louche"), D::ErbsDriesse => Some("Erbs–Driesse"),
     };
     if let Some(name) = split {
         text.push(' ');

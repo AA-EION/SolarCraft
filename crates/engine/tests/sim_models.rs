@@ -71,7 +71,7 @@ fn diffuse_model_applies_to_ghi_derived_weather_only() {
     assert_eq!((skipped.annual.ac_kwh.to_bits(), skipped.annual.poa_kwh_m2.to_bits()), base);
     assert!(skipped.warnings.iter().any(|n| n.code == "DIFFUSE_MODEL_SKIPPED"));
     let mut seen = vec![base.1];
-    for model in ["orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc"] {
+    for model in ["orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc", "dirint", "louche", "erbs_driesse"] {
         set(&mut p, "/simulation/diffuse_model", serde_json::json!(model));
         let on_derived = bits(&p, &derived);
         assert!(!seen.contains(&on_derived.1), "{model} must change POA");

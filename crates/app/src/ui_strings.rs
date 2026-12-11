@@ -611,6 +611,9 @@ ui! {
     diffuse_boland => ["Boland", "Boland", "Boland", "Boland"],
     diffuse_brl => ["BRL (Boland–Ridley–Lauret)", "BRL (Boland–Ridley–Lauret)", "BRL (Boland–Ridley–Lauret)", "BRL (Boland–Ridley–Lauret)"],
     diffuse_disc => ["DISC (Maxwell)", "DISC (Maxwell)", "DISC (Maxwell)", "DISC (Maxwell)"],
+    diffuse_dirint => ["DIRINT (Perez)", "DIRINT (Perez)", "DIRINT (Perez)", "DIRINT (Perez)"],
+    diffuse_louche => ["Louche", "Louche", "Louche", "Louche"],
+    diffuse_erbs_driesse => ["Erbs–Driesse", "Erbs–Driesse", "Erbs–Driesse", "Erbs–Driesse"],
     iam_model => ["Incidence angle modifier", "Modificador del ángulo de incidencia", "Einfallswinkelmodifikator", "Modificador do ângulo de incidência"],
     iam_physical => ["Physical (Fresnel)", "Físico (Fresnel)", "Physikalisch (Fresnel)", "Físico (Fresnel)"],
     iam_ashrae => ["ASHRAE (b0 = 0.05)", "ASHRAE (b0 = 0,05)", "ASHRAE (b0 = 0,05)", "ASHRAE (b0 = 0,05)"],
@@ -795,7 +798,7 @@ mod tests {
     use super::*;
 
     /// Values that are written the same in English: names, symbols, acronyms, loan words.
-    const SAME_AS_ENGLISH: &[&str] = &["SolarCraft", "SOC", "Erbs", "Boland", "Reindl", "Orgill–Hollands", "DISC (Maxwell)", "BRL (Boland–Ridley–Lauret)",
+    const SAME_AS_ENGLISH: &[&str] = &["SolarCraft", "SOC", "Erbs", "Boland", "Reindl", "Orgill–Hollands", "DISC (Maxwell)", "DIRINT (Perez)", "Louche", "Erbs–Driesse", "BRL (Boland–Ridley–Lauret)",
         "PVsyst (Uc, Uv)", "Sandia (a, b, ΔT)", "Model", "Format", "Material", "Catalog", "Maximum (kA)", "Min / max (kA)", "Boost", "Backtracking",
         "Module", "Project", "Error", "Simulation", "Transparency", "Cash flow", "Net metering", "Cable", "Fuse", "Status", "Modules", "Generator", "Rotation (°)", "Phases", "Constant", "Aluminium", "Rectangle",
         "Latitude (°N)", "Longitude (°E)", "Irradiance (W/m²)", "Min / max (kA)", "Inverter"];

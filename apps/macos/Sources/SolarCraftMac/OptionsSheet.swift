@@ -21,7 +21,7 @@ struct OptionsSheet: View {
     @State private var info: JSONDict = [:]
     @State private var templates: [String] = []
 
-    private static let diffuseModels = ["weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc"]
+    private static let diffuseModels = ["weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc", "dirint", "louche", "erbs_driesse"]
     private static let iamModels = ["physical", "ashrae", "martin_ruiz"]
     private static let cellModels = ["faiman", "noct", "pvsyst", "sandia"]
 

@@ -77,7 +77,7 @@ public sealed partial class MainWindow : Window
         PvModelBox.Header = T("pv_model");
         PvModelBox.ItemsSource = new[] { T("single_diode"), T("two_diode"), T("two_diode_pvsol"), T("pvsol_empirical") };
         DiffuseModelBox.Header = T("diffuse_model");
-        DiffuseModelBox.ItemsSource = new[] { T("diffuse_weather"), T("diffuse_erbs"), T("diffuse_orgill_hollands"), T("diffuse_reindl"), T("diffuse_reindl_full"), T("diffuse_boland"), T("diffuse_brl"), T("diffuse_disc") };
+        DiffuseModelBox.ItemsSource = new[] { T("diffuse_weather"), T("diffuse_erbs"), T("diffuse_orgill_hollands"), T("diffuse_reindl"), T("diffuse_reindl_full"), T("diffuse_boland"), T("diffuse_brl"), T("diffuse_disc"), T("diffuse_dirint"), T("diffuse_louche"), T("diffuse_erbs_driesse") };
         IamBox.Header = T("iam_model");
         IamBox.ItemsSource = new[] { T("iam_physical"), T("iam_ashrae"), T("iam_martin_ruiz"), T("iam_table") };
         CellTempBox.Header = T("cell_temp_model");
@@ -558,7 +558,7 @@ public sealed partial class MainWindow : Window
     {
         if (PvModelBox.SelectedIndex >= 0) Set("/simulation/pv_model", PvModelBox.SelectedIndex switch { 1 => "two_diode", 2 => "two_diode_pvsol", 3 => "pvsol_empirical", _ => "single_diode" });
     }
-    private static readonly string[] DiffuseModelKeys = { "weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc" };
+    private static readonly string[] DiffuseModelKeys = { "weather", "erbs", "orgill_hollands", "reindl", "reindl_full", "boland", "brl", "disc", "dirint", "louche", "erbs_driesse" };
     private void OnDiffuseModelChanged(object sender, SelectionChangedEventArgs e)
     {
         if (DiffuseModelBox.SelectedIndex >= 0) Set("/simulation/diffuse_model", DiffuseModelKeys[DiffuseModelBox.SelectedIndex]);
