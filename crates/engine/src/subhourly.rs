@@ -174,7 +174,11 @@ fn load_minutes(load_w: &[f64], k: usize, interpolate: bool) -> [f64; 60] {
 pub(crate) fn run(p: &Project, w: &Weather, cfg: &SubHourly, pv_ac_w: &[f32], load_w: &[f64], month_of: &[usize], ac_kw: f64,
     engine: (f64, f64)) -> Option<SubHourlyResult> {
     let n = w.hours.len();
-    if p.workflow.system.islanded() || p.grid.feed_in == FeedIn::Full || pv_ac_w.len() != n || load_w.len() != n { return None; }
+    if p.workflow.system.islanded() || pv_ac_w.len() != n || load_w.len() != n { return None; }
+    // Full feed-in: all output goes to the grid and the load is bought, so no load meets PV here.
+    let full_feed_in = p.grid.feed_in == FeedIn::Full;
+    let zero = vec![0.0; n];
+    let load_w = if full_feed_in { &zero[..] } else { load_w };
     let batt = battery(p);
     let export_limit = p.grid.export_limit_kw.map(|k| k * 1000.0);
     let starts: Vec<i64> = w.hours.iter().map(|h| w.interval_start(h)).collect();
@@ -215,7 +219,8 @@ pub(crate) fn run(p: &Project, w: &Weather, cfg: &SubHourly, pv_ac_w: &[f32], lo
         "Simplified greedy self-consumption balance (PV to load, surplus to battery, battery to load); storage strategies, grid charging, backup reserve and DC conversion stages are not applied. Both columns share these simplifications.".to_string(),
         "Minute irradiance is synthesised from the hourly values with a seeded Markov model; its hourly means equal the weather file exactly, but it has not been compared with measured minute data.".to_string(),
     ];
-    if batt.is_none() { notes.push("The project has no battery; the difference shows the effect of time resolution on direct self-consumption and clipping.".into()); }
+    if full_feed_in { notes.push("Full feed-in: the whole output is exported and the load is bought, so only clipping and export change with the step.".into()); }
+    else if batt.is_none() { notes.push("The project has no battery; the difference shows the effect of time resolution on direct self-consumption and clipping.".into()); }
     Some(SubHourlyResult {
         step_min: cfg.step_min, seed: cfg.seed, interpolate_load: cfg.interpolate_load, battery: batt.is_some(),
         delta_self_consumption_pts: (sub.self_consumption_rate - hourly.self_consumption_rate) * 100.0,
@@ -429,8 +434,8 @@ fn totals(b: &energy::Balance, scale: f64, peak_w: f64, residual_wh: f64) -> Led
 /// (price-driven) dispatch and generator control, whose hold times count hours.
 pub(crate) fn full_ledger(p: &Project, w: &Weather, cfg: &SubHourly, inp: &LedgerInputs, hourly: &EnergyResult) -> Result<LedgerComparison, String> {
     let n = w.hours.len();
-    if p.workflow.system.islanded() || p.grid.feed_in == FeedIn::Full {
-        return Err("The sub-hourly ledger is not available for off-grid systems or full feed-in.".into());
+    if p.workflow.system.islanded() {
+        return Err("The sub-hourly ledger is not available for off-grid systems.".into());
     }
     if p.storage_banks().any(|s| s.strategy.optimized.is_some()) {
         return Err("The sub-hourly ledger does not support optimised (price-driven) dispatch; use the hourly engine.".into());

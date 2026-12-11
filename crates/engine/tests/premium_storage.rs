@@ -398,3 +398,45 @@ fn hot_or_cold_cells_age_faster_per_cycle() {
     assert!((hot / warm - 2.0).abs() < 1e-6 && (cold / warm - 1.5).abs() < 1e-6, "{hot} {cold} {warm}");
     assert!((hot_cycles - warm_cycles).abs() < 1e-12);
 }
+
+fn step_project(inverter_kw: f64, full_feed_in: bool, step_min: u32) -> Project {
+    let mut p = grid_project();
+    set(&mut p, "/arrays/0/target_kwp", serde_json::json!(8.0));
+    p.weather = Some(solarcraft_model::WeatherRef { hash: "h".into(), provider: "synthetic".into(), summary: String::new() });
+    p.set_mode(solarcraft_model::DesignMode::Detailed);
+    let spec = InverterSpec::generic(inverter_kw);
+    let id = spec.id.clone();
+    p.library.ensure_inverter(spec);
+    set(&mut p, "/arrays/0/inverter_id", serde_json::json!(id));
+    p.loads.profile = LoadProfile::Synthetic { profile: SyntheticProfile::Residential };
+    if full_feed_in { p.grid.feed_in = solarcraft_model::plant::FeedIn::Full; }
+    set(&mut p, "/simulation/sub_hourly", serde_json::json!({"step_min": step_min, "full_ledger": true}));
+    p
+}
+
+#[test]
+fn energy_totals_of_a_plant_without_storage_do_not_depend_on_the_step() {
+    let rel = |a: f64, b: f64| (a - b).abs() / b;
+    let mut last_clipped = 0.0;
+    for step in [30u32, 15, 5, 1] {
+        // No clipping: AC energy within 0.1 % of the hourly run at every step, surplus and full feed-in.
+        for full in [false, true] {
+            let r = run(&step_project(12.0, full, step));
+            let sub = r.sub_hourly.expect("sub-hourly");
+            let l = sub.ledger.expect("ledger");
+            assert!(rel(l.sub_hourly.pv_kwh, l.hourly.pv_kwh) < 1e-3, "step {step} full {full}: {} {}", l.sub_hourly.pv_kwh, l.hourly.pv_kwh);
+            assert!(l.sub_hourly.max_residual_wh < 1e-3);
+            assert!((l.sub_hourly.load_kwh - l.hourly.load_kwh).abs() < 1e-6 * l.hourly.load_kwh);
+            if full {
+                // Everything is sold and the load is bought: export follows PV, import does not move.
+                assert!(rel(l.sub_hourly.export_kwh, l.hourly.export_kwh) < 1e-3);
+                assert!(rel(l.sub_hourly.import_kwh, l.hourly.import_kwh) < 1e-4);
+                assert_eq!(sub.sub_hourly.self_consumption_rate, 0.0);
+            }
+        }
+        // An undersized inverter clips more as the step shrinks: hourly means hide the minute peaks.
+        let l = run(&step_project(6.0, false, step)).sub_hourly.unwrap().ledger.unwrap();
+        assert!(l.sub_hourly.clipped_kwh > l.hourly.clipped_kwh && l.sub_hourly.clipped_kwh > last_clipped, "step {step}");
+        last_clipped = l.sub_hourly.clipped_kwh;
+    }
+}
