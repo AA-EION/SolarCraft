@@ -280,6 +280,43 @@ fn utility_scale_place_and_shade() {
     assert!(place_s < 30.0 && view_s < 10.0 && shade_s < 600.0);
 }
 
+/// Peak resident memory of this process in bytes (Linux; `None` elsewhere).
+fn peak_rss() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+#[test]
+#[ignore = "large plant: run with --release --ignored"]
+fn hundred_thousand_modules_place_route_view_and_shade() {
+    // 100,800 modules: 100 rows × 21 tables × (2 up × 24 across) on a 1 km sloped terrain.
+    let n = 201;
+    let heights: Vec<f64> = (0..n * n).map(|k| { let (i, j) = (k % n, k / n); 0.02 * i as f64 + 0.01 * j as f64 + 0.3 * ((i as f64) / 7.0).sin() }).collect();
+    let t0 = std::time::Instant::now();
+    let s = scene_with(&[
+        Edit::AddObject { id: Some("ground".into()), name: "Terrain".into(), layer: None, kind: Kind::Terrain { origin: [-20.0, -20.0], cell: 5.0, nx: n, ny: n, heights }, properties: Default::default(), source: None },
+        Edit::AddField { id: Some("plant".into()), name: "Plant".into(), array_id: None, mount: Mount::Ground { origin: [0.0, 0.0], azimuth_deg: 180.0, tilt_deg: 20.0, rows: 100, tables_per_row: 21, modules_across: 24, modules_up: 2, row_pitch: 8.0, table_gap: 1.0, clearance: 0.8, terrain: Some("ground".into()) }, module: ModuleDims { length: 2.278, width: 1.134, bypass_diodes: 3 }, layout: FieldLayout { orientation: Orientation::Portrait, ..Default::default() }, source: None },
+        Edit::PlaceModules { field: "plant".into() },
+        Edit::RouteStrings { field: "plant".into(), modules_per_string: 28, inverter_at: None },
+    ]);
+    let place_s = t0.elapsed().as_secs_f64();
+    assert_eq!(s.fields[0].modules.len(), 100_800);
+    let t1 = std::time::Instant::now();
+    let v = view::render(&s, &view::Camera::default(), view::ColorBy::String, None, None);
+    let view_s = t1.elapsed().as_secs_f64();
+    let t2 = std::time::Instant::now();
+    let suns = year_suns(1);
+    let w: Vec<f64> = suns.iter().map(|(e, _)| e.to_radians().sin().max(0.0)).collect();
+    let fs = shade_field(&s, "plant", &suns, &w, &ShadeOptions::default()).unwrap();
+    let shade_s = t2.elapsed().as_secs_f64();
+    let peak = peak_rss();
+    eprintln!("100k: {} modules, {} strings; place+route {place_s:.2} s; view {} polygons {view_s:.2} s; shading {} directions {shade_s:.1} s; peak memory {:?} MB",
+        s.fields[0].modules.len(), s.fields[0].strings.len(), v.polys.len(), fs.traced_directions, peak.map(|b| b / 1_048_576));
+    assert!(place_s < 60.0 && view_s < 20.0);
+    if let Some(bytes) = peak { assert!(bytes < 2 * 1024 * 1024 * 1024, "peak {bytes} B"); }
+}
+
 #[test]
 fn raster_is_a_valid_png_and_picks_exactly() {
     let s = scene_with(&[building(Roof::Gable { pitch_deg: 30.0 }), roof_field("bld-1/roof-0"), Edit::PlaceModules { field: "fld-2".into() }]);
