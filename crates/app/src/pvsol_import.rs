@@ -92,6 +92,53 @@ struct Reference {
     channels: BTreeMap<String, Channel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heat_pump_switching: Option<thermal::ArchivedSwitching>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weather_check: Option<WeatherCheck>,
+}
+
+/// Agreement between the archived run's monthly horizontal irradiation and the
+/// weather file embedded in the same archive. Some archives keep results from a
+/// run with other weather data; their reference does not describe this weather.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WeatherCheck {
+    archived_ghi_kwh_m2: Vec<f64>,
+    embedded_ghi_kwh_m2: Vec<f64>,
+    max_month_deviation_pct: f64,
+    annual_deviation_pct: f64,
+    consistent: bool,
+}
+
+/// Largest tolerated monthly deviation (months above 5 kWh/m²) before the
+/// archived results count as computed from other weather data.
+const WEATHER_MONTH_TOLERANCE_PCT: f64 = 3.0;
+
+fn weather_check(archived: [f64; 12], weather: &Weather) -> Option<WeatherCheck> {
+    if weather.hours.len() != HOURS { return None; }
+    let mut embedded = vec![0.0; 12];
+    for (hour, row) in weather.hours.iter().enumerate() {
+        if row.ghi.is_finite() {
+            embedded[solarcraft_engine::calendar::local_time(hour as u32).month as usize - 1] += row.ghi.max(0.0) / 1000.0;
+        }
+    }
+    let deviation = |ours: f64, saved: f64| (ours - saved) / saved * 100.0;
+    let max_month = archived.iter().zip(&embedded).filter(|(saved, _)| **saved > 5.0)
+        .map(|(&saved, &ours)| deviation(ours, saved).abs()).fold(0.0, f64::max);
+    let total: f64 = archived.iter().sum();
+    if total <= 0.0 { return None; }
+    let annual = deviation(embedded.iter().sum(), total);
+    Some(WeatherCheck { archived_ghi_kwh_m2: archived.to_vec(), embedded_ghi_kwh_m2: embedded,
+        max_month_deviation_pct: max_month, annual_deviation_pct: annual,
+        consistent: max_month <= WEATHER_MONTH_TOLERANCE_PCT })
+}
+
+/// Monthly horizontal irradiation of the archived run in kWh/m².
+fn read_saved_ghi(bytes: &[u8]) -> Option<[f64; 12]> {
+    let document = document(bytes, "SimResults.xml").ok()?;
+    let nodes: Vec<_> = document.descendants().filter(|n| n.has_tag_name("EinstrahlungHor")).collect();
+    let [node] = nodes.as_slice() else { return None };
+    let values: Vec<f64> = children(*node, "MonthlyValues").filter_map(|m| number::<f64>(m, &["value"]))
+        .filter(|v| v.is_finite() && *v >= 0.0).map(|joules| joules / WS_PER_KWH).collect();
+    values.try_into().ok()
 }
 
 struct Imported {
@@ -199,7 +246,9 @@ pub fn compare(path: &Path) -> Result<Value> {
     }
     thermal::compare_reference(&project, &run, &saved.channels, &mut comparison);
     Ok(json!({"reference":overview(&saved),"input_hash":run.manifest.inputs_hash,
-        "imported_input_hash_matches": saved.initial_inputs_hash == run.manifest.inputs_hash, "comparison":comparison}))
+        "imported_input_hash_matches": saved.initial_inputs_hash == run.manifest.inputs_hash,
+        "reference_weather_consistent": saved.weather_check.as_ref().map(|check| check.consistent),
+        "comparison":comparison}))
 }
 
 fn overview(reference: &Reference) -> Value {
@@ -214,7 +263,8 @@ fn overview(reference: &Reference) -> Value {
         "tracking_arrays": reference.tracking_arrays, "archived_shade_arrays": reference.archived_shade_arrays,
         "photoplan_arrays": reference.photoplan_arrays, "nonlinear_shade_arrays": reference.nonlinear_shade_arrays,
         "archived_scene_fields": reference.archived_scene_fields,
-        "warnings":reference.warnings,"channels":channels,"heat_pump_switching":reference.heat_pump_switching})
+        "warnings":reference.warnings,"channels":channels,"heat_pump_switching":reference.heat_pump_switching,
+        "weather_check":reference.weather_check})
 }
 
 fn read(source: &Path) -> Result<Imported> {
@@ -245,6 +295,7 @@ fn read(source: &Path) -> Result<Imported> {
     let (mut saved, monthly_rear, has_current_model) = sim_xml.as_deref()
         .map(|bytes| read_saved_xml(bytes, system == "OnGridPVWithThermal")).transpose()?.unwrap_or_default();
     let saved_temperatures = sim_xml.as_deref().and_then(read_saved_temperatures);
+    let saved_ghi = sim_xml.as_deref().and_then(read_saved_ghi);
     let (core, diffuse, rear) = match member(&mut archive, "core.results.3600", 80 * 1024 * 1024)? {
         Some(bytes) => read_core(&bytes)?,
         None => (BTreeMap::new(), None, None),
@@ -461,6 +512,10 @@ fn read(source: &Path) -> Result<Imported> {
         && array.archived_shading.as_ref().is_none_or(|shade| shade.rear.is_none())) {
         warnings.push("Bifacial arrays with saved row geometry can estimate rear irradiance when a saved rear profile is unavailable.".into());
     }
+    let weather_check = saved_ghi.and_then(|archived| weather_check(archived, &weather));
+    if let Some(check) = weather_check.as_ref().filter(|check| !check.consistent) {
+        warnings.push(format!("The archived results come from a run with other weather data: monthly horizontal irradiation differs from the embedded weather file by up to {:.0} %. Compare yields with this reference as indicative only.", check.max_month_deviation_pct));
+    }
     project.weather = Some(solarcraft_model::WeatherRef { hash: weather_hash.clone(), provider: weather.provenance.provider.clone(),
         summary: format!("{weather_member} · {HOURS} hours") });
     derive::derive(&mut project);
@@ -494,7 +549,7 @@ fn read(source: &Path) -> Result<Imported> {
         dc_hybrid: project.storage_banks().any(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }))
             && !island,
         initial_inputs_hash: solarcraft_engine::inputs_hash(&project, &weather_hash),
-        warnings, channels: saved, heat_pump_switching };
+        warnings, channels: saved, heat_pump_switching, weather_check };
     Ok(Imported { project, weather: bytes, load, consumer_blobs, photo_blobs, reference })
 }
 
@@ -909,6 +964,28 @@ fn monthly_rear_preserves_energy_in_local_months_and_dark_hours() {
     assert!(monthly.into_iter().zip(totals).all(|(a, b)| (a - b).abs() < 1e-6));
     for hour in &mut hours[..31 * 24] { hour.ghi = 0.0; }
     assert!(distribute_monthly_rear(monthly, &hours).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn weather_check_flags_archives_run_with_other_weather() {
+    let hours: Vec<_> = (0..HOURS).map(|i| Hour {
+        unix_mid: 1800 + i as i64 * 3600, unix_start: None,
+        ghi: if i % 24 == 12 { 1000.0 } else { 0.0 }, dni: 0.0, dhi: 0.0,
+        temp_air: 10.0, wind: 1.0, pressure: 101325.0,
+    }).collect();
+    let provenance = Provenance { provider: String::new(), dataset: String::new(), url: String::new(),
+        retrieved_unix: 0, licence: String::new(), notes: vec![] };
+    let weather = Weather { latitude: 52.0, longitude: 13.0, elevation: 0.0, horizon_applied: false, provenance, hours };
+    let days = [31.0, 28.0, 31.0, 30.0, 31.0, 30.0, 31.0, 31.0, 30.0, 31.0, 30.0, 31.0];
+    let same = weather_check(days, &weather).unwrap();
+    assert!(same.consistent && same.max_month_deviation_pct < 1e-9 && same.annual_deviation_pct.abs() < 1e-9);
+    let mut other = days;
+    other[2] *= 1.2;
+    other[3] /= 1.2;
+    let check = weather_check(other, &weather).unwrap();
+    assert!(!check.consistent && check.max_month_deviation_pct > 15.0);
+    assert!(weather_check([0.0; 12], &weather).is_none());
 }
 
 type CoreSeries = (BTreeMap<String, Vec<f64>>, Option<Vec<f64>>, Option<Vec<f32>>);
