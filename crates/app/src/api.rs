@@ -49,7 +49,7 @@ pub const METHODS: &[&str] = &[
     "save_template", "list_templates", "delete_template", "create_from_template", "user_defaults", "set_user_defaults",
     "redo", "restore_backup", "recent_projects", "clear_recent_projects", "open_project", "example_projects",
     "autosave_session_open", "autosave_session_close", "autosave_tick", "recovery_list", "recovery_restore", "recovery_discard",
-    "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search", "category_pin", "category_unpin", "category_pinned", "category_apply_tracker", "ev_vehicle_generics", "fleet_apply_vehicle", "catalog_compare", "shared_library_merge", "shared_library_resolve", "help_topics", "help_search", "help_topic", "update_check",
+    "library_search_merged", "shared_library_status", "shared_library_publish", "shared_library_pull", "category_schemas", "category_search", "category_pin", "category_unpin", "category_pinned", "category_apply_tracker", "ev_vehicle_generics", "ev_vehicle_from_catalog", "fleet_apply_vehicle", "catalog_compare", "shared_library_merge", "shared_library_resolve", "help_topics", "help_search", "help_topic", "update_check",
     "diagnostics", "diagnostics_errors", "diagnostics_clear_errors", "app_data_status", "app_data_migrate",
     "catalog_notifications", "consumption_list", "consumption_get", "consumption_import", "consumption_export", "consumption_delete", "consumption_apply", "consumption_monthly",
 ];
@@ -457,7 +457,22 @@ fn dispatch_inner(method: &str, params: &Value, progress: &mut dyn FnMut(f64) ->
         "category_pinned" => app::categories::pinned(&path(params, "file")?),
         "category_apply_tracker" => app::categories::apply_tracker(&path(params, "file")?, params.get("array").and_then(Value::as_u64).unwrap_or(0) as usize, &s(params, "tracker_id")?, params),
         "ev_vehicle_generics" => if flag(params, "save") { app::categories::save_generic_ev_vehicles(&lib_path(params)) } else { Ok(json!({"vehicles": app::categories::generic_ev_vehicles()})) },
-        "fleet_apply_vehicle" => app::categories::apply_vehicle(&lib_path(params), &path(params, "file")?, params.get("group").and_then(Value::as_u64).unwrap_or(0) as usize, &s(params, "vehicle_id")?, params.get("daily_km").and_then(Value::as_f64)),
+        "ev_vehicle_from_catalog" => {
+            // {id, version?, catalog?, save?, library?}: map a reference catalog `ev` record to an ev_vehicle.
+            let (id, version) = (s(params, "id")?, params.get("version").and_then(Value::as_i64));
+            if flag(params, "save") { app::categories::import_catalog_vehicle(&cat_path(params), &lib_path(params), &id, version) }
+            else { app::categories::ev_vehicle_from_catalog(&cat_path(params), &id, version).map(|(vehicle, warnings)| json!({"vehicle": vehicle, "warnings": warnings})) }
+        }
+        "fleet_apply_vehicle" => {
+            // {file, vehicle_id | catalog_id (+ version?, catalog?), group?, daily_km?, library?}
+            let (vehicle_id, imported) = match params.get("catalog_id").and_then(Value::as_str) {
+                Some(cid) => { let r = app::categories::import_catalog_vehicle(&cat_path(params), &lib_path(params), cid, params.get("version").and_then(Value::as_i64))?; (r["vehicle"]["id"].as_str().unwrap_or("").to_string(), Some(r)) }
+                None => (s(params, "vehicle_id")?, None),
+            };
+            let mut r = app::categories::apply_vehicle(&lib_path(params), &path(params, "file")?, params.get("group").and_then(Value::as_u64).unwrap_or(0) as usize, &vehicle_id, params.get("daily_km").and_then(Value::as_f64))?;
+            if let Some(i) = imported { r["warnings"] = i["warnings"].clone(); }
+            Ok(r)
+        }
         "catalog_compare" => {
             let family = s(params, "family")?;
             let items: Vec<(String, Option<i64>)> = match (params.get("items"), params.get("ids")) {

@@ -354,6 +354,51 @@ pub fn save_generic_ev_vehicles(lib: &Path) -> Result<Value> {
     Ok(json!({"saved": saved}))
 }
 
+/// Largest charge power treated as on-board AC charging (kW); faster catalog values are DC fast charging.
+const AC_CHARGE_MAX_KW: f64 = 22.0;
+/// AC charge power assumed when the catalog lists only a DC fast-charge power (kW).
+const ASSUMED_AC_CHARGE_KW: f64 = 11.0;
+
+/// An `ev_vehicle` record from a vehicle in the imported reference catalog (`ev` family):
+/// battery, consumption, charge power (up to 22 kW as AC charging, above as DC fast charging with
+/// an assumed 11 kW AC charger) and, for vehicles that can discharge, the discharge power as V2G
+/// power. Returns the record and what was assumed.
+pub fn ev_vehicle_from_catalog(catalog: &Path, id: &str, version: Option<i64>) -> Result<(Value, Vec<String>)> {
+    let d = solarcraft_catalog::details(catalog, "ev", id, version).map_err(|x| e("NOT_FOUND", x))?;
+    let raw = &d["raw"];
+    let num = |k: &str| raw.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+    let battery = num("akkuKapazitaet").ok_or_else(|| e("INVALID_ARGUMENT", format!("catalog ev {id} has no battery capacity (not a vehicle)")))?;
+    let consumption = num("verbrauchInKwhPro100km").ok_or_else(|| e("INVALID_ARGUMENT", format!("catalog ev {id} has no consumption")))?;
+    let mut warnings = vec![];
+    let charge_kw = num("ladeLeistung").map(|w| w / 1000.0);
+    let (ac, dc) = match charge_kw {
+        Some(kw) if kw <= AC_CHARGE_MAX_KW => (kw, None),
+        Some(kw) => { warnings.push(format!("the catalog charge power {kw} kW is DC fast charging; {ASSUMED_AC_CHARGE_KW} kW AC charging is assumed")); (ASSUMED_AC_CHARGE_KW, Some(kw)) }
+        None => { warnings.push(format!("no charge power in the catalog; {ASSUMED_AC_CHARGE_KW} kW AC charging is assumed")); (ASSUMED_AC_CHARGE_KW, None) }
+    };
+    let name = raw.get("name").and_then(Value::as_str).unwrap_or(id);
+    let manufacturer = raw.pointer("/company/name").and_then(Value::as_str).unwrap_or("");
+    let mut rec = json!({"id": format!("catalog-ev-{id}"), "manufacturer": manufacturer, "model": name, "provenance": "catalog",
+        "battery_kwh": battery, "ac_charge_kw": ac, "consumption_kwh_per_100km": consumption,
+        "description": format!("From the imported reference catalog, ev {id} version {}.", d["version"])});
+    if let Some(kw) = dc { rec["dc_charge_kw"] = json!(kw); }
+    if raw.get("canDischarge").and_then(Value::as_bool) == Some(true) {
+        match num("entLadeLeistung") {
+            Some(w) => { rec["v2g_capable"] = json!(true); rec["v2g_discharge_kw"] = json!(w / 1000.0); }
+            None => warnings.push("the vehicle can discharge but the catalog gives no discharge power; V2G is left off".into()),
+        }
+    }
+    Ok((canonical("ev_vehicle", &rec)?, warnings))
+}
+
+/// Save a catalog vehicle into the user library as an `ev_vehicle` (unchanged records are not re-saved).
+pub fn import_catalog_vehicle(catalog: &Path, lib: &Path, id: &str, version: Option<i64>) -> Result<Value> {
+    let (rec, warnings) = ev_vehicle_from_catalog(catalog, id, version)?;
+    let vid = rec["id"].as_str().unwrap_or("").to_string();
+    if !crate::userlib::get(lib, "ev_vehicle", &vid).is_ok_and(|it| it.record == rec) { crate::userlib::put(lib, "ev_vehicle", &rec, "catalog")?; }
+    Ok(json!({"vehicle": rec, "warnings": warnings}))
+}
+
 /// Fill a fleet group from a pinned vehicle (pinning it from the library first when needed):
 /// battery capacity, AC charge power, V2G discharge power (only for V2G-capable vehicles) and, with
 /// `daily_km`, the energy per trip (`consumption x km`, at most the battery capacity). Everything

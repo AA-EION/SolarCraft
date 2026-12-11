@@ -74,6 +74,11 @@ parts in the bill of materials. `validate` warns (`PINNED_FUSE_RATING`, `PINNED_
 pinned tracker into an array's tracker settings. `ev_vehicle_generics {save: true}` adds four generic,
 illustrative vehicles to your library; `fleet_apply_vehicle {file, group, vehicle_id, daily_km?}` fills
 a fleet group from a vehicle (battery, AC charge power, V2G discharge power, energy per trip).
+`ev_vehicle_from_catalog {id, version?, save?}` turns a vehicle from the imported reference catalog
+into an `ev_vehicle` record: charge power up to 22 kW counts as AC charging, a higher value as DC
+fast charging with an assumed 11 kW AC charger (reported as a warning). The discharge power of a
+vehicle that can discharge becomes its V2G power. `fleet_apply_vehicle` also takes `catalog_id`
+instead of `vehicle_id`.
 `catalog_compare {family, ids, source?}` compares 2 to 6 records side by side with derived values.
 
 ## Help and updates (CAT-012)

@@ -448,3 +448,36 @@ fn pinned_tariff_tiers_follow_load_and_installed_stringing() {
     assert!((rate(&after, "bill_with", "export_credit", "export_kwh") - 150.0).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(&fixture.dir);
 }
+
+fn vehicle(id: &str, kwh: f64, charge_w: f64, discharge: Option<f64>) -> Value {
+    json!({"id": id, "version": 1, "name": format!("Fictional EV {id}"), "companyId": "c1", "company": company(), "akkuKapazitaet": kwh, "verbrauchInKwhPro100km": 18.0,
+        "ladeLeistung": charge_w, "ladeTechnik": 2, "canDischarge": discharge.is_some(), "entLadeLeistung": discharge.unwrap_or(11000.0), "productType": 4,
+        "isAvailable": true, "isCorrupt": null, "dbEntryType": 401, "description": "fictional", "publishedAt": "2024-02-01T00:00:00Z", "graphic": null, "dbUserId": null})
+}
+
+#[test]
+fn catalog_vehicles_fill_fleet_groups() {
+    let fx = Fixture::new("ev");
+    let cat = fx.catalog("ev", &[("Online companies", company()), ("Online carsandstations", vehicle("e1", 77.0, 11000.0, Some(9000.0))), ("Online carsandstations", vehicle("e2", 60.0, 150000.0, None))]);
+    let lib = fx.s("lib.sqlite");
+    // AC charging with V2G: the discharge power becomes the V2G power.
+    let v = ok("ev_vehicle_from_catalog", json!({"catalog": cat, "id": "e1"}));
+    assert_eq!((v["vehicle"]["ac_charge_kw"].clone(), v["vehicle"]["v2g_discharge_kw"].clone(), v["vehicle"]["manufacturer"].clone()), (json!(11.0), json!(9.0), json!("Fictional Solar GmbH")));
+    assert!(v["warnings"].as_array().unwrap().is_empty());
+    // A DC fast-charge value is kept as DC power with an assumed AC charger.
+    let v = ok("ev_vehicle_from_catalog", json!({"catalog": cat, "id": "e2"}));
+    assert_eq!((v["vehicle"]["ac_charge_kw"].clone(), v["vehicle"]["dc_charge_kw"].clone(), v["vehicle"]["v2g_capable"].clone()), (json!(11.0), json!(150.0), Value::Null));
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
+    let f = fx.s("fleet.solarcraft");
+    ok("create_project", json!({"file": f, "name": "fleet", "latitude": 4.711, "longitude": -74.072}));
+    ok("set_section", json!({"file": f, "section": "fleet", "value": {"groups": [{"name": "Staff", "vehicles": 2, "battery_kwh": 50.0, "initial_soc_pct": 50.0, "departure_soc_pct": 80.0, "trip_kwh": 10.0,
+        "weekdays": [0, 1, 2, 3, 4], "arrival_hour": 17, "departure_hour": 7, "charge_kw": 3.7, "charge_efficiency": 0.9}], "site_charge_kw": 30.0, "site_discharge_kw": 10.0}}));
+    let g = ok("fleet_apply_vehicle", json!({"catalog": cat, "library": lib, "file": f, "group": 0, "catalog_id": "e1", "daily_km": 100}));
+    assert_eq!((g["group"]["battery_kwh"].clone(), g["group"]["charge_kw"].clone(), g["group"]["discharge_kw"].clone(), g["group"]["trip_kwh"].clone()), (json!(77.0), json!(11.0), json!(9.0), json!(18.0)));
+    assert_eq!(g["vehicle"], "catalog-ev-e1");
+    let pinned = ok("category_pinned", json!({"file": f}));
+    assert_eq!(pinned["pinned"][0]["record"]["provenance"], "catalog");
+    // A row without a battery is not a vehicle.
+    let cat2 = fx.catalog("station", &[("Online companies", company()), ("Online carsandstations", vehicle("s1", 0.0, 22000.0, None))]);
+    assert_eq!(err("ev_vehicle_from_catalog", json!({"catalog": cat2, "id": "s1"}))["error"]["code"], "INVALID_ARGUMENT");
+}
