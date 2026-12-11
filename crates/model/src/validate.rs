@@ -717,9 +717,6 @@ fn extras_issues(p: &Project, push: &mut Push) {
         if invalid {
             push("BATTERY_CELL_MODEL", Severity::Error, format!("/library/batteries/{i}/cell_model"), "Check the cell model parameters against their documented ranges (Peukert exponent, KiBaM c and k, efficiencies, Wohler curve, OCV table, resistance, C-rates).".into());
         }
-        if b.cell_model.is_some() && !p.additional_storage.is_empty() && p.storage_banks().any(|s| s.battery_id == b.id) {
-            push("BATTERY_CELL_MODEL_BANKS", Severity::Warning, format!("/library/batteries/{i}/cell_model"), "Cell models apply fully to a single battery group; with several groups only their power limits and ageing apply.".into());
-        }
     }
     if p.plant_extras.network.as_ref().is_some_and(|n| !n.valid()) {
         push("TRANSFORMER_NETWORK", Severity::Error, "/plant_extras/network".into(), "Check the transformer network data: impedance voltage 1-25 %, X/R 0.5-50, voltages, short-circuit power, inverter fault current 1-2.5 pu and c_max 1.0-1.2.".into());

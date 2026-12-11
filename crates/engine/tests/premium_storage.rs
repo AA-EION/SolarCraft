@@ -532,3 +532,31 @@ fn each_battery_group_carries_its_own_effects() {
     assert!((r.balance.battery_calendar_fade_pct - 2.0).abs() < 1e-9, "{}", r.balance.battery_calendar_fade_pct);
     assert!((r.balance.battery_capacity_after_pct - 98.0).abs() < 1e-9, "{}", r.balance.battery_capacity_after_pct);
 }
+
+#[test]
+fn several_battery_groups_use_the_cell_model_efficiencies() {
+    let ecm = Ecm { ocv_soc: vec![[0.0, 3.0], [0.5, 3.6], [1.0, 4.2]], cell_capacity_ah: 20.0, r_cell_mohm: 20.0, max_charge_c: 0.5, max_discharge_c: 1.0, coulombic_efficiency: 0.995, series_cells: None };
+    let hours: Vec<u32> = (0..4).collect();
+    let mut single = storage_project();
+    single.library.batteries[0].cell_model = Some(CellModel::Ecm(ecm));
+    let alone = dispatch(&single, &[], &[1000.0; 4], &hours, 1.0).unwrap();
+    // Two identical groups share a doubled load by converter rating, so each one sees the single group's power.
+    let mut pair = single.clone();
+    pair.additional_storage.push(pair.storage.clone().unwrap());
+    let shared = dispatch(&pair, &[], &[2000.0; 4], &hours, 1.0).unwrap();
+    let [first, second] = shared.flows.battery_banks.as_slice() else { panic!("two battery meters expected") };
+    for (k, &soc) in alone.flows.soc_pct.iter().enumerate() {
+        assert!((first.soc_pct[k] - soc).abs() < 1e-4 && (second.soc_pct[k] - soc).abs() < 1e-4, "{k}: {} {} {soc}", first.soc_pct[k], second.soc_pct[k]);
+    }
+    // Without the cell model the same discharge costs less stored energy.
+    let mut plain = pair.clone();
+    let mut spec = plain.library.batteries[0].clone();
+    spec.id = "plain".into();
+    spec.cell_model = None;
+    plain.library.batteries.push(spec);
+    plain.additional_storage[0].battery_id = "plain".into();
+    let mixed = dispatch(&plain, &[], &[2000.0; 4], &hours, 1.0).unwrap();
+    let [cell, simple] = mixed.flows.battery_banks.as_slice() else { panic!("two battery meters expected") };
+    assert!(cell.soc_pct[3] + 0.1 < simple.soc_pct[3], "{} vs {}", cell.soc_pct[3], simple.soc_pct[3]);
+    assert!(shared.balance.max_abs_residual_wh < 1e-6 && mixed.balance.max_abs_residual_wh < 1e-6);
+}

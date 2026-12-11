@@ -94,15 +94,17 @@ impl<'a> Bank<'a> {
             dc_charge: 0.0, dc_discharge: 0.0, reverse: 0.0, grid_charge: 0.0, conversion_loss: 0.0 }
     }
 
-    fn efficiency(&self, w: f64) -> f64 {
+    /// Port and cell efficiency of a charge (`charging`) or a discharge at a power; the cell share follows
+    /// the battery's cell model (charge acceptance, Peukert, equivalent-circuit loss) when it has one.
+    fn efficiency(&self, w: f64, charging: bool) -> f64 {
         let port_eta = if self.state.st.model == BatteryModel::Detailed { self.port.efficiency(w).max(0.5) }
             else { self.port.dc_dc_efficiency };
-        port_eta * self.state.eta_at(w)
+        port_eta * if charging { self.state.eta_ch(w) } else { self.state.eta_dis(w) }
     }
 
     fn charge_from_pv(&mut self, hour: &mut PortHour<'_>, available: f64) {
         let limit = available.min(hour.charge.terminal);
-        let eta = self.efficiency(limit);
+        let eta = self.efficiency(limit, true);
         if limit <= 0.0 || eta <= 0.0 { return; }
         let got = self.state.acc.charge((limit * eta).min(hour.charge.cells), &self.state.st.charge_priority);
         hour.dc_charge = got / eta;
@@ -120,7 +122,7 @@ impl<'a> Bank<'a> {
             if !bt.backup_recharging { return; }
         }
         let limit = hour.charge.terminal.min(u.spec.pac_max_w);
-        let eta = self.efficiency(limit) * u.spec.efficiency(limit);
+        let eta = self.efficiency(limit, true) * u.spec.efficiency(limit);
         if limit <= 0.0 || eta <= 0.0 { return; }
         let bt = &mut self.state;
         let desired = (limit * eta).min(hour.charge.cells);
@@ -148,7 +150,7 @@ impl<'a> Bank<'a> {
         let dc_in = hour.dc_input();
         let target_dc = dc_for_ac(u.spec, target, u.v(k)).max(u.spec.start_power_w.unwrap_or(0.0));
         let limit = (target_dc - dc_in).clamp(0.0, hour.discharge.terminal);
-        let eta = self.efficiency(limit);
+        let eta = self.efficiency(limit, false);
         if limit <= 0.0 || eta <= 0.0 { return; }
         let cells = (limit / eta).min(hour.discharge.cells).min(self.state.acc.available(accounts));
         let (ac_out, dc_used) = u.ac(dc_in + cells * eta, k);

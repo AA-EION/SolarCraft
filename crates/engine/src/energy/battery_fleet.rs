@@ -98,18 +98,20 @@ impl<'a> Bank<'a> {
             charge_wh: 0.0, grid_charge_wh: 0.0, discharge_wh: 0.0, loss_wh: 0.0 }
     }
 
-    fn efficiency(&self, power_w: f64) -> f64 {
+    /// Converter and cell efficiency of a charge (`charging`) or a discharge; the cell share follows the
+    /// battery's cell model (charge acceptance, Peukert, equivalent-circuit loss) when it has one.
+    fn efficiency(&self, power_w: f64, charging: bool) -> f64 {
         let converter_eta = if self.state.st.model == BatteryModel::Detailed {
             self.converter.efficiency(power_w).max(0.5)
         } else {
             self.converter.efficiency(self.converter.p_ac_max_w * 0.5)
         };
-        converter_eta * self.state.eta_at(power_w)
+        converter_eta * if charging { self.state.eta_ch(power_w) } else { self.state.eta_dis(power_w) }
     }
 
     fn charge(&mut self, step: &mut BankHour<'_>, available: f64, reserve_only: bool) -> f64 {
         let terminal = available.min(step.charge.terminal);
-        let eta = self.efficiency(terminal);
+        let eta = self.efficiency(terminal, true);
         if terminal <= 0.0 || eta <= 0.0 { return 0.0; }
         let requested = (terminal * eta).min(step.charge.cells);
         let stored = if reserve_only {
@@ -126,7 +128,7 @@ impl<'a> Bank<'a> {
 
     fn discharge(&mut self, step: &mut BankHour<'_>, demand: f64, uses: &[EnergyUse]) -> f64 {
         let terminal = demand.min(step.discharge.terminal);
-        let eta = self.efficiency(terminal);
+        let eta = self.efficiency(terminal, false);
         if terminal <= 0.0 || eta <= 0.0 { return 0.0; }
         let requested = (terminal / eta).min(step.discharge.cells);
         let stored = self.state.acc.discharge(requested, uses);
