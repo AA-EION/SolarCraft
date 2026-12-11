@@ -422,6 +422,83 @@ fn totals(b: &energy::Balance, scale: f64, peak_w: f64, residual_wh: f64) -> Led
     }
 }
 
+/// Adaptive step: the hours whose synthesised irradiance or load varies within the hour by more
+/// than the tolerance run at the fine step; every other hour keeps its hourly result. Without
+/// state between steps the year's totals are the hourly totals minus the flagged hours at the
+/// hourly step plus the same hours at the fine step.
+#[allow(clippy::too_many_arguments)]
+fn adaptive_ledger(p: &Project, cfg: &SubHourly, inp: &LedgerInputs, hourly: &EnergyResult, fine_units: &[UnitInput], load: &[f64], ratio: &[f64], m: usize) -> Result<LedgerComparison, String> {
+    let n = inp.load_w.len();
+    let d = 1.0 / m as f64;
+    let tol = cfg.adaptive_tolerance_pct / 100.0;
+    let flagged: Vec<usize> = (0..n).filter(|&k| {
+        let scale = inp.load_w[k].abs().max(1.0);
+        ratio[k * m..(k + 1) * m].iter().any(|r| (r - 1.0).abs() > tol)
+            || load[k * m..(k + 1) * m].iter().any(|l| (l - inp.load_w[k]).abs() > tol * scale)
+    }).collect();
+    let steps = |v: &[f64]| -> Vec<f64> { flagged.iter().flat_map(|&k| v[k * m..(k + 1) * m].iter().copied()).collect() };
+    let hours = |v: &[f64]| -> Vec<f64> { flagged.iter().map(|&k| v.get(k).copied().unwrap_or(0.0)).collect() };
+    let fine: Vec<UnitInput> = fine_units.iter().map(|u| UnitInput { id: u.id, spec: u.spec, dc_w: steps(&u.dc_w), v_dc: steps(&u.v_dc),
+        ac_cap_w: if u.ac_cap_w.is_empty() { vec![] } else { steps(&u.ac_cap_w) } }).collect();
+    let coarse: Vec<UnitInput> = inp.units.iter().map(|u| UnitInput { id: u.id, spec: u.spec, dc_w: hours(&u.dc_w), v_dc: hours(&u.v_dc),
+        ac_cap_w: if u.ac_cap_w.is_empty() { vec![] } else { hours(&u.ac_cap_w) } }).collect();
+    let fine_local: Vec<u32> = flagged.iter().flat_map(|&k| std::iter::repeat_n(inp.local_hour[k], m)).collect();
+    let coarse_local: Vec<u32> = flagged.iter().map(|&k| inp.local_hour[k]).collect();
+    let ambient = |times: usize| -> Vec<f32> { if inp.ambient_c.is_empty() { vec![] } else { flagged.iter().flat_map(|&k| std::iter::repeat_n(inp.ambient_c[k], times)).collect() } };
+    let (fine_ambient, coarse_ambient) = (ambient(m), ambient(1));
+    let none: Vec<f32> = vec![];
+    let peak = |f: &[f32]| f.iter().fold(0.0f64, |a, v| a.max(f64::from(*v)));
+    let hourly_totals = totals(&hourly.balance, 1.0, peak(&hourly.flows.import), hourly.balance.max_abs_residual_wh);
+    let mut sub = hourly_totals.clone();
+    let mut aggregated = LedgerHours {
+        import_wh: hourly.flows.import.clone(), export_wh: hourly.flows.export.clone(), clipped_wh: hourly.flows.clipped.clone(),
+        battery_charge_wh: vec![0.0; n], battery_discharge_wh: vec![0.0; n], soc_pct: vec![0.0; n],
+    };
+    if !flagged.is_empty() {
+        let vehicles = |ambient_c| energy::VehiclePower { site: &none, grid: &none, prices: None, ambient_c, step_h: 0.0 };
+        let coarse_run = energy::dispatch_bus(p, &coarse, &hours(inp.load_w), &coarse_local, inp.ac, vehicles(&coarse_ambient), inp.routed)?;
+        let fine_run = energy::dispatch_bus(p, &fine, &steps(load), &fine_local, inp.ac, energy::VehiclePower { step_h: d, ..vehicles(&fine_ambient) }, inp.routed)?;
+        let (c, f) = (totals(&coarse_run.balance, 1.0, 0.0, 0.0), totals(&fine_run.balance, d, 0.0, 0.0));
+        for (s, (c, f)) in [(&mut sub.pv_kwh, (c.pv_kwh, f.pv_kwh)), (&mut sub.load_kwh, (c.load_kwh, f.load_kwh)), (&mut sub.import_kwh, (c.import_kwh, f.import_kwh)),
+            (&mut sub.export_kwh, (c.export_kwh, f.export_kwh)), (&mut sub.curtailed_kwh, (c.curtailed_kwh, f.curtailed_kwh)), (&mut sub.clipped_kwh, (c.clipped_kwh, f.clipped_kwh)),
+            (&mut sub.inverter_loss_kwh, (c.inverter_loss_kwh, f.inverter_loss_kwh)), (&mut sub.transformer_loss_kwh, (c.transformer_loss_kwh, f.transformer_loss_kwh))] {
+            *s += f - c;
+        }
+        // Without batteries every PV kWh is used on site, exported or curtailed.
+        sub.self_consumption_rate = if sub.pv_kwh > 0.0 { ((sub.pv_kwh - sub.export_kwh - sub.curtailed_kwh).max(0.0) / sub.pv_kwh).min(1.0) } else { 0.0 };
+        let combine = |pick: fn(&energy::Balance) -> f64| pick(&hourly.balance) - pick(&coarse_run.balance) + pick(&fine_run.balance) * d;
+        let served_from_site = combine(|b| b.load_served_kwh) - combine(|b| b.grid_to_load_kwh);
+        sub.autarky = if sub.load_kwh > 0.0 { (served_from_site / sub.load_kwh).clamp(0.0, 1.0) } else { 0.0 };
+        let fine_hour = |series: &[f32], i: usize| (series[i * m..(i + 1) * m].iter().map(|v| f64::from(*v)).sum::<f64>() * d) as f32;
+        let mut peak_w = 0.0f64;
+        let flagged_set: std::collections::HashSet<usize> = flagged.iter().copied().collect();
+        for k in (0..n).filter(|k| !flagged_set.contains(k)) { peak_w = peak_w.max(f64::from(hourly.flows.import[k])); }
+        peak_w = peak_w.max(peak(&fine_run.flows.import));
+        for (i, &k) in flagged.iter().enumerate() {
+            aggregated.import_wh[k] = fine_hour(&fine_run.flows.import, i);
+            aggregated.export_wh[k] = fine_hour(&fine_run.flows.export, i);
+            aggregated.clipped_wh[k] = fine_hour(&fine_run.flows.clipped, i);
+        }
+        sub.peak_import_kw = peak_w / 1000.0;
+        sub.max_residual_wh = hourly_totals.max_residual_wh.max(coarse_run.balance.max_abs_residual_wh).max(fine_run.balance.max_abs_residual_wh * d);
+    }
+    let notes = vec![
+        format!("Adaptive step: {} of {} hours varied by more than {} % within the hour and ran at {} min steps; the other hours keep the hourly result.",
+            flagged.len(), n, cfg.adaptive_tolerance_pct, cfg.step_min),
+        "Minute irradiance is synthesised from the hourly values (seeded Markov model, hourly means preserved).".into(),
+    ];
+    Ok(LedgerComparison {
+        step_min: cfg.step_min,
+        delta_import_kwh: sub.import_kwh - hourly_totals.import_kwh,
+        delta_export_kwh: sub.export_kwh - hourly_totals.export_kwh,
+        delta_clipped_kwh: sub.clipped_kwh - hourly_totals.clipped_kwh,
+        delta_self_consumption_pts: (sub.self_consumption_rate - hourly_totals.self_consumption_rate) * 100.0,
+        delta_autarky_pts: (sub.autarky - hourly_totals.autarky) * 100.0,
+        delta_peak_import_kw: sub.peak_import_kw - hourly_totals.peak_import_kw,
+        hourly: hourly_totals, sub_hourly: sub, aggregated, notes,
+    })
+}
+
 /// Run the engine's full grid-connected ledger at the sub-hourly step of `cfg` and compare it with
 /// the hourly run `hourly`. PV DC power of every inverter input is the hourly value scaled by the
 /// synthesised minute irradiance (hourly means preserved), loads are repeated or interpolated; the
@@ -477,6 +554,12 @@ pub(crate) fn full_ledger(p: &Project, w: &Weather, cfg: &SubHourly, inp: &Ledge
         let per_minute = load_minutes(inp.load_w, k, cfg.interpolate_load);
         for g in 0..m { load.push(per_minute[g * per_step..(g + 1) * per_step].iter().sum::<f64>() / per_step as f64); }
     }
+    let stateless = p.storage_banks().next().is_none() && inp.ev_site.iter().chain(inp.ev_grid).all(|v| *v == 0.0);
+    let mut adaptive_note = None;
+    if cfg.adaptive {
+        if stateless { return adaptive_ledger(p, cfg, inp, hourly, &units, &load, &ratio, m); }
+        adaptive_note = Some("The adaptive step needs a plant without batteries or vehicles (they carry state from step to step); the uniform step was used.".to_string());
+    }
     let repeat_u32 = |v: &[u32]| -> Vec<u32> { (0..steps).map(|i| v[i / m]).collect() };
     let repeat_f32 = |v: &[f32]| -> Vec<f32> { if v.is_empty() { vec![] } else { (0..steps).map(|i| v.get(i / m).copied().unwrap_or(0.0)).collect() } };
     let (local, ev_site, ev_grid, ambient) = (repeat_u32(inp.local_hour), repeat_f32(inp.ev_site), repeat_f32(inp.ev_grid), repeat_f32(inp.ambient_c));
@@ -495,8 +578,9 @@ pub(crate) fn full_ledger(p: &Project, w: &Weather, cfg: &SubHourly, inp: &Ledge
     let sub_totals = totals(&run.balance, d, peak(&run.flows.import), run.balance.max_abs_residual_wh * d);
     let mut notes = vec![
         format!("The complete grid-connected ledger was run at {} min steps with minute irradiance synthesised from the hourly values (seeded Markov model, hourly means preserved) and aggregated to hours; storage strategies, DC-coupled stages and the inverter and transformer models are those of the hourly run.", cfg.step_min),
-        "Not applied at the sub-hourly step: optimised (price-driven) dispatch, generator control, off-grid systems and an adaptive step (the step is uniform in the whole year).".into(),
+        "Not applied at the sub-hourly step: optimised (price-driven) dispatch, generator control and off-grid systems.".into(),
     ];
+    notes.extend(adaptive_note);
     if p.storage_banks().next().is_none() { notes.push("The project has no battery; the difference shows the effect of time resolution on clipping, inverter efficiency and self-consumption.".into()); }
     Ok(LedgerComparison {
         step_min: cfg.step_min,

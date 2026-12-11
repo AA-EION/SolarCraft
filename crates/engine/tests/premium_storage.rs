@@ -466,3 +466,40 @@ fn inverter_temperature_derating_limits_the_ac_output_by_hour() {
     // The ledger closes with the curve.
     assert!(hot.manifest.ledger_closure_error_kwh.abs() < 1e-6);
 }
+
+#[test]
+fn the_adaptive_step_refines_only_variable_hours_and_matches_the_uniform_step() {
+    let ledger = |adaptive: Option<f64>| {
+        let mut p = step_project(6.0, false, 5);
+        let mut cfg = serde_json::json!({"step_min": 5, "full_ledger": true});
+        if let Some(tol) = adaptive { cfg["adaptive"] = serde_json::json!(true); cfg["adaptive_tolerance_pct"] = serde_json::json!(tol); }
+        set(&mut p, "/simulation/sub_hourly", cfg);
+        let started = std::time::Instant::now();
+        let r = run(&p);
+        (r.sub_hourly.unwrap().ledger.unwrap(), started.elapsed().as_secs_f64())
+    };
+    let (uniform, _) = ledger(None);
+    // Zero tolerance refines every hour that varies at all: the same totals as the uniform step.
+    let (exact, _) = ledger(Some(0.0));
+    let close = |a: f64, b: f64, rel: f64| (a - b).abs() <= rel * b.abs().max(1.0);
+    for (a, b) in [(exact.sub_hourly.pv_kwh, uniform.sub_hourly.pv_kwh), (exact.sub_hourly.import_kwh, uniform.sub_hourly.import_kwh),
+        (exact.sub_hourly.export_kwh, uniform.sub_hourly.export_kwh), (exact.sub_hourly.clipped_kwh, uniform.sub_hourly.clipped_kwh)] {
+        assert!(close(a, b, 1e-6), "{a} {b}");
+    }
+    assert!((exact.sub_hourly.self_consumption_rate - uniform.sub_hourly.self_consumption_rate).abs() < 1e-6);
+    assert!((exact.sub_hourly.autarky - uniform.sub_hourly.autarky).abs() < 1e-6);
+    assert!(close(exact.sub_hourly.peak_import_kw, uniform.sub_hourly.peak_import_kw, 1e-6));
+    let sum = |v: &[f32]| v.iter().map(|x| f64::from(*x)).sum::<f64>() / 1000.0;
+    assert!(close(sum(&exact.aggregated.export_wh), uniform.sub_hourly.export_kwh, 1e-4));
+    // A 2 % tolerance leaves steady hours hourly and stays within 0.1 % of the uniform energy totals.
+    let (loose, _) = ledger(Some(2.0));
+    let count = |l: &solarcraft_engine::subhourly::LedgerComparison| l.notes[0].split(' ').nth(2).and_then(|x| x.parse::<usize>().ok()).unwrap();
+    assert!(count(&loose) < count(&exact), "{} {}", loose.notes[0], exact.notes[0]);
+    assert!(close(loose.sub_hourly.pv_kwh, uniform.sub_hourly.pv_kwh, 1e-3));
+    assert!(close(loose.sub_hourly.export_kwh, uniform.sub_hourly.export_kwh, 1e-3));
+    // With a battery the uniform step is used and the reason is noted.
+    let mut b = grid_battery(6.0);
+    set(&mut b, "/simulation/sub_hourly", serde_json::json!({"step_min": 15, "full_ledger": true, "adaptive": true}));
+    let l = run(&b).sub_hourly.unwrap().ledger.unwrap();
+    assert!(l.notes.iter().any(|n| n.contains("uniform step was used")));
+}

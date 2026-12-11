@@ -176,14 +176,24 @@ pub struct SubHourly {
     /// compare it with the hourly run (SIM-011). Not available with optimised (price-driven) dispatch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_ledger: bool,
+    /// Adaptive step for the full ledger: only hours whose irradiance or load varies within the
+    /// hour by more than `adaptive_tolerance_pct` run at `step_min`; the others keep the hourly
+    /// result. Plants without batteries or vehicles only (they carry no state between steps).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive: bool,
+    #[serde(default = "d_adaptive_tolerance")]
+    pub adaptive_tolerance_pct: f64,
 }
 
-impl Default for SubHourly { fn default() -> Self { Self { step_min: 1, seed: 1, dwell_min: 6.0, interpolate_load: false, full_ledger: false } } }
+fn d_adaptive_tolerance() -> f64 { 2.0 }
+
+impl Default for SubHourly { fn default() -> Self { Self { step_min: 1, seed: 1, dwell_min: 6.0, interpolate_load: false, full_ledger: false, adaptive: false, adaptive_tolerance_pct: 2.0 } } }
 
 impl SubHourly {
     pub fn validate(&self) -> Result<(), String> {
         if self.step_min == 0 || self.step_min > 30 || 60 % self.step_min != 0 { return Err("The sub-hourly step must divide 60 minutes and be at most 30 minutes (1, 2, 3, 5, 6, 10, 12, 15, 20 or 30).".into()); }
         if !self.dwell_min.is_finite() || !(1.0..=60.0).contains(&self.dwell_min) { return Err("The cloud dwell time must be between 1 and 60 minutes.".into()); }
+        if !self.adaptive_tolerance_pct.is_finite() || !(0.0..=100.0).contains(&self.adaptive_tolerance_pct) { return Err("The adaptive step tolerance must be between 0 and 100 %.".into()); }
         Ok(())
     }
 }
