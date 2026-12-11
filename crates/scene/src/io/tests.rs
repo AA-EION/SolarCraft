@@ -351,3 +351,19 @@ fn dxf_sheet_renders_as_an_svg_figure_with_frame_dimensions_and_modules() {
     assert_eq!(svg, dxf::sheet_svg(&s, &opts).unwrap(), "deterministic");
     assert!(dxf::sheet_svg(&Scene::new(Georef::default()), &opts).is_err());
 }
+
+#[test]
+fn binary_dxf_from_another_writer_reads_like_ascii() {
+    // Fixtures written by ezdxf (R12 with one-byte codes, R2010 with two-byte codes): a sloped
+    // 3DFACE on layer ROOF and a closed 10 x 6 m outline with thickness 4 m on layer HOUSE.
+    for (name, bytes) in [("binary-r12.dxf", &include_bytes!("../../fixtures/binary-r12.dxf")[..]), ("binary-r2010.dxf", &include_bytes!("../../fixtures/binary-r2010.dxf")[..])] {
+        let imp = import(bytes, Format::Dxf, name, &serde_json::json!({}), &no_files).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let roof = imp.objects.iter().find(|o| o.id == "ROOF").unwrap_or_else(|| panic!("{name}: no ROOF in {:?}", imp.objects.iter().map(|o| &o.id).collect::<Vec<_>>()));
+        let Kind::Mesh { faces, .. } = &roof.kind else { panic!("{name}") };
+        assert_eq!(faces.len(), 1, "{name}");
+        assert!(faces[0].outer.iter().any(|p| (p[0] - 4.0).abs() < 1e-9 && (p[1] - 2.0).abs() < 1e-9 && (p[2] - 5.0).abs() < 1e-9), "{name}: {:?}", faces[0].outer);
+        let house = imp.objects.iter().find_map(|o| if let Kind::Building { eave_height, footprint, .. } = &o.kind { Some((*eave_height, footprint.len())) } else { None });
+        assert_eq!(house, Some((4.0, 4)), "{name}");
+        assert!(imp.fidelity.conversions.iter().any(|c| c.contains("binary DXF")), "{name}");
+    }
+}

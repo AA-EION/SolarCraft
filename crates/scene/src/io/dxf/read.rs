@@ -220,10 +220,15 @@ impl Ctx<'_> {
 }
 
 pub fn import(bytes: &[u8], name: &str, options: &Value) -> Result<Imported, String> {
+    if bytes.starts_with(super::binary::SENTINEL) {
+        let ascii = super::binary::to_ascii(bytes)?;
+        let mut imported = import(ascii.as_bytes(), name, options)?;
+        imported.fidelity.note("binary DXF read through its group-code table");
+        return Ok(imported);
+    }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 2 { return Err("empty DXF".into()); }
-    if text.starts_with("AutoCAD Binary DXF") { return Err("binary DXF is not supported; save as ASCII DXF".into()); }
     let pairs: Vec<(i32, &str)> = lines.as_chunks::<2>().0.iter().map(|c| (c[0].trim().parse().unwrap_or(-1), c[1].trim())).collect();
     let mut fid = Fidelity::new(Format::Dxf, "import");
     fid.axes = "x, y, z as in the drawing (z up)".into();

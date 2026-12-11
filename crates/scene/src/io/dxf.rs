@@ -159,5 +159,6 @@ fn export_with(s: &crate::Scene, sheet_options: Option<&SheetOptions>) -> Result
     Ok((w.s.into_bytes(), w.fid))
 }
 
+mod binary;
 mod read;
 pub use read::import;
