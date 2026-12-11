@@ -28,6 +28,8 @@ pub(crate) struct CellState {
     /// voltage of the optional RC element: `v_rc` in volts (positive in the discharge direction),
     /// `r1_pack` ohms and `tau_s` seconds; parallel strings of cells.
     r_scale: f64,
+    /// Multiplier of the cycle damage from the temperature model (1 without it).
+    ageing_scale: f64,
     parallel: f64,
     r1_pack: f64,
     tau_s: f64,
@@ -50,7 +52,7 @@ impl CellState {
         let parallel = (pack_ah / match model { CellModel::Ecm(ecm) => ecm.cell_capacity_ah, _ => 1.0 }).max(1.0);
         Self { model: model.clone(), e_cap, v_nom, y1: c * stored_wh, y2: (1.0 - c) * stored_wh, series, r_pack, pack_ah,
             last_soc: soc, anchor_soc: soc, direction: 0, damage: 0.0, last_total: stored_wh,
-            r_scale: 1.0, parallel, r1_pack: 0.0, tau_s: 0.0, v_rc: 0.0 }
+            r_scale: 1.0, ageing_scale: 1.0, parallel, r1_pack: 0.0, tau_s: 0.0, v_rc: 0.0 }
     }
 
     /// Add a first-order RC polarisation element (equivalent-circuit model only).
@@ -63,6 +65,8 @@ impl CellState {
     }
 
     pub(crate) fn set_resistance_scale(&mut self, scale: f64) { self.r_scale = scale; }
+    /// Cycle damage multiplier for the next hours (cell temperature effect).
+    pub(crate) fn set_ageing_scale(&mut self, scale: f64) { self.ageing_scale = scale; }
 
     /// Advance the polarisation voltage over a step of `step_h` hours at the mean net discharge power
     /// `net_discharge_w` of the step (negative while charging).
@@ -192,7 +196,7 @@ impl CellState {
         if self.direction == 0 { self.direction = dir; return; }
         if dir != self.direction {
             let depth = (self.last_soc - self.anchor_soc).abs();
-            if depth >= 0.01 { self.damage += 0.5 / lead.cycles_to_failure(depth); }
+            if depth >= 0.01 { self.damage += 0.5 * self.ageing_scale / lead.cycles_to_failure(depth); }
             self.anchor_soc = self.last_soc;
             self.direction = dir;
         }

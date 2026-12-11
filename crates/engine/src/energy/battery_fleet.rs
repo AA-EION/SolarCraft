@@ -138,6 +138,7 @@ impl<'a> Bank<'a> {
 
     fn finish(&mut self, hour: BankHour<'_>) -> f64 {
         self.state.throughput += hour.discharge_wh;
+        self.state.aged_throughput += hour.discharge_wh;
         let loss = self.state.dissipate(self.state.spec.self_discharge_pct_per_month / 100.0 / 730.0);
         self.state.cell_step();
         self.meter.record(hour.charge_wh, hour.grid_charge_wh, hour.discharge_wh, 100.0 * self.state.soc());

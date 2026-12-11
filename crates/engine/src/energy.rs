@@ -329,6 +329,8 @@ struct Batt<'a> {
     p_dis: f64,
     backup_recharging: bool,
     throughput: f64,
+    /// Discharge throughput weighted by the temperature's cycle ageing factor (equals `throughput` without it).
+    aged_throughput: f64,
     /// Optional cell-level model (lead-acid KiBaM or Peukert, equivalent circuit); `None` keeps the energy bucket.
     cell: Option<crate::cellstate::CellState>,
     /// Optional temperature, calendar-ageing and RC options (STO-003).
@@ -368,7 +370,7 @@ impl<'a> Batt<'a> {
         let cell = match (cell, effects.as_ref().and_then(|e| e.rc.as_ref())) { (Some(c), Some(rc)) => Some(c.with_rc(rc)), (c, _) => c };
         Self { r_pack, v_pack, st, spec, acc, e_cap, floor, eta_cell,
             p_ch: spec.p_charge_max_kw * 1000.0 * units, p_dis: spec.p_discharge_max_kw * 1000.0 * units,
-            backup_recharging: false, throughput: 0.0, cell, r_scale: 1.0,
+            backup_recharging: false, throughput: 0.0, aged_throughput: 0.0, cell, r_scale: 1.0,
             fx: effects.map(|cfg| Fx { t_c: cfg.thermal.as_ref().map_or(25.0, |t| t.reference_c), cfg, started: false, t_sum: 0.0, t_min: f64::INFINITY, t_max: f64::NEG_INFINITY, steps: 0, calendar_fade_pct: 0.0 }) }
     }
 
@@ -400,7 +402,9 @@ impl<'a> Batt<'a> {
 
     fn remaining_capacity_pct(&self) -> f64 {
         if let Some(cell) = &self.cell { return cell.remaining_capacity_pct() - self.fx.as_ref().map_or(0.0, |fx| fx.calendar_fade_pct); }
-        100.0 * (1.0 - 0.2 * self.full_cycles() / self.spec.cycle_life.max(1.0)) - self.fx.as_ref().map_or(0.0, |fx| fx.calendar_fade_pct)
+        let usable: f64 = self.acc.cap.iter().sum();
+        let aged_cycles = if usable > 0.0 { self.aged_throughput / usable } else { 0.0 };
+        100.0 * (1.0 - 0.2 * aged_cycles / self.spec.cycle_life.max(1.0)) - self.fx.as_ref().map_or(0.0, |fx| fx.calendar_fade_pct)
     }
 
     fn soc(&self) -> f64 { (self.floor + self.acc.total()) / self.e_cap }
@@ -411,8 +415,13 @@ impl<'a> Batt<'a> {
         self.cell.as_ref().map_or(base, |cell| cell.charge_limit(self.soc(), base))
     }
     fn ch_limit_base(&self) -> f64 {
-        if self.st.model == BatteryModel::Detailed { let x = self.window_pos(); if x > 0.9 { return self.p_ch * (0.2 + 0.8 * (1.0 - x) / 0.1); } }
-        self.p_ch
+        let cold = self.thermal().map_or(1.0, |(node, t)| node.charge_factor(t));
+        if self.st.model == BatteryModel::Detailed { let x = self.window_pos(); if x > 0.9 { return cold * self.p_ch * (0.2 + 0.8 * (1.0 - x) / 0.1); } }
+        cold * self.p_ch
+    }
+    /// The thermal node and the present cell temperature, when the temperature model is on.
+    fn thermal(&self) -> Option<(&solarcraft_model::cellmodel::ThermalNode, f64)> {
+        self.fx.as_ref().and_then(|fx| fx.cfg.thermal.as_ref().map(|t| (t, fx.t_c)))
     }
     /// Cell-side efficiency at a power (W): round-trip share, minus I²R loss in the detailed model.
     /// Cell-side efficiency of a charge or a discharge at a power. With a cell model they depend on
@@ -1101,6 +1110,9 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             }
             sd += bt.dissipate(self_dis_per_h);
             bt.throughput += single_discharge;
+            let ageing = bt.thermal().map_or(1.0, |(node, t)| node.cycle_ageing_factor(t));
+            bt.aged_throughput += single_discharge * ageing;
+            if let Some(cell) = bt.cell.as_mut() { cell.set_ageing_scale(ageing); }
             bt.cell_step();
             if bt.fx.is_some() {
                 let ambient = ev_ambient.get(k).map(|t| f64::from(*t));

@@ -178,7 +178,24 @@ pub struct ThermalNode {
     /// Resistance multiplier per 10 K of cooling (Li-ion 1.3-2.2). Applies to the detailed and the equivalent-circuit models.
     #[serde(default = "d_q10")]
     pub resistance_factor_per_10k: f64,
+    /// Cold charge acceptance: full charge power at or above this cell temperature, C (Li-ion 5-15).
+    /// Set together with `charge_stop_below_c`; both absent means no derating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_full_above_c: Option<f64>,
+    /// No charging at or below this cell temperature, C (Li-ion 0; lead-acid -20). Linear between the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_stop_below_c: Option<f64>,
+    /// Cycle ageing multiplier per 10 K below the reference temperature (1 = none; Li-ion 1.2-2 from lithium plating).
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub cycle_ageing_factor_per_10k_cold: f64,
+    /// Cycle ageing multiplier per 10 K above the reference temperature (1 = none; Li-ion 1.3-2).
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub cycle_ageing_factor_per_10k_hot: f64,
 }
+
+fn d_one() -> f64 { 1.0 }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_one(v: &f64) -> bool { *v == 1.0 }
 
 fn d_cap_slope() -> f64 { 0.5 }
 fn d_q10() -> f64 { 1.6 }
@@ -188,6 +205,26 @@ impl ThermalNode {
         (0.0..=50.0).contains(&self.r_th_k_per_kw) && (0.1..=200.0).contains(&self.tau_h) && (-20.0..=40.0).contains(&self.ambient_offset_k)
             && (0.0..=40.0).contains(&self.reference_c) && (0.0..=2.0).contains(&self.capacity_pct_per_k_below_ref)
             && (1.0..=4.0).contains(&self.resistance_factor_per_10k)
+            && match (self.charge_full_above_c, self.charge_stop_below_c) {
+                (None, None) => true,
+                (Some(full), Some(stop)) => (-40.0..=40.0).contains(&stop) && stop < full && full <= 45.0,
+                _ => false,
+            }
+            && (1.0..=4.0).contains(&self.cycle_ageing_factor_per_10k_cold) && (1.0..=4.0).contains(&self.cycle_ageing_factor_per_10k_hot)
+    }
+
+    /// Fraction of the charge power the cells accept at a cell temperature (1 without cold derating).
+    pub fn charge_factor(&self, t_c: f64) -> f64 {
+        match (self.charge_full_above_c, self.charge_stop_below_c) {
+            (Some(full), Some(stop)) if full > stop => ((t_c - stop) / (full - stop)).clamp(0.0, 1.0),
+            _ => 1.0,
+        }
+    }
+
+    /// Cycle ageing multiplier at a cell temperature (1 at the reference temperature).
+    pub fn cycle_ageing_factor(&self, t_c: f64) -> f64 {
+        let dt = t_c - self.reference_c;
+        if dt < 0.0 { self.cycle_ageing_factor_per_10k_cold.powf(-dt / 10.0) } else { self.cycle_ageing_factor_per_10k_hot.powf(dt / 10.0) }.min(20.0)
     }
 
     /// Usable-capacity factor (0..1) at a cell temperature.

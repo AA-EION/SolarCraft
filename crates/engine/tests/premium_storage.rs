@@ -110,7 +110,7 @@ fn several_charge_controllers_share_the_battery_and_a_dc_bus_converter_limits_th
 fn effects(thermal: Option<ThermalNode>, calendar: Option<CalendarAgeing>) -> BatteryEffects { BatteryEffects { thermal, calendar, rc: None } }
 
 fn thermal(slope: f64) -> ThermalNode {
-    ThermalNode { r_th_k_per_kw: 0.0, tau_h: 1.0, ambient_offset_k: 0.0, reference_c: 25.0, capacity_pct_per_k_below_ref: slope, resistance_factor_per_10k: 1.6 }
+    ThermalNode { r_th_k_per_kw: 0.0, tau_h: 1.0, ambient_offset_k: 0.0, reference_c: 25.0, capacity_pct_per_k_below_ref: slope, resistance_factor_per_10k: 1.6, charge_full_above_c: None, charge_stop_below_c: None, cycle_ageing_factor_per_10k_cold: 1.0, cycle_ageing_factor_per_10k_hot: 1.0 }
 }
 
 #[test]
@@ -356,4 +356,45 @@ fn an_off_grid_system_gets_a_lifetime_table_with_unserved_load_fuel_and_battery_
     assert!(t.years[7].generator_fuel >= t.years[0].generator_fuel && t.years[7].pv_kwh < t.years[0].pv_kwh);
     assert!(t.years[7].battery_capacity_pct.unwrap() < t.years[0].battery_capacity_pct.unwrap());
     assert!(t.years[7].unserved_kwh >= t.years[0].unserved_kwh);
+}
+
+#[test]
+fn cold_cells_accept_less_charge_power() {
+    let mut inv = flat_inverter(10.0);
+    inv.start_power_w = None;
+    let mut p = storage_project();
+    p.storage.as_mut().unwrap().initial_soc_pct = 0.0;
+    let mut node = thermal(0.0);
+    (node.charge_full_above_c, node.charge_stop_below_c) = (Some(10.0), Some(0.0));
+    assert!(node.valid() && (node.charge_factor(5.0) - 0.5).abs() < 1e-12 && node.charge_factor(-3.0) == 0.0 && node.charge_factor(12.0) == 1.0);
+    p.storage.as_mut().unwrap().strategy.effects = Some(effects(Some(node), None));
+    let run = |ambient: f32| dispatch_with_ambient(&p, &[unit("pv", &inv, vec![4000.0])], &[0.0], &[12], 1.0, &[ambient]).unwrap();
+    // 5 kW charge limit: 4 kW of PV is stored at 25 C, half the limit (2.5 kW) at 5 C, nothing below 0 C.
+    assert!((f64::from(run(25.0).flows.soc_pct[0]) - 40.0).abs() < 1e-3);
+    assert!((f64::from(run(5.0).flows.soc_pct[0]) - 25.0).abs() < 1e-3);
+    let frozen = run(-5.0);
+    assert!(f64::from(frozen.flows.soc_pct[0]).abs() < 1e-3 && (f64::from(frozen.flows.export[0]) - 4000.0).abs() < 1e-3);
+    assert!(frozen.balance.max_abs_residual_wh < 1e-6);
+    // Half-set derating is invalid.
+    let mut half = thermal(0.0);
+    half.charge_full_above_c = Some(10.0);
+    assert!(!half.valid());
+}
+
+#[test]
+fn hot_or_cold_cells_age_faster_per_cycle() {
+    let mut node = thermal(0.0);
+    (node.cycle_ageing_factor_per_10k_cold, node.cycle_ageing_factor_per_10k_hot) = (1.5, 2.0);
+    assert!((node.cycle_ageing_factor(35.0) - 2.0).abs() < 1e-12 && (node.cycle_ageing_factor(15.0) - 1.5).abs() < 1e-12 && node.cycle_ageing_factor(25.0) == 1.0);
+    let mut p = storage_project();
+    p.storage.as_mut().unwrap().strategy.effects = Some(effects(Some(node), None));
+    let hours: Vec<u32> = (0..10).collect();
+    let fade = |ambient: f32| { let r = dispatch_with_ambient(&p, &[], &[1000.0; 10], &hours, 1.0, &[ambient; 10]).unwrap(); (100.0 - r.balance.battery_capacity_after_pct, r.balance.battery_full_cycles) };
+    let (warm, warm_cycles) = fade(25.0);
+    let (hot, hot_cycles) = fade(35.0);
+    let (cold, _) = fade(15.0);
+    // One full cycle of 6000 at 20 % end-of-life fade; the reported cycle count is unchanged.
+    assert!((warm - 0.2 * 100.0 / 6000.0).abs() < 1e-9, "{warm}");
+    assert!((hot / warm - 2.0).abs() < 1e-6 && (cold / warm - 1.5).abs() < 1e-6, "{hot} {cold} {warm}");
+    assert!((hot_cycles - warm_cycles).abs() < 1e-12);
 }
