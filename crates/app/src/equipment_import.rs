@@ -26,7 +26,7 @@
 //! # Not supported (reported as `ignored_keys`, never silently dropped)
 //! Module: `RelEffic*` (relative efficiency at 200..800 W/m2; kept verbatim in `unverified`
 //! because the file carries no low-light voltages, so no `low_light` point is invented),
-//! IAM (kept verbatim in `unverified.iam`; the simulation uses its own IAM), shading
+//! IAM (a user profile or ASHRAE `b0` becomes the module's incidence angle model; the raw block stays in `unverified.iam`), shading
 //! factors, `Rp_*`/`RSerie`/`Gamma`/`muGamma` model parameters, price and stock data, thermal
 //! `Absorption`, UL/IEC test dates, remarks. Inverter: `TPNom`/`TPMax` temperature derating
 //! (kept verbatim), auxiliary losses `Aux_Loss`, stand-alone and battery keys, threshold
@@ -210,11 +210,35 @@ fn module_json<'a>(root: &'a Block, file: &str) -> Result<(Value, Reader<'a>)> {
         m.insert("mode".into(), json!(mode));
         if let Some(profile) = iam.children.iter().find(|c| c.kind.to_ascii_lowercase().contains("profile")) { m.insert("points_deg_iam".into(), json!(pairs(profile))); }
         for k in ["bo", "b0", "Param"] { if let Some(v) = iam.find(k).and_then(num) { m.insert("ashrae_b0".into(), json!(v)); } }
+        match pan_iam_model(&m) {
+            Ok(Some(model)) => { o.insert("iam".into(), serde_json::to_value(model).map_err(|error| e("EQUIPMENT_IMPORT", error))?); }
+            Ok(None) => {}
+            Err(reason) => r.warn(format!("IAM {mode}: {reason}; the simulation uses the project's incidence angle model")),
+        }
         un.insert("iam".into(), Value::Object(m));
         for k in ["IAMMode", "IAMProfile", "bo", "b0", "Param"] { r.used.borrow_mut().insert(k.to_ascii_lowercase()); }
     }
     if !un.is_empty() { o.insert("unverified".into(), Value::Object(un)); }
     Ok((rec, r))
+}
+
+/// The module's incidence angle model from a PAN `pvIAM` block: a user profile
+/// becomes a table (points at 90° and beyond are dropped, since the table falls
+/// linearly to zero there) and an ASHRAE mode its `b0`. Other modes keep the
+/// project's model.
+fn pan_iam_model(iam: &Map<String, Value>) -> std::result::Result<Option<solarcraft_model::IamModel>, String> {
+    let mode = iam.get("mode").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let model = if let Some(points) = iam.get("points_deg_iam").and_then(Value::as_array).filter(|_| mode.contains("profile")) {
+        let mut points: Vec<(f64, f64)> = points.iter().filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
+            .filter(|(angle, _)| *angle < 90.0).collect();
+        if points.first().is_some_and(|(angle, _)| *angle > 0.0) { points.insert(0, (0.0, points[0].1)); }
+        solarcraft_model::IamModel::Table { angles: points.iter().map(|p| p.0).collect(), values: points.iter().map(|p| p.1).collect() }
+    } else if let Some(b0) = iam.get("ashrae_b0").and_then(Value::as_f64).filter(|_| mode.contains("ashrae")) {
+        solarcraft_model::IamModel::Ashrae { b0 }
+    } else {
+        return Ok(None);
+    };
+    model.validate().map(|()| Some(model))
 }
 
 fn inverter_json<'a>(root: &'a Block, file: &str) -> Result<(Value, Reader<'a>)> {
@@ -518,6 +542,7 @@ End of PVObject pvGInverter
         assert!(r["model_params"]["fit_acceptable"].as_bool().unwrap(), "{}", r["model_params"]);
         assert_eq!(r["unverified"]["iam"]["points_deg_iam"].as_array().unwrap().len(), 5);
         assert_eq!(r["unverified"]["iam"]["points_deg_iam"][2], json!([50.0, 0.985]));
+        assert_eq!(r["iam"], json!({"type": "table", "angles": [0.0, 30.0, 50.0, 70.0], "values": [1.0, 1.0, 0.985, 0.93]}));
         assert_eq!(r["unverified"]["pan_relative_efficiency_pct"]["200"], 97.8);
         assert!(r["low_light"].is_null(), "no low-light point is invented");
         assert_eq!(i.encoding, "utf-8");
