@@ -634,6 +634,28 @@ fn two_dc_hybrids_without_ac_group_keep_distinct_limits_soc_and_signed_flow() {
 }
 
 #[test]
+fn two_dc_hybrids_book_the_start_threshold_when_asked() {
+    use solarcraft_engine::energy::{dispatch, UnitInput};
+    let (mut p, west_spec, mut east_spec) = two_dc_banks_fixture();
+    east_spec.start_power_w = Some(100.0);
+    for bank in p.storage.iter_mut().chain(&mut p.additional_storage) {
+        bank.initial_soc_pct = 100.0;
+    }
+    let units = [
+        UnitInput { id: "west", spec: &west_spec, dc_w: vec![3000.0, 3000.0], v_dc: vec![350.0; 2] },
+        UnitInput { id: "east", spec: &east_spec, dc_w: vec![50.0, 2000.0], v_dc: vec![350.0; 2] },
+    ];
+    let run = |p: &solarcraft_model::Project| dispatch(p, &units, &[0.0, 0.0], &[12, 13], 1.0).unwrap();
+    let plain = run(&p);
+    assert!((plain.balance.clipped_kwh - 0.050).abs() < 1e-9 && plain.balance.inverter_threshold_kwh == 0.0, "{}", plain.balance.clipped_kwh);
+    p.plant_extras.inverter_threshold_loss = true;
+    let booked = run(&p);
+    assert!((booked.balance.inverter_threshold_kwh - 0.050).abs() < 1e-9 && booked.balance.clipped_kwh.abs() < 1e-9);
+    assert_eq!(booked.flows.export, plain.flows.export);
+    assert!(booked.balance.max_abs_residual_wh < 1e-6);
+}
+
+#[test]
 fn two_dc_hybrids_follow_the_shared_export_limit_in_every_hour() {
     use solarcraft_engine::energy::{dispatch, UnitInput};
     let (mut p, west_spec, east_spec) = two_dc_banks_fixture();

@@ -908,6 +908,7 @@ pub(crate) fn dispatch_bus(p: &Project, units: &[UnitInput], load_w: &[f64], loc
             dis_out += step.discharge;
             to_grid += step.export;
             clipped += step.clipped;
+            if threshold_booking { threshold += step.threshold; }
             inv_loss += step.inverter_loss;
             ac_bus_loss += step.bus_loss;
             ac_cable_loss += step.cable_loss;

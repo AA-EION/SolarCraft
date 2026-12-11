@@ -62,6 +62,8 @@ pub(super) struct DcHour {
     pub idle: f64,
     pub reverse: f64,
     pub clipped: f64,
+    /// DC input below a unit's start threshold (part of `clipped`).
+    pub threshold: f64,
     pub inverter_loss: f64,
     pub bus_loss: f64,
     pub cable_loss: f64,
@@ -268,6 +270,7 @@ impl<'a> DcFleet<'a> {
             result.ac += out.bus;
             result.idle += out.idle;
             result.clipped += (hour.dc_input() - out.dc_used).max(0.0);
+            result.threshold += super::below_threshold(unit.spec, hour.dc_input());
             result.inverter_loss += out.dc_used - out.ac;
             result.bus_loss += out.ac - out.bus;
             result.cable_loss += out.wire;
