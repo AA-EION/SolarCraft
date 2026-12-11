@@ -1130,12 +1130,11 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                     (solarcraft_model::plant::LoadProfile::Series { step_minutes, .. }, Some(s)) => Some(finance::subhourly_demand::Native { kwh: s, step_minutes: *step_minutes }),
                     _ => None,
                 };
-                if tariff.net_metering.is_none() {
-                    if let Some(interval) = finance::subhourly_demand::interval_for(tariff, native) {
-                        let native = native.unwrap();
-                        finance::subhourly_demand::rebill(tariff, &mut without, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &load_f32, &load_f32));
-                        finance::subhourly_demand::rebill(tariff, &mut with, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &en.flows.load, &en.flows.import));
-                    }
+                // Net-metering bills take demand from the same monthly import peaks, so the rebill applies to them too.
+                if let Some(interval) = finance::subhourly_demand::interval_for(tariff, native) {
+                    let native = native.unwrap();
+                    finance::subhourly_demand::rebill(tariff, &mut without, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &load_f32, &load_f32));
+                    finance::subhourly_demand::rebill(tariff, &mut with, &finance::subhourly_demand::monthly_peaks(interval, native, &schedule_hour, &en.flows.load, &en.flows.import));
                 }
                 (without, with, vec![])
             } else {
@@ -1147,7 +1146,14 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 ].into_iter().chain(hourly.consumer_loads.iter().map(|load| Demand {
                     consumer: Consumer::Custom(load.id.clone()), actual: &load.wh, reference: &load.wh,
                 })).collect();
-                finance::consumers::bills(tariff, &demands, &en.flows, &load_f32, &schedule_hour)
+                // The metered base load stays on the site meter, so its 15 or 30-minute peaks bill that meter (ECO-003).
+                let native = match (&p.loads.profile, load_series) {
+                    (solarcraft_model::plant::LoadProfile::Series { step_minutes, .. }, Some(s)) => Some(finance::subhourly_demand::Native { kwh: s, step_minutes: *step_minutes }),
+                    _ => None,
+                };
+                let interval = finance::subhourly_demand::interval_for(tariff, native);
+                let peaks = |load: &[f32], import: &[f32]| finance::subhourly_demand::monthly_peaks(interval.unwrap_or(60), native.unwrap(), &schedule_hour, load, import);
+                finance::consumers::bills_with_site_demand(tariff, &demands, &en.flows, &load_f32, &schedule_hour, interval.map(|_| &peaks as finance::consumers::SitePeaks<'_>))
             }
         };
         let mut tariff = p.tariff.for_run(annual_load_kwh, dc_kwp);
@@ -1158,9 +1164,9 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
                 (solarcraft_model::plant::LoadProfile::Series { step_minutes, .. }, Some(s)) => Some(finance::subhourly_demand::Native { kwh: s, step_minutes: *step_minutes }),
                 _ => None,
             };
-            if tariff.net_metering.is_some() || !tariff.consumer_rates.is_empty() || finance::subhourly_demand::interval_for(&tariff, native).is_none() {
+            if finance::subhourly_demand::interval_for(&tariff, native).is_none() {
                 warnings.push(Note { code: "DEMAND_INTERVAL_HOURLY".into(), subject: String::new(), value: 0.0,
-                    text: "The demand interval needs an imported base-load series at least that fine and no net-metering terms or separate consumer meters. Demand is billed on the hourly import.".into() });
+                    text: "The demand interval needs an imported base-load series at least that fine. Demand is billed on the hourly import.".into() });
             }
         }
         let (without, with, consumers) = price(&tariff);

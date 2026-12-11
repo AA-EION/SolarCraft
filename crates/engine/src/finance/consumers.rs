@@ -52,12 +52,29 @@ pub(crate) fn production<'a>(tariff: &Tariff, flows: &'a Flows) -> &'a [f32] {
 
 /// Allocate common-bus grid energy to consumers by concurrent requested load.
 /// Any import outside the load ledger, including grid battery charging, stays on the site bill.
+#[cfg(test)]
 pub(crate) fn bills(
     tariff: &Tariff,
     demands: &[Demand<'_>],
     flows: &Flows,
     reference: &[f32],
     hours: &[u32],
+) -> (Bill, Bill, Vec<ConsumerBill>) {
+    bills_with_site_demand(tariff, demands, flows, reference, hours, None)
+}
+
+/// Monthly peak demand (kW) of the site meter from its hourly load and import (Wh).
+pub(crate) type SitePeaks<'a> = &'a dyn Fn(&[f32], &[f32]) -> [f64; 12];
+
+/// [`bills`] with the site meter's demand and capacity charges taken from `site_peaks` (for
+/// example the 15-minute peaks of a metered base load, which stays on the site meter).
+pub(crate) fn bills_with_site_demand(
+    tariff: &Tariff,
+    demands: &[Demand<'_>],
+    flows: &Flows,
+    reference: &[f32],
+    hours: &[u32],
+    site_peaks: Option<SitePeaks<'_>>,
 ) -> (Bill, Bill, Vec<ConsumerBill>) {
     let mut remainder = flows.import.clone();
     let mut export_remainder = flows.export.clone();
@@ -114,6 +131,10 @@ pub(crate) fn bills(
     let mut without = bill(tariff, &reference_remainder, &no_exports, hours);
     let site_production: Vec<_> = production(tariff, flows).iter().map(|&wh| wh * (1.0 - assigned_fraction)).collect();
     let mut with = bill_with_meter_basis(tariff, &remainder, &export_remainder, hours, &site_production, &load_remainder);
+    if let Some(peaks) = site_peaks {
+        super::subhourly_demand::rebill(tariff, &mut without, &peaks(&reference_remainder, &reference_remainder));
+        super::subhourly_demand::rebill(tariff, &mut with, &peaks(&load_remainder, &remainder));
+    }
     if !meters.is_empty() {
         let site = ConsumerBill {
             consumer: None, name: tariff.name.clone(), bill_without: without.clone(), bill_with: with.clone(),
