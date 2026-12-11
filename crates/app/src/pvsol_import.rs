@@ -1154,7 +1154,7 @@ fn member(archive: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str, limit: u64) -> 
 
 /// Orientation of racked modules on a flat roof drawn in a 2D roof layout.
 #[derive(Debug, PartialEq)]
-struct FlatRoofRack { area: String, tilt_deg: f64, azimuth_deg: f64 }
+struct FlatRoofRack { area: String, tilt_deg: f64, azimuth_deg: f64, rows: Option<solarcraft_model::RowShading> }
 
 /// PV*SOL simulates a module area laid out as racked rows on a flat roof
 /// (`AnlagenArt` 3) with the layout's racking angle and azimuth, which can
@@ -1169,13 +1169,43 @@ fn read_flat_roof_rack(bytes: &[u8]) -> Option<FlatRoofRack> {
     let module = path_node(root, &["ReferencePVModule"])?;
     let tilt_deg = number::<f64>(module, &["Aufstaenderungswinkel"]).filter(|v| *v > 0.0 && *v <= 90.0)?;
     let azimuth_deg = number::<f64>(module, &["Azimut"]).filter(|v| v.is_finite() && (-360.0..=360.0).contains(v))?.rem_euclid(360.0);
-    Some(FlatRoofRack { area: value(project, &["ModulflaechenName"])?.to_owned(), tilt_deg, azimuth_deg })
+    let rows = flat_roof_rows(root, module, tilt_deg);
+    Some(FlatRoofRack { area: value(project, &["ModulflaechenName"])?.to_owned(), tilt_deg, azimuth_deg, rows })
+}
+
+/// The rack rows of a flat-roof layout: landscape fields (`IsHorizontal`) put
+/// the module width along the slope, portrait fields its height, and
+/// `AbstandModuleY` is the clear gap between the rows' footprints. Fields
+/// that disagree give no single geometry, so none is read.
+fn flat_roof_rows(root: Node<'_, '_>, module: Node<'_, '_>, tilt_deg: f64) -> Option<solarcraft_model::RowShading> {
+    let size = |tag| number::<f64>(module, &[tag]).filter(|v| v.is_finite() && *v > 0.0);
+    let (width, height) = (size("Width")?, size("Height")?);
+    let mut fields = children(root, "AllocationField")
+        .filter(|field| children(*field, "AllocationFieldItems").next().is_some())
+        .map(|field| {
+            let slant = match value(field, &["IsHorizontal"])? { "True" => width, "False" => height, _ => return None };
+            let gap = number::<f64>(field, &["AbstandModuleY"]).filter(|v| v.is_finite() && *v >= 0.0)?;
+            Some((slant, gap))
+        });
+    let (slant, gap) = fields.next()??;
+    for field in fields {
+        let (s, g) = field?;
+        if (s - slant).abs() > 1e-6 || (g - gap).abs() > 1e-6 { return None; }
+    }
+    let rows = solarcraft_model::RowShading { slant_width_m: slant, row_pitch_m: slant * tilt_deg.to_radians().cos() + gap,
+        electrical: Default::default() };
+    (gap > 0.0 && rows.valid(tilt_deg)).then_some(rows)
 }
 
 fn apply_flat_roof_rack(project: &mut Project, rack: &FlatRoofRack, warnings: &mut Vec<String>) {
     let mut matches = project.arrays.iter_mut().filter(|array| array.name.value == rack.area);
     let (Some(array), None) = (matches.next(), matches.next()) else { return };
     if array.tracking.is_some() || array.archived_shading.is_some() { return; }
+    if let Some(rows) = rack.rows {
+        array.row_shading = Some(rows);
+        warnings.push(format!("{}: the flat-roof layout's rack rows (slant {:.3} m, pitch {:.3} m) shade each other; row-to-row shading applies.",
+            rack.area, rows.slant_width_m, rows.row_pitch_m));
+    }
     let (tilt, azimuth) = (array.tilt.value, array.azimuth.value);
     if (tilt - rack.tilt_deg).abs() < 1e-6 && (azimuth - rack.azimuth_deg).abs() < 1e-6 { return; }
     array.tilt = Field::user(rack.tilt_deg);
@@ -1187,13 +1217,26 @@ fn apply_flat_roof_rack(project: &mut Project, rack: &FlatRoofRack, warnings: &m
 #[cfg(test)]
 #[test]
 fn flat_roof_rack_reads_racking_angle_and_azimuth() {
-    let xml = |kind: u8, roof: &str| format!("<Roof2D><ReferencePVModule><Azimut> 1.70000000000000E+0002</Azimut>\
-        <Neigung> 2.0E+0001</Neigung><Aufstaenderungswinkel> 2.00000000000000E+0001</Aufstaenderungswinkel></ReferencePVModule>\
+    let field = |horizontal: &str, gap: &str| format!("<AllocationField><RoofItem><Name>Area</Name></RoofItem>\
+        <AllocationFieldItems><Point><X>0</X><Y>0</Y></Point></AllocationFieldItems>\
+        <IsHorizontal>{horizontal}</IsHorizontal><AbstandModuleY> {gap}</AbstandModuleY><AbstandModuleX>0.02</AbstandModuleX></AllocationField>");
+    let xml = |kind: u8, roof: &str, fields: &str| format!("<Roof2D><ReferencePVModule><Azimut> 1.70000000000000E+0002</Azimut>\
+        <Neigung> 2.0E+0001</Neigung><Height>1.675</Height><Width>1.001</Width>\
+        <Aufstaenderungswinkel> 2.00000000000000E+0001</Aufstaenderungswinkel></ReferencePVModule>{fields}\
         <Projektdaten><AnlagenArt>{kind}</AnlagenArt><DachNeigung>{roof}</DachNeigung><ModulflaechenName>Module area 1</ModulflaechenName></Projektdaten></Roof2D>");
-    assert_eq!(read_flat_roof_rack(xml(3, " 0.0E+0000").as_bytes()),
-        Some(FlatRoofRack { area: "Module area 1".into(), tilt_deg: 20.0, azimuth_deg: 170.0 }));
-    assert_eq!(read_flat_roof_rack(xml(0, "0").as_bytes()), None);
-    assert_eq!(read_flat_roof_rack(xml(3, "30").as_bytes()), None);
+    let rack = |rows| Some(FlatRoofRack { area: "Module area 1".into(), tilt_deg: 20.0, azimuth_deg: 170.0, rows });
+    assert_eq!(read_flat_roof_rack(xml(3, " 0.0E+0000", "").as_bytes()), rack(None));
+    assert_eq!(read_flat_roof_rack(xml(0, "0", "").as_bytes()), None);
+    assert_eq!(read_flat_roof_rack(xml(3, "30", "").as_bytes()), None);
+    let landscape = field("True", "1.36600000000000E+0000");
+    let read = read_flat_roof_rack(xml(3, "0", &format!("{landscape}{landscape}")).as_bytes()).unwrap().rows.unwrap();
+    assert_eq!((read.slant_width_m, read.electrical), (1.001, solarcraft_model::RowShadeElectrical::Linear));
+    assert!((read.row_pitch_m - 2.3066).abs() < 1e-4, "{}", read.row_pitch_m);
+    let portrait = read_flat_roof_rack(xml(3, "0", &field("False", "2")).as_bytes()).unwrap().rows.unwrap();
+    assert!((portrait.slant_width_m - 1.675).abs() < 1e-12 && (portrait.row_pitch_m - (1.675 * 20f64.to_radians().cos() + 2.0)).abs() < 1e-12);
+    let mixed = format!("{landscape}{}", field("False", "1.366"));
+    assert_eq!(read_flat_roof_rack(xml(3, "0", &mixed).as_bytes()), rack(None));
+    assert_eq!(read_flat_roof_rack(xml(3, "0", &field("True", "0")).as_bytes()), rack(None));
 }
 
 fn electrical(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: &str, legacy_module_inputs: bool, warnings: &mut Vec<String>) -> Result<(u32, f64)> {
