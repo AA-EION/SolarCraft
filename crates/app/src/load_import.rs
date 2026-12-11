@@ -8,6 +8,66 @@ pub(crate) struct Series {
     pub local_year: Option<i32>,
     /// Set when the source was a 366-day leap year and 29 February was dropped or folded.
     pub leap: Option<LeapReport>,
+    /// Set when wall-clock timestamps with a daylight-saving period were moved to standard time.
+    pub dst: Option<DstReport>,
+}
+
+/// Wall-clock timestamps that skip one hour in spring and repeat one hour in autumn were read as
+/// daylight-saving time between the two changes and moved back one hour to standard time.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DstReport {
+    /// Source lines of the first interval after the spring change and of the repeated autumn interval.
+    pub spring_line: usize,
+    pub autumn_line: usize,
+    /// Intervals of the daylight-saving period carried across the year boundary (southern hemisphere).
+    pub wrapped_intervals: usize,
+}
+
+impl DstReport {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"spring_line": self.spring_line, "autumn_line": self.autumn_line, "wrapped_intervals": self.wrapped_intervals,
+            "note": "Local wall-clock times with daylight saving were moved to standard time (one hour back between the spring and autumn changes)."})
+    }
+}
+
+/// Move naive wall-clock timestamps with exactly one spring gap (one interval plus an hour) and
+/// one autumn repeat (one interval minus an hour) to standard time. Daylight time runs from the
+/// spring change to the repeat (northern hemisphere) or outside it (southern hemisphere).
+/// Intervals that land before the year start wrap to its end. Returns `None` for any other shape.
+fn dst_to_standard(times: &mut [(usize, NaiveDateTime)], values: &mut Vec<f64>, step: TimeDelta) -> Option<DstReport> {
+    let hour = TimeDelta::hours(1);
+    if step > hour || hour.num_minutes() % step.num_minutes() != 0 { return None; }
+    let mut spring = None;
+    let mut autumn = None;
+    for (i, pair) in times.windows(2).enumerate() {
+        let d = pair[1].1 - pair[0].1;
+        if d == step { continue; }
+        if d == step + hour && spring.is_none() { spring = Some(i + 1); }
+        else if d == step - hour && autumn.is_none() { autumn = Some(i + 1); }
+        else { return None; }
+    }
+    let (spring, autumn) = (spring?, autumn?);
+    // In the autumn hour the first pass is daylight time; it ends `hour / step` intervals after the repeat starts.
+    let repeat_end = autumn;
+    let year = times.first()?.1.year();
+    let start = NaiveDate::from_ymd_opt(year, 1, 1)?.and_hms_opt(0, 0, 0)?;
+    let year_len = NaiveDate::from_ymd_opt(year + 1, 1, 1)?.and_hms_opt(0, 0, 0)? - start;
+    let summer = |i: usize| if spring < repeat_end { i >= spring && i < repeat_end } else { i < repeat_end || i >= spring };
+    let mut wrapped = 0;
+    for (i, (_, t)) in times.iter_mut().enumerate() {
+        if summer(i) {
+            *t -= hour;
+            if *t < start { *t += year_len; wrapped += 1; }
+        }
+    }
+    let report = DstReport { spring_line: times[spring].0, autumn_line: times[autumn].0, wrapped_intervals: wrapped };
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times[i].1);
+    let sorted_times: Vec<_> = order.iter().map(|&i| times[i]).collect();
+    let sorted_values: Vec<f64> = order.iter().map(|&i| values[i]).collect();
+    times.copy_from_slice(&sorted_times);
+    *values = sorted_values;
+    Some(report)
 }
 
 /// How a leap year's 29 February is brought onto the model's 365-day calendar.
@@ -130,6 +190,8 @@ fn parse_all(text: &str, unit: &str, utc_offset_h: f64, signed: bool, leap: Leap
         8784 => (60, true), 17568 => (30, true), 35136 => (15, true), 105408 => (5, true), 527040 => (1, true),
         n => return Err(e("LOAD_PARSE", format!("{n} values. Expected one 365-day year (or a 366-day leap year) at 60, 30, 15, 5 or 1-minute intervals."))),
     };
+    // Naive wall-clock timestamps with a daylight-saving period: move them to standard time first.
+    let dst = if explicit_zone == Some(false) { dst_to_standard(&mut times, &mut values, TimeDelta::minutes(i64::from(step_minutes))) } else { None };
     let local_year = if let Some((_, first)) = times.first() {
         let year = first.year();
         let midnight = |y| NaiveDate::from_ymd_opt(y, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0));
@@ -163,7 +225,7 @@ fn parse_all(text: &str, unit: &str, utc_offset_h: f64, signed: bool, leap: Leap
         }
         Some(LeapReport { handling: leap, energy, intervals: day.len() })
     } else { None };
-    Ok(Series { values, step_minutes, local_year, leap: leap_report })
+    Ok(Series { values, step_minutes, local_year, leap: leap_report, dst })
 }
 
 #[cfg(test)]
@@ -222,5 +284,59 @@ mod tests {
         // A timestamped file that stops after 365 days of a leap year is still refused.
         assert_eq!(parse(&csv.lines().take(1 + 8760).collect::<Vec<_>>().join("\n"), "kWh", 0.0).err().unwrap().code, "LOAD_TIME");
         assert_eq!(LeapDay::parse("nope").err().unwrap().code, "LOAD_LEAP");
+    }
+
+    /// Wall-clock file of a year with a daylight-saving period: each row's value is its standard-time
+    /// interval index, so the corrected series must read 0, 1, 2, ... in order.
+    fn wall_clock(year: i32, step_min: i64, spring: (u32, u32), autumn: (u32, u32)) -> String {
+        use std::fmt::Write;
+        let start = NaiveDate::from_ymd_opt(year, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let change = |(m, d): (u32, u32)| NaiveDate::from_ymd_opt(year, m, d).unwrap().and_hms_opt(2, 0, 0).unwrap();
+        let (on, off) = (change(spring), change(autumn));
+        let n = (NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap() - start).num_minutes() / step_min;
+        let mut csv = String::from("timestamp,value\n");
+        let mut rows: Vec<(NaiveDateTime, i64)> = (0..n).map(|i| {
+            let standard = start + TimeDelta::minutes(i * step_min);
+            // Daylight time between the changes (northern) or outside them (southern), in standard time.
+            let summer = if on < off { standard >= on && standard < off - TimeDelta::hours(1) } else { standard < off - TimeDelta::hours(1) || standard >= on };
+            (if summer { standard + TimeDelta::hours(1) } else { standard }, i)
+        }).collect();
+        // A meter writes rows in the order they happen; the wrapped first hour of a southern file
+        // belongs to the end of the previous year, so it is replaced by the year's last DST hour.
+        rows.retain(|(t, _)| t.year() == year);
+        if on > off { for i in 0..(60 / step_min) { rows.insert(i as usize, (start + TimeDelta::minutes(i * step_min), n - 60 / step_min + i)); } rows.truncate(n as usize); }
+        for (t, v) in rows { writeln!(csv, "{},{v}", t.format("%Y-%m-%d %H:%M")).unwrap(); }
+        csv
+    }
+
+    #[test]
+    fn wall_clock_daylight_saving_files_are_moved_to_standard_time() {
+        for (step, spring, autumn) in [(60, (3, 30), (10, 26)), (15, (3, 30), (10, 26)), (60, (10, 5), (4, 6))] {
+            let csv = wall_clock(2025, step, spring, autumn);
+            let s = parse(&csv, "kWh", 1.0).unwrap_or_else(|e| panic!("{step} {spring:?}: {}", e.message));
+            let dst = s.dst.clone().expect("daylight saving detected");
+            assert_eq!(s.local_year, Some(2025));
+            let expected: Vec<f64> = (0..s.values.len()).map(|i| i as f64).collect();
+            if spring < autumn {
+                assert_eq!(s.values, expected, "{step}");
+                assert_eq!(dst.wrapped_intervals, 0);
+            } else {
+                // Southern hemisphere: the first wall-clock hour is the previous year's last standard hour;
+                // it wraps to the end of the year.
+                assert_eq!(dst.wrapped_intervals as i64, 60 / step);
+                assert_eq!(s.values.len(), expected.len());
+                assert_eq!(&s.values[..100], &expected[..100]);
+            }
+            assert!(dst.spring_line > 1 && dst.autumn_line > 1);
+        }
+        // Plain standard-time files are unchanged, and a single unexplained gap is still refused.
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let plain: String = std::iter::once("timestamp,value".to_string())
+            .chain((0..8760).map(|i| format!("{},1", (start + TimeDelta::hours(i)).format("%Y-%m-%d %H:%M")))).collect::<Vec<_>>().join("\n");
+        assert!(parse(&plain, "kWh", 1.0).unwrap().dst.is_none());
+        let mut broken: Vec<&str> = plain.lines().collect();
+        broken.remove(100);
+        broken.push("2026-01-01 00:00,0");
+        assert_eq!(parse(&broken.join("\n"), "kWh", 1.0).err().unwrap().code, "LOAD_TIME");
     }
 }

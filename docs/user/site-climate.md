@@ -71,3 +71,9 @@ With two or more weather years, σ_iav is the measured sample deviation of the y
 The simulation runs in standard time. Set `/site/dst` to `eu` or `us` when load profiles and time-of-use tariff hours are written in civil (wall-clock)
 time: during the DST period they are read one hour later (EU: last Sunday of March to last Sunday of October; US: second Sunday of March
 to first Sunday of November). Default `none`. Applies to base and consumer load profiles and tariff pricing; EV, heating and battery-window schedules stay in standard time.
+
+Imported load files with timestamps but no time zone are checked for a daylight-saving year: one hour
+skipped in spring and one hour repeated in autumn (either order, so southern-hemisphere files work too).
+Such files are moved to standard time on import (one hour back in the daylight period; an hour that
+falls before 1 January wraps to the end of the year), and the import result reports it under
+`daylight_saving`. Keep `/site/dst` at `none` for these files, or the shift is applied twice.

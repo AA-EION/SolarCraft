@@ -183,6 +183,12 @@ pub(crate) fn apply_series(path: &Path, series: crate::load_import::Series, name
     let mut out = serde_json::json!({"name": name, "values": series.values.len(), "step_minutes": series.step_minutes, "annual_kwh": total, "local_year": series.local_year,
         "stored_step_minutes": series.step_minutes, "hourly_values": 8760});
     if let Some(leap) = &series.leap { out["leap_day"] = leap.to_json(); }
+    if let Some(dst) = &series.dst {
+        out["daylight_saving"] = dst.to_json();
+        if p.site.dst != solarcraft_model::climate::DstRule::None {
+            out["warnings"] = serde_json::json!(["The file was already moved to standard time, but /site/dst also shifts load profiles during daylight saving. Set /site/dst to none unless other profiles are in wall-clock time."]);
+        }
+    }
     Ok(out)
 }
 

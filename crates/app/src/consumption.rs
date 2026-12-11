@@ -237,7 +237,7 @@ pub fn apply(db: &Path, project: &Path, id: &str, annual_kwh: Option<f64>, islan
         return Ok(json!({"applied": id, "annual_kwh": p.loads.annual_kwh, "kind": "synthetic"}));
     }
     let (meta, values) = load(db, id)?;
-    let series = crate::load_import::Series { values, step_minutes: meta["step_minutes"].as_u64().unwrap_or(60) as u32, local_year: meta["local_year"].as_i64().map(|y| y as i32), leap: None };
+    let series = crate::load_import::Series { values, step_minutes: meta["step_minutes"].as_u64().unwrap_or(60) as u32, local_year: meta["local_year"].as_i64().map(|y| y as i32), leap: None, dst: None };
     let mut r = crate::plant_ops::apply_series(project, series, meta["name"].as_str().unwrap_or(id), island, consumer)?;
     r["applied"] = json!(id);
     Ok(r)
