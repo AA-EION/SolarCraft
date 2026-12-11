@@ -36,10 +36,11 @@ fn set(p: &mut Project, pointer: &str, value: serde_json::Value) { p.set_by_poin
 
 #[test]
 fn defaults_are_bit_identical_and_serialise_unchanged() {
-    // Golden annual AC and POA bit patterns recorded before the selectable models existed.
+    // Golden annual AC and POA bit patterns recorded before the selectable models existed;
+    // re-recorded when the CEC module fit adopted SAM's temperature-equation constant (annual AC −0.005 to −0.008 %).
     const GOLDEN: [(f64, f64, (u64, u64)); 2] = [
-        (52.52, 13.405, (4670278627711349701, 4656649681442986907)),
-        (-33.87, 151.2, (4670886434603502475, 4657302601393164091)),
+        (52.52, 13.405, (4670278310115353612, 4656649681442986907)),
+        (-33.87, 151.2, (4670886070210455717, 4657302601393164091)),
     ];
     for (lat, lon, golden) in GOLDEN {
         let p = project(lat, lon);

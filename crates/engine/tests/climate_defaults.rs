@@ -35,11 +35,12 @@ fn fingerprint(p: &Project, w: &Weather) -> (u64, u64, u64) {
 
 #[test]
 fn defaults_leave_results_and_project_json_unchanged() {
-    // Golden values recorded from the engine before the climate features existed.
+    // Golden values recorded from the engine before the climate features existed;
+    // re-recorded when the CEC module fit adopted SAM's temperature-equation constant (annual AC −0.005 to −0.008 %).
     const GOLDEN: [(f64, f64, (u64, u64, u64)); 3] = [
-        (52.52, 13.405, (4670278627711349701, 4656649681442986907, 4715147184342315040)),
-        (4.711, -74.072, (4671113174287393357, 4657534928477571124, 4716022983991370720)),
-        (-33.87, 151.2, (4670886434603502475, 4657302601393164091, 4715801558517397408)),
+        (52.52, 13.405, (4670278310115353612, 4656649681442986907, 4715146564035341312)),
+        (4.711, -74.072, (4671112785055871181, 4657534928477571124, 4716022603880556960)),
+        (-33.87, 151.2, (4670886070210455717, 4657302601393164091, 4715801202664502912)),
     ];
     for (lat, lon, golden) in GOLDEN {
         let p = project(lat, lon);

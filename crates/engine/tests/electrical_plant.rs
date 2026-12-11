@@ -25,11 +25,12 @@ fn project(lat: f64, lon: f64, kwp: f64) -> Project {
     p
 }
 
-/// Annual AC of a default project, frozen before the electrical-plant work (ELEC-004/010/011/014).
+/// Annual AC of a default project, frozen before the electrical-plant work (ELEC-004/010/011/014);
+/// re-recorded when the CEC module fit adopted SAM's temperature-equation constant (annual AC −0.005 to −0.008 %).
 #[test]
 fn default_project_annual_ac_is_frozen() {
     let r = simulate(&project(40.4, -3.7, 6.0), &synthetic(40.4, -3.7), "h", None, |_| true).unwrap();
-    assert_eq!(r.annual.ac_kwh.to_bits(), 0x40c5706557a97ebc, "{:#x} {}", r.annual.ac_kwh.to_bits(), r.annual.ac_kwh);
+    assert_eq!(r.annual.ac_kwh.to_bits(), 0x40c56ff921f46358, "{:#x} {}", r.annual.ac_kwh.to_bits(), r.annual.ac_kwh);
 }
 
 const CURVE: [[f64; 2]; 7] = [[0.05, 0.90], [0.10, 0.935], [0.20, 0.955], [0.30, 0.965], [0.50, 0.97], [0.75, 0.968], [1.0, 0.965]];

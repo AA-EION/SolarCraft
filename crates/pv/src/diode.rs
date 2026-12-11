@@ -34,13 +34,16 @@ pub struct DiodeParams {
 const K_EV: f64 = 8.617333262e-5;
 
 /// De Soto parameters at effective irradiance `s` (W/m²) and cell temperature `tc` (°C).
-pub fn calcparams_desoto(s: f64, tc: f64, p: &DeSotoRef) -> DiodeParams {
+pub fn calcparams_desoto(s: f64, tc: f64, p: &DeSotoRef) -> DiodeParams { calcparams_desoto_k(s, tc, p, K_EV) }
+
+/// [`calcparams_desoto`] with an explicit Boltzmann constant `k` (eV/K) in the saturation current.
+fn calcparams_desoto_k(s: f64, tc: f64, p: &DeSotoRef, k: f64) -> DiodeParams {
     let tref = 25.0 + 273.15;
     let tck = tc + 273.15;
     let e_g = p.eg_ref * (1.0 + p.d_eg_dt * (tck - tref));
     let n_ns_vth = p.a_ref * (tck / tref);
     let i_l = s / 1000.0 * (p.i_l_ref + p.alpha_sc * (1.0 - p.adjust / 100.0) * (tck - tref));
-    let i_0 = p.i_o_ref * (tck / tref).powi(3) * (p.eg_ref / (K_EV * tref) - e_g / (K_EV * tck)).exp();
+    let i_0 = p.i_o_ref * (tck / tref).powi(3) * (p.eg_ref / (k * tref) - e_g / (k * tck)).exp();
     let r_sh = if s > 0.0 { p.r_sh_ref * (1000.0 / s) } else { f64::INFINITY };
     DiodeParams { i_l, i_0, i_02: 0.0, r_s: p.r_s, r_sh, n_ns_vth }
 }
@@ -299,44 +302,57 @@ pub fn fit_desoto(d: &Datasheet) -> Result<DeSotoRef, FitError> {
     Ok(DeSotoRef { alpha_sc: d.alpha_sc, a_ref: x[4], i_l_ref: x[0], i_o_ref: x[1].exp(), r_sh_ref: x[3].exp(), r_s: x[2], eg_ref, d_eg_dt, adjust: 0.0 })
 }
 
+/// CEC parameters for the unknowns x = [IL, ln Io, Rs, g, a, Adj], with shunt conductance g·Isc/Voc.
+fn cec_params(d: &Datasheet, x: &[f64; 6]) -> DeSotoRef {
+    let gscale = d.i_sc / d.v_oc;
+    DeSotoRef { alpha_sc: d.alpha_sc, a_ref: x[4], i_l_ref: x[0], i_o_ref: x[1].exp(), r_sh_ref: 1.0 / (x[3] * gscale).max(1e-300), r_s: x[2], eg_ref: 1.121, d_eg_dt: -0.0002677, adjust: x[5] }
+}
+
+/// Boltzmann constant of SAM's six-parameter solver for the temperature equations (1/11600 eV/K,
+/// `ssc/shared/6par_solve.h` and `6par_gamma.h`, BSD-3-Clause); simulation uses [`K_EV`].
+const K_SAM_FIT: f64 = 1.0 / 11600.0;
+
+/// The six scaled CEC equations (zero at an exact fit).
+fn cec_residuals(d: &Datasheet, x: &[f64; 6]) -> [f64; 6] {
+    let (eg_ref, d_eg_dt, tref) = (1.121, -0.0002677, 298.15);
+    let pmp_ref = d.v_mp * d.i_mp;
+    let gscale = d.i_sc / d.v_oc;
+    let (il, io, rs, gsh, a, adj) = (x[0], x[1].exp(), x[2], x[3] * gscale, x[4], x[5]);
+    let e = ((d.v_mp + d.i_mp * rs) / a).exp();
+    const DT: f64 = 5.0; // SAM 6par_solve.h convention
+    let t2 = tref + DT;
+    let voc2 = DT * d.beta_voc * (1.0 + adj / 100.0) + d.v_oc;
+    let a2 = a * t2 / tref;
+    let il2 = il + d.alpha_sc * (1.0 - adj / 100.0) * DT;
+    let eg2 = eg_ref * (1.0 + d_eg_dt * DT);
+    let io2 = io * (t2 / tref).powi(3) * ((eg_ref / tref - eg2 / t2) / K_SAM_FIT).exp();
+    let p = cec_params(d, x);
+    let pm = |t: f64| calcparams_desoto_k(1000.0, t, &p, K_SAM_FIT).mpp().2;
+    // SAM 6par_gamma.h: mean of 5 K finite differences over 10–50 °C = (P50 − P10)/40 K.
+    let gamma = (pm(50.0) - pm(10.0)) / 40.0 / pmp_ref * 100.0;
+    [
+        (d.i_sc - il + io * (d.i_sc * rs / a).exp_m1() + d.i_sc * rs * gsh) / d.i_sc,
+        (-il + io * (d.v_oc / a).exp_m1() + d.v_oc * gsh) / d.i_sc,
+        (d.i_mp - il + io * (e - 1.0) + (d.v_mp + d.i_mp * rs) * gsh) / d.i_sc,
+        (d.i_mp - d.v_mp * ((io / a) * e + gsh) / (1.0 + (io * rs / a) * e + rs * gsh)) / d.i_sc,
+        (-il2 + io2 * (voc2 / a2).exp_m1() + voc2 * gsh) / d.i_sc,
+        (gamma - d.gamma_pmp) / 10.0,
+    ]
+}
+
 /// CEC six-parameter fit (Dobos 2012, J. Sol. Energy Eng. 134(2)): the five
 /// De Soto equations with alpha_sc·(1 − Adj/100) and beta_voc·(1 + Adj/100) in
 /// the open-circuit temperature equation, plus a sixth equation matching the
 /// datasheet gamma_pmp (central difference at ±1 K). Always solvable for
 /// datasheets the 5-parameter fit rejects as inconsistent.
-pub fn fit_cec(d: &Datasheet) -> Result<(DeSotoRef, FitReport), FitError> {
-    if !(d.v_oc > d.v_mp && d.v_mp > 0.0 && d.i_sc > d.i_mp && d.i_mp > 0.0 && d.cells_in_series > 0 && d.gamma_pmp < 0.0) {
-        return Err(FitError::InvalidDatasheet);
-    }
-    let (eg_ref, d_eg_dt, tref) = (1.121, -0.0002677, 298.15);
-    let pmp_ref = d.v_mp * d.i_mp;
-    // x = [IL, ln Io, Rs, g, a, Adj] with shunt conductance Gsh = g·Isc/Voc ≥ 0.
+/// Multi-start search for an exact six-equation CEC solution: the best point, its squared
+/// residual norm, and the start points used.
+type CecSearch = (Option<([f64; 6], f64)>, Vec<[f64; 6]>);
+
+fn cec_search(d: &Datasheet) -> CecSearch {
+    let tref = 298.15;
     let gscale = d.i_sc / d.v_oc;
-    let mk = |x: &[f64; 6]| DeSotoRef { alpha_sc: d.alpha_sc, a_ref: x[4], i_l_ref: x[0], i_o_ref: x[1].exp(), r_sh_ref: 1.0 / (x[3] * gscale).max(1e-300), r_s: x[2], eg_ref, d_eg_dt, adjust: x[5] };
-    let res = |x: &[f64; 6]| -> [f64; 6] {
-        let (il, io, rs, gsh, a, adj) = (x[0], x[1].exp(), x[2], x[3] * gscale, x[4], x[5]);
-        let e = ((d.v_mp + d.i_mp * rs) / a).exp();
-        const DT: f64 = 5.0; // SAM 6par_solve.h convention
-        let t2 = tref + DT;
-        let voc2 = DT * d.beta_voc * (1.0 + adj / 100.0) + d.v_oc;
-        let a2 = a * t2 / tref;
-        let il2 = il + d.alpha_sc * (1.0 - adj / 100.0) * DT;
-        let eg2 = eg_ref * (1.0 + d_eg_dt * DT);
-        let io2 = io * (t2 / tref).powi(3) * ((eg_ref / tref - eg2 / t2) / K_EV).exp();
-        let p = mk(x);
-        let pm = |t: f64| calcparams_desoto(1000.0, t, &p).mpp().2;
-        // SAM 6par_gamma.h: mean of 5 K finite differences over 10–50 °C = (P50 − P10)/40 K.
-        let gamma = (pm(50.0) - pm(10.0)) / 40.0 / pmp_ref * 100.0;
-        [
-            (d.i_sc - il + io * (d.i_sc * rs / a).exp_m1() + d.i_sc * rs * gsh) / d.i_sc,
-            (-il + io * (d.v_oc / a).exp_m1() + d.v_oc * gsh) / d.i_sc,
-            (d.i_mp - il + io * (e - 1.0) + (d.v_mp + d.i_mp * rs) * gsh) / d.i_sc,
-            (d.i_mp - d.v_mp * ((io / a) * e + gsh) / (1.0 + (io * rs / a) * e + rs * gsh)) / d.i_sc,
-            (-il2 + io2 * (voc2 / a2).exp_m1() + voc2 * gsh) / d.i_sc,
-            (gamma - d.gamma_pmp) / 10.0,
-        ]
-    };
-    let feasible = |x: &[f64; 6]| x[2] >= 0.0 && x[3] >= 0.0 && x[4] > 0.0 && x[5].abs() < 200.0;
+    let res = |x: &[f64; 6]| cec_residuals(d, x);
     let mut best: Option<([f64; 6], f64)> = None;
     // First start: SAM's mono-Si initial guess (ssc/shared/6par_solve.h, BSD-3);
     // then generic restarts covering half-cut (doubled N_s) modules.
@@ -346,7 +362,12 @@ pub fn fit_cec(d: &Datasheet) -> Result<(DeSotoRef, FitReport), FitError> {
     let sam_rs = (0.32 * (d.v_oc - d.v_mp) / d.i_mp).clamp(0.02, 60.0);
     let sam_rsh = 4.92 * d.v_oc / (d.i_sc - d.i_mp);
     let mut starts = vec![[d.i_sc, sam_io.ln(), sam_rs, 1.0 / sam_rsh / gscale, sam_a, 0.0]];
-    for nfac in [1.5, 1.2, 1.0, 0.75, 0.6, 1.8, 2.2] {
+    // Catalog cell counts are sometimes implausible for the voltage (all cells of a shingled or
+    // parallel layout); then also start from the series count implied by about 0.62 V per cell.
+    let per_cell = d.v_oc / ns;
+    let mut counts = vec![ns];
+    if !(0.4..=0.9).contains(&per_cell) { counts.push((d.v_oc / 0.62).round().max(1.0)); }
+    for (nfac, &ns) in [1.5, 1.2, 1.0, 0.75, 0.6, 1.8, 2.2].iter().flat_map(|f| counts.iter().map(move |n| (*f, n))) {
         for adj0 in [0.0, 10.0, -10.0] {
             let a0 = nfac * K_EV * tref * ns;
             let io0 = d.i_sc * (-d.v_oc / a0).exp();
@@ -354,15 +375,40 @@ pub fn fit_cec(d: &Datasheet) -> Result<(DeSotoRef, FitReport), FitError> {
             starts.push([d.i_sc, io0.ln(), rs0, 0.01, a0, adj0]);
         }
     }
-    'outer: for x0 in starts {
-        {
-            let (x, n) = levenberg_marquardt(x0, &res, feasible);
-            if n.is_finite() && best.is_none_or(|(_, b)| n < b) { best = Some((x, n)); }
-            if n < 1e-14 { break 'outer; }
-        }
+    let restarts = starts.clone();
+    for x0 in starts {
+        let (x, n) = levenberg_marquardt(x0, &res, cec_feasible);
+        if n.is_finite() && best.is_none_or(|(_, b)| n < b) { best = Some((x, n)); }
+        if n < 1e-14 { break; }
     }
+    (best, restarts)
+}
+
+fn cec_feasible(x: &[f64; 6]) -> bool { x[2] >= 0.0 && x[3] >= 0.0 && x[4] > 0.0 && x[5].abs() < 200.0 }
+
+pub fn fit_cec(d: &Datasheet) -> Result<(DeSotoRef, FitReport), FitError> {
+    if !(d.v_oc > d.v_mp && d.v_mp > 0.0 && d.i_sc > d.i_mp && d.i_mp > 0.0 && d.cells_in_series > 0 && d.gamma_pmp < 0.0) {
+        return Err(FitError::InvalidDatasheet);
+    }
+    let tref = 298.15;
+    let mk = |x: &[f64; 6]| cec_params(d, x);
+    let res = |x: &[f64; 6]| cec_residuals(d, x);
+    let feasible = cec_feasible;
+    let (best, restarts) = cec_search(d);
     let (mut x, n) = best.ok_or(FitError::NoConvergence)?;
     if n >= 1e-14 {
+        // SAM's solver (ssc/shared/6par_solve.h, BSD-3) raises the short-circuit current by 1 % up
+        // to five times when the datasheet has no exact solution; its published parameter sets
+        // carry that raised current, so do the same before the fallbacks below.
+        for step in 1..=5 {
+            let raised = Datasheet { i_sc: d.i_sc * 1.01f64.powi(step), ..*d };
+            if let (Some((y, m)), _) = cec_search(&raised) {
+                if m < 1e-14 {
+                    let p = cec_params(&raised, &y);
+                    return Ok((p, FitReport::evaluate(d, &p, false)));
+                }
+            }
+        }
         // No exact six-equation solution. Fallback 1: keep the STC point and
         // gamma_pmp exact with Adjust = 0 (five unknowns, five equations) and
         // let the open-circuit temperature coefficient float (reported).
@@ -377,7 +423,22 @@ pub fn fit_cec(d: &Datasheet) -> Result<(DeSotoRef, FitReport), FitError> {
             if n5 < 1e-14 { x = [y[0], y[1], y[2], y[3], y[4], 0.0]; found = true; break; }
         }
         if !found {
-            // Fallback 2: weighted least squares holding the STC point hardest.
+            // Fallback 2: keep the STC open-circuit and maximum-power points and the temperature
+            // equations, and let the short-circuit current give way (as SAM's published parameter
+            // sets do for such datasheets).
+            let relaxed = |x: &[f64; 6]| { let r = res(x); [r[0] * 1e-2, r[1] * 1e3, r[2] * 1e3, r[3] * 1e3, r[4], r[5]] };
+            let stc_held = |x: &[f64; 6]| { let r = res(x); r[1].abs() < 1e-7 && r[2].abs() < 1e-7 && r[3].abs() < 1e-7 && r[0].abs() < 0.1 };
+            let norm = |r: [f64; 6]| r.iter().map(|v| v * v).sum::<f64>();
+            let mut pick: Option<([f64; 6], f64)> = None;
+            for x0 in std::iter::once(x).chain(restarts.iter().copied()) {
+                let (y, _) = levenberg_marquardt(x0, &relaxed, feasible);
+                let n = norm(relaxed(&y));
+                if stc_held(&y) && pick.is_none_or(|(_, b)| n < b) { pick = Some((y, n)); }
+            }
+            if let Some((y, _)) = pick { x = y; found = true; }
+        }
+        if !found {
+            // Fallback 3: weighted least squares holding the STC point hardest.
             let weighted = |x: &[f64; 6]| { let r = res(x); [r[0] * 1e3, r[1] * 1e3, r[2] * 1e3, r[3] * 1e3, r[4], r[5]] };
             x = levenberg_marquardt(x, &weighted, feasible).0;
         }
@@ -494,6 +555,41 @@ fn solve5(mut m: [[f64; 6]; 5]) -> Option<[f64; 5]> {
 mod tests {
     use super::*;
 
+    // Two datasheets from the public CEC module list (names omitted) with the parameters SAM
+    // publishes for them: [IL, Io, Rs, Rsh, a, Adjust].
+    const CONSISTENT: (Datasheet, [f64; 6]) = (Datasheet { v_oc: 43.99, i_sc: 5.17, v_mp: 36.63, i_mp: 4.78, alpha_sc: 0.002146, beta_voc: -0.159068, cells_in_series: 72, gamma_pmp: -0.5072 },
+        [5.175703, 1.149158e-09, 0.316688, 287.102203, 1.981696, 16.057121]);
+    const INCONSISTENT: (Datasheet, [f64; 6]) = (Datasheet { v_oc: 46.1, i_sc: 9.02, v_mp: 36.5, i_mp: 8.77, alpha_sc: 0.007874, beta_voc: -0.18984, cells_in_series: 72, gamma_pmp: -0.4273 },
+        [9.39754, 4.919447e-10, 0.454679, 377.967865, 1.948433, -9.934871]);
+
+    fn unknowns(d: &Datasheet, sam: [f64; 6]) -> [f64; 6] { [sam[0], sam[1].ln(), sam[2], 1.0 / sam[3] / (d.i_sc / d.v_oc), sam[4], sam[5]] }
+
+    #[test]
+    fn cec_equations_use_the_sam_solver_temperature_constant() {
+        let (d, sam) = CONSISTENT;
+        let r = cec_residuals(&d, &unknowns(&d, sam));
+        // The open-circuit temperature equation vanishes at SAM's parameters (it does not with k = 8.617e-5).
+        assert!(r[4].abs() < 1e-5 && r[1].abs() < 1e-5 && r[2].abs() < 1e-5, "{r:?}");
+        let (p, report) = fit_cec(&d).unwrap();
+        assert!(report.exact);
+        assert!((p.a_ref / sam[4] - 1.0).abs() < 0.005 && (p.r_s / sam[2] - 1.0).abs() < 0.02, "{p:?}");
+    }
+
+    #[test]
+    fn datasheets_without_an_exact_solution_raise_the_short_circuit_current_like_sam() {
+        let (d, sam) = INCONSISTENT;
+        // SAM's parameters for this datasheet miss its short-circuit current by about 4 %.
+        assert!(cec_residuals(&d, &unknowns(&d, sam))[0].abs() > 0.03);
+        let (p, report) = fit_cec(&d).unwrap();
+        assert!(!report.exact && report.pmp_rel_err.abs() < 1e-9 && report.voc_rel_err.abs() < 1e-6, "{report:?}");
+        assert!(report.isc_rel_err > 0.009 && report.isc_rel_err < 0.052, "{report:?}");
+        let stc = |q: &DeSotoRef, g: f64, t: f64| calcparams_desoto(g, t, q).mpp().2;
+        let published = DeSotoRef { alpha_sc: d.alpha_sc, a_ref: sam[4], i_l_ref: sam[0], i_o_ref: sam[1], r_sh_ref: sam[3], r_s: sam[2], eg_ref: 1.121, d_eg_dt: -0.0002677, adjust: sam[5] };
+        for (g, t) in [(1000.0, 25.0), (800.0, 45.0), (200.0, 25.0), (1000.0, 60.0)] {
+            assert!((stc(&p, g, t) / stc(&published, g, t) - 1.0).abs() < 0.005, "{g} {t}");
+        }
+    }
+
     #[test]
     fn two_diode_fits_stc_and_remains_monotone_at_low_irradiance() {
         let d = Datasheet { v_oc: 36.1, i_sc: 7.7, v_mp: 28.3, i_mp: 7.07, alpha_sc: 0.0026,
@@ -529,9 +625,11 @@ mod tests {
         assert!((calcparams_desoto(1000.0, 25.0, &p).voc() - d.v_oc).abs() < 1e-6);
         let (c, rep) = fit_cec(&d).unwrap();
         assert!(rep.exact);
-        let pm = |t: f64| calcparams_desoto(1000.0, t, &c).mpp().2;
-        assert!((pm(25.0) - d.v_mp * d.i_mp).abs() < 1e-6);
-        assert!(((pm(50.0) - pm(10.0)) / 40.0 / pm(25.0) * 100.0 - d.gamma_pmp).abs() < 1e-5);
+        let pm = |t: f64, k: f64| calcparams_desoto_k(1000.0, t, &c, k).mpp().2;
+        assert!((pm(25.0, K_EV) - d.v_mp * d.i_mp).abs() < 1e-6);
+        // gamma_pmp is exact in the solver's convention and within 0.005 %/K when simulated.
+        assert!(((pm(50.0, K_SAM_FIT) - pm(10.0, K_SAM_FIT)) / 40.0 / pm(25.0, K_SAM_FIT) * 100.0 - d.gamma_pmp).abs() < 1e-5);
+        assert!(((pm(50.0, K_EV) - pm(10.0, K_EV)) / 40.0 / pm(25.0, K_EV) * 100.0 - d.gamma_pmp).abs() < 5e-3);
     }
 }
 
@@ -629,3 +727,50 @@ mod pvsol_fit_tests {
     }
 }
 
+
+/// Bulk check of the CEC fit against SAM's published parameters (SIM-007). The CSV holds one
+/// module per row: index, Voc, Isc, Vmp, Imp, alpha_sc (A/K), beta_voc (V/K), gamma_pmp (%/K),
+/// cells in series, then SSC maximum power at 1000 W/m² 25 °C, 800/45, 200/25 and 1000/60.
+/// The module list is not part of the repository; run with
+/// `SOLARCRAFT_CEC_CSV=path cargo test --release -p solarcraft-pv cec_list -- --ignored --nocapture`.
+#[cfg(test)]
+mod cec_list {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an exported CEC module list"]
+    fn cec_list_fit_rate_and_mpp_agreement() {
+        let Ok(path) = std::env::var("SOLARCRAFT_CEC_CSV") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let conditions = [(1000.0, 25.0), (800.0, 45.0), (200.0, 25.0), (1000.0, 60.0)];
+        let (mut total, mut fitted, mut acceptable) = (0usize, 0usize, 0usize);
+        let mut within = [0usize; 4];
+        let mut within5 = [0usize; 4];
+        let mut worst = [0.0f64; 4];
+        let mut rows = Vec::new();
+        // `SOLARCRAFT_CEC_STRIDE=n` checks every n-th module (systematic sample).
+        let stride: usize = std::env::var("SOLARCRAFT_CEC_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+        for line in text.lines().step_by(stride) {
+            let v: Vec<f64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+            total += 1;
+            let d = Datasheet { v_oc: v[1], i_sc: v[2], v_mp: v[3], i_mp: v[4], alpha_sc: v[5], beta_voc: v[6], gamma_pmp: v[7], cells_in_series: v[8] as u32 };
+            let Ok((p, report)) = fit_cec(&d) else { continue };
+            fitted += 1;
+            if report.acceptable(&d) { acceptable += 1; }
+            let mut row = format!("{},{},{},{:.6},{:.4},{:.6e},{:.4},{:.4}", v[0], report.exact, report.acceptable(&d), p.a_ref, p.adjust, p.i_o_ref, p.r_s, p.r_sh_ref);
+            for (c, &(g, t)) in conditions.iter().enumerate() {
+                let ours = calcparams_desoto(g, t, &p).mpp().2;
+                let err = (ours / v[9 + c] - 1.0).abs();
+                if err <= 1e-3 { within[c] += 1; }
+                if err <= 5e-3 { within5[c] += 1; }
+                worst[c] = worst[c].max(err);
+                row += &format!(",{ours:.6}");
+            }
+            rows.push(row);
+        }
+        if let Ok(out) = std::env::var("SOLARCRAFT_CEC_OUT") { std::fs::write(out, rows.join("\n")).unwrap(); }
+        let pct = |n: usize| 100.0 * n as f64 / total as f64;
+        println!("modules {total}: fitted {:.2} %, acceptable {:.2} %", pct(fitted), pct(acceptable));
+        for (c, (g, t)) in conditions.iter().enumerate() { println!("  {g} W/m² {t} °C: MPP within 0.1 % of SSC {:.2} %, within 0.5 % {:.2} %, worst {:.3} %", pct(within[c]), pct(within5[c]), 100.0 * worst[c]); }
+    }
+}

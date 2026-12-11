@@ -25,11 +25,12 @@ fn default_project_cash_flow_is_frozen() {
     ok("simulate", json!({"file": fs}));
     let f = ok("cash_flow", json!({"file": fs}));
     let bits = |v: &Value| v.as_f64().unwrap().to_bits();
-    // Captured before the holiday, capacity-price, follow-up, bankability and sensitivity features existed.
-    assert_eq!(bits(&f["npv"]), 4664676343755415695);
-    assert_eq!(bits(&f["irr_pct"]), 4625406049465414424);
-    assert_eq!(bits(&f["payback_years"]), 4618211950136269810);
-    assert_eq!(bits(&f["lcoe_per_kwh"]), 4589883444176829081);
+    // Captured before the holiday, capacity-price, follow-up, bankability and sensitivity features existed;
+    // re-captured when the CEC module fit adopted SAM's temperature-equation constant (NPV −0.004 %).
+    assert_eq!(bits(&f["npv"]), 4664676056272518965);
+    assert_eq!(bits(&f["irr_pct"]), 4625405933110321387);
+    assert_eq!(bits(&f["payback_years"]), 4618212092395326554);
+    assert_eq!(bits(&f["lcoe_per_kwh"]), 4589883621155402512);
     for key in ["bankability"] { assert!(f.get(key).is_none(), "{key}"); }
     let project = ok("get_project", json!({"file": fs}));
     for key in ["holidays", "capacity"] { assert!(project["tariff"].get(key).is_none(), "{key}"); }

@@ -154,4 +154,5 @@ fn storage_island_and_heat_pump_paths_are_frozen() {
     assert_eq!(got, BASELINE);
 }
 
-const BASELINE: [(u64, usize); 4] = [(4076533054117698816, 323), (11076204078297353357, 323), (3652267772869669315, 330), (16092066923853116360, 328)];
+// Re-recorded when the CEC module fit adopted SAM's temperature-equation constant (annual AC −0.005 to −0.008 %).
+const BASELINE: [(u64, usize); 4] = [(7658287787910056002, 323), (15378689181783546729, 323), (2592643589583619006, 330), (17767099888116327337, 328)];
