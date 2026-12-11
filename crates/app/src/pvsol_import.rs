@@ -653,14 +653,40 @@ fn optimizer(node: Node<'_, '_>, area_id: &str, db: &Value, sha: &str) -> Result
 
 fn apply_field_settings(project: &mut Project, root: Node<'_, '_>, warnings: &mut Vec<String>) {
     let Some(areas) = path_node(root, &["PVModule"]) else { return; };
-    let fields: Vec<_> = children(areas, "Modulfelder").collect();
+    // With "define losses individually" off, PV*SOL applies the plant-wide loss
+    // settings to every module area, even when an area keeps older values.
+    let global = path_node(root, &["PVModule2"])
+        .filter(|plant| value(*plant, &["VerlusteEinzelnDefinieren"]).is_some_and(|v| v.eq_ignore_ascii_case("false")))
+        .and_then(|plant| path_node(plant, &["VerlusteSimulation"]));
+    let settings: Vec<_> = match global {
+        Some(plant) => vec![plant],
+        None => children(areas, "Modulfelder").filter_map(|field| path_node(field, &["Verluste", "VerlusteSimulation"])).collect(),
+    };
+    if settings.is_empty() { return; }
     let unanimous = |name: &str| {
-        let mut values = fields.iter().map(|&field| number::<f64>(field, &["Verluste", "VerlusteSimulation", name]));
+        let mut values = settings.iter().map(|&node| number::<f64>(node, &[name]));
         let first = values.next().flatten().filter(|v| (0.0..=1.0).contains(v))?;
         values.all(|v| v == Some(first)).then_some(first)
     };
+    let unanimous_monthly = |switch: &str, group: &'static str, item: &'static str| {
+        let mut values = settings.iter().map(|&node| {
+            if !flag(node, &[switch]) { return None; }
+            let months: Vec<f64> = children(node, group).flat_map(|month| children(month, item))
+                .filter_map(|n| n.text().and_then(|t| t.trim().parse().ok())).filter(|v: &f64| (0.0..=1.0).contains(v)).collect();
+            <[f64; 12]>::try_from(months).ok()
+        });
+        let first = values.next().flatten()?;
+        values.all(|v| v == Some(first)).then_some(first)
+    };
     if let Some(v) = unanimous("AlbedoJahreswert") { project.site.albedo = Field::user(v); }
+    if let Some(months) = unanimous_monthly("HatAlbedoMonatswerte", "AlbedoMonatswerte", "Albedo") {
+        project.site.albedo_monthly = Some(months);
+    }
     if let Some(v) = unanimous("VerschmutzungJahreswert") { project.losses.soiling_pct = Field::user(v * 100.0); }
+    if let Some(months) = unanimous_monthly("HatVerschmutzungsMonatswerte", "VerschmutzungMonatswerte", "Verschmutzung") {
+        project.losses.soiling_monthly_pct = Some(months.map(|v| v * 100.0));
+        warnings.push("Soiling uses the saved monthly values.".into());
+    }
     if let Some(v) = unanimous("MismatchHersteller") { project.losses.mismatch_pct = Field::user(v * 100.0); }
     // PV*SOL's loss chain has no light-induced degradation step; long-term degradation is separate.
     project.losses.lid_pct = Field::user(0.0);
@@ -990,6 +1016,29 @@ fn weather_check_flags_archives_run_with_other_weather() {
     let check = weather_check(other, &weather).unwrap();
     assert!(!check.consistent && check.max_month_deviation_pct > 15.0);
     assert!(weather_check([0.0; 12], &weather).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn plant_wide_losses_with_monthly_soiling_override_stale_area_values() {
+    let monthly = |values: &[f64]| values.iter().map(|v| format!("<VerschmutzungMonatswerte><Verschmutzung>{v}</Verschmutzung></VerschmutzungMonatswerte>")).collect::<String>();
+    let soil = [0.05, 0.05, 0.04, 0.03, 0.02, 0.02, 0.02, 0.03, 0.04, 0.05, 0.05, 0.06];
+    let xml = |individual: bool| format!("<PVData><PVModule><Modulfelder><Verluste><VerlusteSimulation>\
+        <VerschmutzungJahreswert><Value>0</Value></VerschmutzungJahreswert><HatVerschmutzungsMonatswerte>false</HatVerschmutzungsMonatswerte>\
+        <MismatchHersteller><Value>0.02</Value></MismatchHersteller></VerlusteSimulation></Verluste></Modulfelder></PVModule>\
+        <PVModule2><VerlusteEinzelnDefinieren>{individual}</VerlusteEinzelnDefinieren><VerlusteSimulation>\
+        <VerschmutzungJahreswert><Value>0.02</Value></VerschmutzungJahreswert><HatVerschmutzungsMonatswerte>true</HatVerschmutzungsMonatswerte>{}\
+        <MismatchHersteller><Value>0.02</Value></MismatchHersteller></VerlusteSimulation></PVModule2></PVData>", monthly(&soil));
+    for (individual, expected) in [(false, Some(soil.map(|v| v * 100.0))), (true, None)] {
+        let text = xml(individual);
+        let document = Document::parse(&text).unwrap();
+        let mut project = Project::new("p", "p", 52.0, 14.0);
+        let mut warnings = vec![];
+        apply_field_settings(&mut project, document.root_element(), &mut warnings);
+        assert_eq!(project.losses.soiling_monthly_pct, expected);
+        assert_eq!(project.losses.soiling_pct.value, if individual { 0.0 } else { 2.0 });
+        assert!((project.losses.mismatch_pct.value - 2.0).abs() < 1e-12);
+    }
 }
 
 type CoreSeries = (BTreeMap<String, Vec<f64>>, Option<Vec<f64>>, Option<Vec<f32>>);
