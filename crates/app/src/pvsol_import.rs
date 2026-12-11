@@ -392,6 +392,10 @@ fn read(source: &Path) -> Result<Imported> {
     });
     let legacy_module_inputs = weather_diffuse == diffuse::Model::ReindlReducedLegacy.source();
     let (installed_modules, target_kwp) = electrical(&mut project, root, &db, &sha, legacy_module_inputs, &mut warnings)?;
+    for index in 0..64 {
+        let Some(bytes) = member(&mut archive, &format!("Roof{index}.xml"), 16 * 1024 * 1024)? else { continue };
+        if let Some(rack) = read_flat_roof_rack(&bytes) { apply_flat_roof_rack(&mut project, &rack, &mut warnings); }
+    }
     if project.arrays.iter().any(|array| array.archived_module_mounting.is_some()) {
         warnings.push("Module temperature uses the archived mounting, thermal mass and pre-soiling irradiance on hourly steps.".into());
     }
@@ -1097,6 +1101,50 @@ fn member(archive: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str, limit: u64) -> 
         Err(zip::result::ZipError::FileNotFound) => Ok(None),
         Err(error) => Err(e("PVSOL_IMPORT", error)),
     }
+}
+
+/// Orientation of racked modules on a flat roof drawn in a 2D roof layout.
+#[derive(Debug, PartialEq)]
+struct FlatRoofRack { area: String, tilt_deg: f64, azimuth_deg: f64 }
+
+/// PV*SOL simulates a module area laid out as racked rows on a flat roof
+/// (`AnlagenArt` 3) with the layout's racking angle and azimuth, which can
+/// differ from the module area's saved orientation.
+fn read_flat_roof_rack(bytes: &[u8]) -> Option<FlatRoofRack> {
+    let document = document(bytes, "Roof.xml").ok()?;
+    let root = document.root_element();
+    let project = path_node(root, &["Projektdaten"])?;
+    if number::<u8>(project, &["AnlagenArt"]) != Some(3) || number::<f64>(project, &["DachNeigung"]).is_none_or(|v| v.abs() > 1e-6) {
+        return None;
+    }
+    let module = path_node(root, &["ReferencePVModule"])?;
+    let tilt_deg = number::<f64>(module, &["Aufstaenderungswinkel"]).filter(|v| *v > 0.0 && *v <= 90.0)?;
+    let azimuth_deg = number::<f64>(module, &["Azimut"]).filter(|v| v.is_finite() && (-360.0..=360.0).contains(v))?.rem_euclid(360.0);
+    Some(FlatRoofRack { area: value(project, &["ModulflaechenName"])?.to_owned(), tilt_deg, azimuth_deg })
+}
+
+fn apply_flat_roof_rack(project: &mut Project, rack: &FlatRoofRack, warnings: &mut Vec<String>) {
+    let mut matches = project.arrays.iter_mut().filter(|array| array.name.value == rack.area);
+    let (Some(array), None) = (matches.next(), matches.next()) else { return };
+    if array.tracking.is_some() || array.archived_shading.is_some() { return; }
+    let (tilt, azimuth) = (array.tilt.value, array.azimuth.value);
+    if (tilt - rack.tilt_deg).abs() < 1e-6 && (azimuth - rack.azimuth_deg).abs() < 1e-6 { return; }
+    array.tilt = Field::user(rack.tilt_deg);
+    array.azimuth = Field::user(rack.azimuth_deg);
+    warnings.push(format!("{}: the flat-roof layout racks the modules at {:.0}° tilt and {:.0}° azimuth, which the archived run simulates instead of the module area's {:.0}° and {:.0}°.",
+        rack.area, rack.tilt_deg, rack.azimuth_deg, tilt, azimuth));
+}
+
+#[cfg(test)]
+#[test]
+fn flat_roof_rack_reads_racking_angle_and_azimuth() {
+    let xml = |kind: u8, roof: &str| format!("<Roof2D><ReferencePVModule><Azimut> 1.70000000000000E+0002</Azimut>\
+        <Neigung> 2.0E+0001</Neigung><Aufstaenderungswinkel> 2.00000000000000E+0001</Aufstaenderungswinkel></ReferencePVModule>\
+        <Projektdaten><AnlagenArt>{kind}</AnlagenArt><DachNeigung>{roof}</DachNeigung><ModulflaechenName>Module area 1</ModulflaechenName></Projektdaten></Roof2D>");
+    assert_eq!(read_flat_roof_rack(xml(3, " 0.0E+0000").as_bytes()),
+        Some(FlatRoofRack { area: "Module area 1".into(), tilt_deg: 20.0, azimuth_deg: 170.0 }));
+    assert_eq!(read_flat_roof_rack(xml(0, "0").as_bytes()), None);
+    assert_eq!(read_flat_roof_rack(xml(3, "30").as_bytes()), None);
 }
 
 fn electrical(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: &str, legacy_module_inputs: bool, warnings: &mut Vec<String>) -> Result<(u32, f64)> {
