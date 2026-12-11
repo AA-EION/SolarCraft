@@ -1337,7 +1337,7 @@ fn electrical(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: &str, 
             if array.tracking.is_none() {
                 warnings.push(format!("{} has unsupported tracking settings. This replay uses its fixed orientation.", array.name.value));
             } else if flag(tracking, &["Backtracking"]) {
-                warnings.push(format!("{} uses SolarCraft's moving-row backtracking with the saved ground coverage ratio.", array.name.value));
+                warnings.push(format!("{} uses backtracking after Anderson and Mikofski (2020) with the saved ground coverage ratio.", array.name.value));
             }
         }
         match horizon::read(node) {
