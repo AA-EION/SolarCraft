@@ -52,6 +52,20 @@ pub enum HolidayRegion {
     Mx,
     /// Colombia, national holidays with the Emiliani-law Monday transfers.
     Co,
+    /// Austria, national public holidays.
+    At,
+    /// France, national public holidays (without the Alsace-Moselle extras).
+    Fr,
+    /// Italy, national public holidays (without patron saints' days).
+    It,
+    /// Portugal, national public holidays (without Carnival and municipal holidays).
+    Pt,
+    /// Netherlands, national public holidays (King's Day moves to 26 April when 27 April is a Sunday; Liberation Day is not included).
+    Nl,
+    /// Belgium, national public holidays.
+    Be,
+    /// United Kingdom, England and Wales bank holidays with weekend substitution.
+    Gb,
     /// Germany: nationwide holidays plus those of the state BW.
     #[serde(rename = "de-bw")]
     DeBw,
@@ -274,6 +288,24 @@ impl HolidayRegion {
                 for d in [fixed(1, 1), e - 3, e - 2, fixed(5, 1), fixed(7, 20), fixed(8, 7), fixed(12, 8), fixed(12, 25)] { out(d) }
                 for d in [fixed(1, 6), fixed(3, 19), e + 39, e + 60, e + 68, fixed(6, 29), fixed(8, 15), fixed(10, 12), fixed(11, 1), fixed(11, 11)] { out(next_monday(d)) }
             }
+            HolidayRegion::At => for d in [fixed(1, 1), fixed(1, 6), e + 1, fixed(5, 1), e + 39, e + 50, e + 60, fixed(8, 15), fixed(10, 26), fixed(11, 1), fixed(12, 8), fixed(12, 25), fixed(12, 26)] { out(d) },
+            HolidayRegion::Fr => for d in [fixed(1, 1), e + 1, fixed(5, 1), fixed(5, 8), e + 39, e + 50, fixed(7, 14), fixed(8, 15), fixed(11, 1), fixed(11, 11), fixed(12, 25)] { out(d) },
+            HolidayRegion::It => for d in [fixed(1, 1), fixed(1, 6), e + 1, fixed(4, 25), fixed(5, 1), fixed(6, 2), fixed(8, 15), fixed(11, 1), fixed(12, 8), fixed(12, 25), fixed(12, 26)] { out(d) },
+            HolidayRegion::Pt => for d in [fixed(1, 1), e - 2, fixed(4, 25), fixed(5, 1), e + 60, fixed(6, 10), fixed(8, 15), fixed(10, 5), fixed(11, 1), fixed(12, 1), fixed(12, 8), fixed(12, 25)] { out(d) },
+            HolidayRegion::Nl => {
+                let kings_day = if weekday(fixed(4, 27)) == 6 { fixed(4, 26) } else { fixed(4, 27) };
+                for d in [fixed(1, 1), e + 1, kings_day, e + 39, e + 50, fixed(12, 25), fixed(12, 26)] { out(d) }
+            }
+            HolidayRegion::Be => for d in [fixed(1, 1), e + 1, fixed(5, 1), e + 39, e + 50, fixed(7, 21), fixed(8, 15), fixed(11, 1), fixed(11, 11), fixed(12, 25)] { out(d) },
+            HolidayRegion::Gb => {
+                // New Year on a weekend moves to the next Monday; Christmas and Boxing Day move to the next free weekdays.
+                let new_year = fixed(1, 1);
+                out(match weekday(new_year) { 5 => new_year + 2, 6 => new_year + 1, _ => new_year });
+                for d in [e - 2, e + 1, nth(5, 0, 1), last(5, 0), last(8, 0)] { out(d) }
+                let (christmas, boxing) = (fixed(12, 25), fixed(12, 26));
+                let (c, b) = match weekday(christmas) { 5 => (christmas + 2, boxing + 2), 6 => (christmas + 2, boxing), 4 => (christmas, boxing + 2), _ => (christmas, boxing) };
+                out(c); out(b);
+            }
             _ => {} // regional variants are handled above
         }
     }
@@ -345,6 +377,26 @@ mod tests {
         for (m, d) in [(2, 3), (3, 17), (11, 17), (9, 16)] { assert!(mx.contains(&md(m, d)), "{m}-{d}"); }
         let es = days(HolidayRegion::Es);
         assert!(es.contains(&md(4, 18)) && es.contains(&md(1, 6)) && es.len() == 10);
+    }
+
+    #[test]
+    fn european_national_sets_match_the_2025_calendar() {
+        let check = |region: HolidayRegion, dates: &[(u32, u32)]| {
+            let got = days(region);
+            let want: Vec<u32> = { let mut v: Vec<u32> = dates.iter().map(|&(m, d)| md(m, d)).collect(); v.sort_unstable(); v };
+            assert_eq!(got, want, "{region:?}");
+        };
+        // Easter 20 Apr 2025: Good Friday 18 Apr, Easter Monday 21 Apr, Ascension 29 May, Whit Monday 9 Jun, Corpus Christi 19 Jun.
+        check(HolidayRegion::At, &[(1, 1), (1, 6), (4, 21), (5, 1), (5, 29), (6, 9), (6, 19), (8, 15), (10, 26), (11, 1), (12, 8), (12, 25), (12, 26)]);
+        check(HolidayRegion::Fr, &[(1, 1), (4, 21), (5, 1), (5, 8), (5, 29), (6, 9), (7, 14), (8, 15), (11, 1), (11, 11), (12, 25)]);
+        check(HolidayRegion::It, &[(1, 1), (1, 6), (4, 21), (4, 25), (5, 1), (6, 2), (8, 15), (11, 1), (12, 8), (12, 25), (12, 26)]);
+        check(HolidayRegion::Pt, &[(1, 1), (4, 18), (4, 25), (5, 1), (6, 10), (6, 19), (8, 15), (10, 5), (11, 1), (12, 1), (12, 8), (12, 25)]);
+        // 27 April 2025 is a Sunday: King's Day on Saturday 26 April.
+        check(HolidayRegion::Nl, &[(1, 1), (4, 21), (4, 26), (5, 29), (6, 9), (12, 25), (12, 26)]);
+        check(HolidayRegion::Be, &[(1, 1), (4, 21), (5, 1), (5, 29), (6, 9), (7, 21), (8, 15), (11, 1), (11, 11), (12, 25)]);
+        // England and Wales 2025: early May 5 May, spring 26 May, summer 25 Aug.
+        check(HolidayRegion::Gb, &[(1, 1), (4, 18), (4, 21), (5, 5), (5, 26), (8, 25), (12, 25), (12, 26)]);
+        assert_eq!(serde_json::to_value(HolidayRegion::Gb).unwrap(), "gb");
     }
 
     #[test]
