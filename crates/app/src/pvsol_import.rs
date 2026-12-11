@@ -13,6 +13,7 @@ mod archived_shade;
 mod island;
 mod tariff;
 mod net_metering;
+mod photoplan_result;
 mod thermal;
 mod wbv_timing;
 
@@ -86,6 +87,9 @@ struct Reference {
     photoplan_arrays: usize,
     #[serde(default)]
     dc_hybrid: bool,
+    /// Summaries of saved PhotoPlan result files per module area (geometry only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    photoplan_results: Vec<photoplan_result::PhotoPlanSummary>,
     target_kwp: f64,
     initial_inputs_hash: String,
     warnings: Vec<String>,
@@ -264,7 +268,7 @@ fn overview(reference: &Reference) -> Value {
         "photoplan_arrays": reference.photoplan_arrays, "nonlinear_shade_arrays": reference.nonlinear_shade_arrays,
         "archived_scene_fields": reference.archived_scene_fields,
         "warnings":reference.warnings,"channels":channels,"heat_pump_switching":reference.heat_pump_switching,
-        "weather_check":reference.weather_check})
+        "weather_check":reference.weather_check,"photoplan_results":reference.photoplan_results})
 }
 
 fn read(source: &Path) -> Result<Imported> {
@@ -421,6 +425,7 @@ fn read(source: &Path) -> Result<Imported> {
     let archived_scene_fields = archived_scene::apply(&mut project, root, &mut archive, &mut warnings);
     project.use_archived_scene_shading = project.scene.is_some() && archived_shade_arrays > 0;
     let photo_blobs = import_photos(&mut project, root, &mut archive, &mut warnings);
+    let photoplan_results = read_photoplan_results(&project, root, &mut archive, &mut warnings);
     if archived_scene_fields == 0 && (system.contains("3d") || system.contains("3D")) {
         warnings.push("3D fields retain angle and wired counts. This archive has no supported editable field geometry.".into());
     }
@@ -550,6 +555,7 @@ fn read(source: &Path) -> Result<Imported> {
             .filter(|a| a.archived_shading.as_ref().is_some_and(|s| s.strings.is_some())).count(),
         archived_scene_fields,
         archived_shade_arrays, photoplan_arrays: project.roof_photos.len(),
+        photoplan_results,
         dc_hybrid: project.storage_banks().any(|storage| matches!(storage.coupling, Coupling::DcHybrid { .. }))
             && !island,
         initial_inputs_hash: solarcraft_engine::inputs_hash(&project, &weather_hash),
@@ -582,6 +588,48 @@ fn import_photos(project: &mut Project, root: Node<'_, '_>, archive: &mut ZipArc
         warnings.push(format!("Recovered calibration, source images and placed modules for {} PhotoPlan areas.", project.roof_photos.len()));
     }
     blobs
+}
+
+/// Reads the saved PhotoPlan result XML of every module area that has one. The photo and
+/// the `.fpl` calibration are not parsed here.
+fn read_photoplan_results(project: &Project, root: Node<'_, '_>, archive: &mut ZipArchive<Cursor<Vec<u8>>>,
+                          warnings: &mut Vec<String>) -> Vec<photoplan_result::PhotoPlanSummary> {
+    const MAX_FILES_PER_AREA: usize = 8;
+    let fields = path_node(root, &["PVModule"]).into_iter().flat_map(|p| children(p, "Modulfelder"));
+    let mut summaries = vec![];
+    for (area, array) in fields.zip(&project.arrays).filter(|(area, _)| flag(*area, &["HasPhotoPlan"])) {
+        let Some(id) = value(area, &["ModulfeldID"]) else { continue; };
+        let prefix = format!("Photoplan/{id}/");
+        let mut names: Vec<String> = archive.file_names().filter_map(|n| n.ok())
+            .filter(|n| { let p = archive_path(n); p.strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.contains('/') && rest.to_ascii_lowercase().ends_with(".xml")) })
+            .map(|n| archive_path(&n).into_owned()).collect();
+        names.sort();
+        let name = &array.name.value;
+        let mut results = vec![];
+        for entry in names.iter().take(MAX_FILES_PER_AREA) {
+            match member(archive, entry, 4 * 1024 * 1024) {
+                Ok(Some(bytes)) => match photoplan_result::parse(&bytes) {
+                    Ok(result) => results.push(result),
+                    Err(reason) => warnings.push(format!("PhotoPlan result for {name} was not read. {reason}")),
+                },
+                Ok(None) => {}
+                Err(error) => warnings.push(format!("PhotoPlan result for {name} was not read. {}", error.message)),
+            }
+        }
+        if names.len() > MAX_FILES_PER_AREA {
+            warnings.push(format!("PhotoPlan result for {name}: only the first {MAX_FILES_PER_AREA} result files were read."));
+        }
+        if results.is_empty() { continue; }
+        let summary = photoplan_result::summarize(name, &results);
+        warnings.extend(photoplan_result::cross_check(&summary, number::<u32>(area, &["Modulanzahl"]),
+            number::<f64>(area, &["Modulneigung"])));
+        summaries.push(summary);
+    }
+    if !summaries.is_empty() {
+        warnings.push("PhotoPlan result geometry (planes, PV polygons, module positions) is summarised for review. The .fpl document itself is not parsed.".into());
+    }
+    summaries
 }
 
 fn equipment_record<'a>(db: &'a Value, family: &str, keys: &[&str], id: Option<&str>, version: Option<i64>, sha: &str)
