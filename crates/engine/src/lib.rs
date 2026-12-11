@@ -361,7 +361,8 @@ pub fn simulate_with_prices(p: &Project, w: &Weather, weather_hash: &str, load_s
         let archived_iam_at_50 = archive.filter(|saved| saved.diffuse_baseline.is_some())
             .and_then(|_| module.unverified.get("iam").and_then(serde_json::Value::as_f64))
             .filter(|value| (0.01..=1.0).contains(value));
-        if archived_iam_at_50.is_some() && !iam_model.is_default() {
+        if archived_iam_at_50.is_some_and(|at_50| !iam_model.is_default()
+            && solarcraft_model::IamModel::ashrae_from_iam_at_50(at_50).as_ref() != Some(iam_model)) {
             warnings.push(Note { code: "IAM_MODEL_ARCHIVED".into(), subject: a.name.value.clone(), value: 0.0,
                 text: "The saved Visual3D reflection factors take precedence over the selected incidence angle model for this array.".into() });
         }

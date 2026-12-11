@@ -59,6 +59,11 @@ pub enum IamModel {
 
 impl IamModel {
     pub fn is_default(&self) -> bool { *self == Self::Physical }
+    /// ASHRAE model through a datasheet modifier at 50° incidence, the single value
+    /// PV*SOL stores per module. `None` outside 0.73..=1, where b0 would exceed 0.5.
+    pub fn ashrae_from_iam_at_50(at_50: f64) -> Option<Self> {
+        (0.73..=1.0).contains(&at_50).then(|| Self::Ashrae { b0: (1.0 - at_50) / (50.0_f64.to_radians().cos().recip() - 1.0) })
+    }
     /// Beam IAM at the angle of incidence `aoi` (degrees).
     pub fn beam(&self, aoi: f64) -> f64 {
         match self {
@@ -301,6 +306,16 @@ impl Snow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ashrae_from_iam_at_50_reproduces_the_saved_modifier() {
+        let model = IamModel::ashrae_from_iam_at_50(0.972).unwrap();
+        assert!((model.beam(50.0) - 0.972).abs() < 1e-12 && (model.beam(0.0) - 1.0).abs() < 1e-12);
+        assert!(model.validate().is_ok());
+        assert_eq!(IamModel::ashrae_from_iam_at_50(1.0), Some(IamModel::Ashrae { b0: 0.0 }));
+        assert_eq!(IamModel::ashrae_from_iam_at_50(0.5), None);
+        assert_eq!(IamModel::ashrae_from_iam_at_50(f64::NAN), None);
+    }
 
     #[test]
     fn defaults_are_omitted_and_models_round_trip() {

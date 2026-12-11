@@ -400,6 +400,9 @@ fn read(source: &Path) -> Result<Imported> {
         let Some(bytes) = member(&mut archive, &format!("Roof{index}.xml"), 16 * 1024 * 1024)? else { continue };
         if let Some(rack) = read_flat_roof_rack(&bytes) { apply_flat_roof_rack(&mut project, &rack, &mut warnings); }
     }
+    if project.library.modules.iter().any(|module| module.iam.is_some()) {
+        warnings.push("Incidence angle losses use each module's saved modifier at 50° through the ASHRAE model.".into());
+    }
     if project.arrays.iter().any(|array| array.archived_module_mounting.is_some()) {
         warnings.push("Module temperature uses the archived mounting, thermal mass and pre-soiling irradiance on hourly steps.".into());
     }
@@ -1303,7 +1306,11 @@ fn electrical(project: &mut Project, root: Node<'_, '_>, db: &Value, sha: &str, 
         let id = value(node, &["ModulfeldID"]).ok_or_else(|| fail("Module area ID is missing.".into()))?;
         let record = equipment(db, "module", &["PVModules", "PVModulesFrom3D"],
             value(node, &["ModulID"]), number(node, &["ModulVersion"]), sha)?;
-        let module: solarcraft_model::equipment::ModuleSpec = serde_json::from_value(record).map_err(|error| e("PVSOL_IMPORT", error))?;
+        let mut module: solarcraft_model::equipment::ModuleSpec = serde_json::from_value(record).map_err(|error| e("PVSOL_IMPORT", error))?;
+        // PV*SOL applies each module's saved incidence angle modifier at 50°.
+        if module.iam.is_none() {
+            module.iam = module.unverified.get("iam").and_then(Value::as_f64).and_then(solarcraft_model::IamModel::ashrae_from_iam_at_50);
+        }
         let mut array = array_seed.clone();
         array.id = format!("array-{}", i + 1);
         if ids.insert(id, i).is_some() { return Err(fail("Duplicate module area ID.".into())); }
